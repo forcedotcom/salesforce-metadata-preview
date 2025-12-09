@@ -132,7 +132,11 @@ export class AppInsights extends Disposable implements TelemetryReporter {
   ): void {
     if (this.userOptIn && eventName && this.appInsightsClient) {
       const baseProps = getBaseProps();
-      const finalProps = this.applyTelemetryTag({ ...baseProps, ...properties, webUserId: this.webUserId });
+      const finalProps = this.applyTelemetryTag({
+        ...baseProps,
+        ...properties,
+        webUserId: this.webUserId
+      });
 
       this.appInsightsClient.trackEvent({
         name: `${this.extensionId}/${eventName}`,

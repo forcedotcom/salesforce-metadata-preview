@@ -88,7 +88,9 @@ describe('UserService', () => {
       telemetryService = new TelemetryService();
       fakeGet = jest.fn();
       fakeUpdate = jest.fn();
-      (telemetryService as any).extensionContext = { globalState: { get: fakeGet, update: fakeUpdate } };
+      (telemetryService as any).extensionContext = {
+        globalState: { get: fakeGet, update: fakeUpdate }
+      };
       // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment
       fakeExtensionContext = (telemetryService as any).extensionContext;
       executeCliTelemetrySpy = jest.spyOn(UserService as any, 'executeCliTelemetry');

@@ -1,0 +1,10 @@
+.git
+node_modules
+out
+dist
+coverage
+.vscode
+*.log
+*.lock
+*.tgz
+

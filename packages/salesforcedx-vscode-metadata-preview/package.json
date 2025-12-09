@@ -1,0 +1,49 @@
+{
+  "name": "@salesforce/salesforcedx-vscode-metadata-preview",
+  "displayName": "Salesforce Metadata Previewer",
+  "description": "VS Code extension for previewing Salesforce metadata.",
+  "version": "0.0.1",
+  "publisher": "your-publisher-id",
+  "private": true,
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "main": "./out/extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "salesforceMetadataPreviewer.openHelloWebview",
+        "title": "Salesforce Metadata Previewer: Open Hello Webview"
+      },
+      {
+        "command": "sf.metadata.preview",
+        "title": "Salesforce Metadata Previewer: Open Metadata Preview"
+      }
+    ]
+  },
+  "scripts": {
+    "vscode:prepublish": "npm run compile",
+    "compile": "tsc -p ./ && npm run copy-webview",
+    "copy-webview": "mkdir -p out/webview && cp -R src/webview/* out/webview/",
+    "watch": "npm run copy-webview && tsc -watch -p ./",
+    "lint": "eslint . --ext ts",
+    "lint:fix": "npm run lint -- --fix",
+    "clean": "shx rm -rf node_modules && shx rm -rf out && shx rm -rf coverage"
+  },
+  "dependencies": {
+    "@salesforce/salesforcedx-utils": "file:../salesforcedx-utils",
+    "@salesforce/salesforcedx-utils-vscode": "file:../salesforcedx-utils-vscode"
+  },
+  "devDependencies": {
+    "@types/vscode": "^1.85.0",
+    "@types/node": ">=18.0.0",
+    "typescript": "^5.6.0",
+    "eslint": "^9.0.0",
+    "@typescript-eslint/parser": "^8.0.0",
+    "@typescript-eslint/eslint-plugin": "^8.0.0",
+    "shx": "^0.3.4"
+  }
+}

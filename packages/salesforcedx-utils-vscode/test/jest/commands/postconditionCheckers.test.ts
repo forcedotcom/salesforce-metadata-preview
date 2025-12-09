@@ -67,4 +67,3 @@ describe('EmptyPostChecker', () => {
     expect(result).toEqual(input);
   });
 });
-

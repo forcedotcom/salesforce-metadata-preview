@@ -53,7 +53,9 @@ describe('file system utilities', () => {
   describe('writeFile', () => {
     it('should write file content successfully', async () => {
       const content = 'test content';
-      (vscode.workspace.fs.stat as jest.Mock).mockResolvedValue({ type: vscode.FileType.Directory });
+      (vscode.workspace.fs.stat as jest.Mock).mockResolvedValue({
+        type: vscode.FileType.Directory
+      });
       (vscode.workspace.fs.writeFile as jest.Mock).mockResolvedValue(undefined);
 
       await writeFile('/test/path', content);
@@ -72,7 +74,9 @@ describe('file system utilities', () => {
     });
 
     it('should throw error when write fails', async () => {
-      (vscode.workspace.fs.stat as jest.Mock).mockResolvedValue({ type: vscode.FileType.Directory });
+      (vscode.workspace.fs.stat as jest.Mock).mockResolvedValue({
+        type: vscode.FileType.Directory
+      });
       (vscode.workspace.fs.writeFile as jest.Mock).mockRejectedValue(mockError);
 
       await expect(writeFile('/test/path', 'content')).rejects.toThrow('Failed to write file /test/path: Test error');
@@ -97,7 +101,9 @@ describe('file system utilities', () => {
 
   describe('isDirectory', () => {
     it('should return true when path is a directory', async () => {
-      (vscode.workspace.fs.stat as jest.Mock).mockResolvedValue({ type: vscode.FileType.Directory });
+      (vscode.workspace.fs.stat as jest.Mock).mockResolvedValue({
+        type: vscode.FileType.Directory
+      });
 
       const result = await isDirectory('/test/path');
       expect(result).toBe(true);
@@ -127,7 +133,9 @@ describe('file system utilities', () => {
     });
 
     it('should return false when path is a directory', async () => {
-      (vscode.workspace.fs.stat as jest.Mock).mockResolvedValue({ type: vscode.FileType.Directory });
+      (vscode.workspace.fs.stat as jest.Mock).mockResolvedValue({
+        type: vscode.FileType.Directory
+      });
 
       const result = await isFile('/test/path');
       expect(result).toBe(false);

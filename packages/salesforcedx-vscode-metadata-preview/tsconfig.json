@@ -1,0 +1,22 @@
+{
+  "extends": "../../tsconfig.common.json",
+  "compilerOptions": {
+    "rootDir": "src",
+    "outDir": "out",
+    "baseUrl": ".",
+    "paths": {
+      "@salesforce/salesforcedx-utils": ["../salesforcedx-utils/src"],
+      "@salesforce/salesforcedx-utils-vscode": ["../salesforcedx-utils-vscode/src"]
+    }
+  },
+  "exclude": ["node_modules", ".vscode-test", "out", "dist"],
+  "include": ["src/**/*.ts", "test/**/*.ts"],
+  "references": [
+    {
+      "path": "../salesforcedx-utils"
+    },
+    {
+      "path": "../salesforcedx-utils-vscode"
+    }
+  ]
+}

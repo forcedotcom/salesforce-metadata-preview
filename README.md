@@ -32,6 +32,3 @@ npm run watch
 1. Open this folder in VS Code.
 2. Press `F5` to start a new Extension Development Host.
 3. Open the Command Palette and run: `Salesforce Metadata Previewer: Open Hello Webview`.
-
-
-
