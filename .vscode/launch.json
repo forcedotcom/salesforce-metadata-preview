@@ -2,12 +2,14 @@
   "version": "0.2.0",
   "configurations": [
     {
-      "name": "Run Extension",
+      "name": "Run Extension (metadata preview package)",
       "type": "extensionHost",
       "request": "launch",
       "runtimeExecutable": "${execPath}",
-      "args": ["--extensionDevelopmentPath=${workspaceFolder}"],
-      "outFiles": ["${workspaceFolder}/out/**/*.js"],
+      "args": [
+        "--extensionDevelopmentPath=${workspaceFolder}/packages/salesforcedx-vscode-metadata-preview"
+      ],
+      "outFiles": ["${workspaceFolder}/packages/salesforcedx-vscode-metadata-preview/out/**/*.js"],
       "preLaunchTask": "npm: compile"
     }
   ]

@@ -8,7 +8,7 @@ const channelService = ChannelService.getInstance('app-preview');
 export class AppPreviewService {
   private constructor() {}
 
-  static async previewAppMetadata(filePath: string | undefined) {
+  static async previewAppMetadata(appName: string) {
     // Get the target org
     const org = await getTargetOrg();
     if (!org) {
@@ -21,9 +21,11 @@ export class AppPreviewService {
       .withArg('lightning')
       .withArg('dev')
       .withArg('app')
-      .withArg('-c')
+      .withArg('-n')
+      .withArg(appName)
+      .withArg('-t')
+      .withArg('desktop')
       .withFlag('--target-org', org.alias || org.username)
-      .withJson()
       .build();
 
     const executor = new CliCommandExecutor(commandToExecute, {

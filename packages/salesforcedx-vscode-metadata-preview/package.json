@@ -15,10 +15,6 @@
   "contributes": {
     "commands": [
       {
-        "command": "salesforceMetadataPreviewer.openHelloWebview",
-        "title": "Salesforce Metadata Previewer: Open Hello Webview"
-      },
-      {
         "command": "sf.metadata.preview",
         "title": "Salesforce Metadata Previewer: Open Metadata Preview"
       }
