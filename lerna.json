@@ -1,0 +1,9 @@
+{
+  "$schema": "https://raw.githubusercontent.com/lerna/lerna/main/packages/lerna/schemas/lerna-schema.json",
+  "version": "0.0.1",
+  "npmClient": "npm",
+  "packages": [
+    "packages/*"
+  ]
+}
+

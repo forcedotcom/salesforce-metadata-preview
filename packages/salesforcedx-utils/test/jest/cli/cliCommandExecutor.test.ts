@@ -4,14 +4,14 @@
  * Licensed under the BSD 3-Clause license.
  * For full license text, see LICENSE.txt file in the repo root or https://opensource.org/licenses/BSD-3-Clause
  */
-import * as cross_spawn from 'cross-spawn';
+import crossSpawn from 'cross-spawn';
 import { CliCommandExecutor, Command, TELEMETRY_HEADER } from '../../../src';
 import { CliCommandExecution } from '../../../src/cli/cliCommandExecution';
 import { GlobalCliEnvironment } from '../../../src/cli/globalCliEnvironment';
 
 jest.mock('cross-spawn');
 jest.mock('../../../src/cli/cliCommandExecution');
-const crossSpawnMocked = jest.mocked(cross_spawn);
+const crossSpawnMocked = jest.mocked(crossSpawn);
 const CliCommandExecutorMock = jest.mocked(CliCommandExecution);
 
 describe('CliCommandExecutor Unit Tests.', () => {
