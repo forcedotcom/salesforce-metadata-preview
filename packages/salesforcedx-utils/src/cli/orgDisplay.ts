@@ -77,7 +77,7 @@ export class OrgDisplay {
 
       return org;
     } catch (error) {
-      throw new Error(error);
+      throw error instanceof Error ? error : new Error(String(error));
     }
   }
 }

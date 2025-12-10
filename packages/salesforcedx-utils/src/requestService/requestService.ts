@@ -134,8 +134,8 @@ export class RequestService {
       const response = await this.sendRequest(options);
       return response.responseText;
     } catch (error) {
-      const xhrResponse: XHRResponse = error;
-      throw xhrResponse.responseText;
+      const xhrResponse = error as Partial<XHRResponse>;
+      throw xhrResponse.responseText ?? error;
     }
   }
 

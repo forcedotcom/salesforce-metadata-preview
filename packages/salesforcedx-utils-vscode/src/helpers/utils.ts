@@ -148,7 +148,7 @@ export const fileUtils = {
 
 export const stripAnsiInJson = (str: string, hasJson: boolean): string => (str && hasJson ? stripAnsi(str) : str);
 
-export const stripAnsi = (str: string): string => (str ? str.replaceAll(ansiRegex(), '') : str);
+export const stripAnsi = (str: string): string => (str ? str.replace(ansiRegex(), '') : str);
 
 export const getMessageFromError = (err: any): string => {
   if (err instanceof Error) {

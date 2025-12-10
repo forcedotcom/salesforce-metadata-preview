@@ -9,4 +9,3 @@ Utilities for working with preview org scenarios used by the Salesforce metadata
 - `npm run clean` – remove generated artifacts.
 
 Add dependencies and implementation details as the preview org features evolve.
-
