@@ -6,7 +6,7 @@
     "packages/*"
   ],
   "scripts": {
-    "compile": "npm --workspace @salesforce/salesforcedx-vscode-metadata-preview run compile",
+    "compile": "npm -ws run compile",
     "watch": "npm --workspace @salesforce/salesforcedx-vscode-metadata-preview run watch",
     "lint": "npm --workspace @salesforce/salesforcedx-vscode-metadata-preview run lint",
     "format": "prettier --check .",

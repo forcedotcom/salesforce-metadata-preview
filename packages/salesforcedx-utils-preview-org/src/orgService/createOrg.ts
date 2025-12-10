@@ -12,7 +12,7 @@ const channelService = ChannelService.getInstance('preview-org-creation');
 export const createOrg = async (): Promise<unknown> => {
   const orgDisplay = new OrgDisplay();
   const orgInfo = await orgDisplay.getOrgInfo();
-  const username = orgInfo.username;
+  const alias = orgInfo.alias;
 
   const commandToExecute = new SfCommandBuilder()
     .withDescription('Lightning Application Local Preview')
@@ -20,9 +20,9 @@ export const createOrg = async (): Promise<unknown> => {
     .withArg('create')
     .withArg('snapshot')
     .withArg('-v')
-    .withArg(username)
+    .withArg(alias)
     .withArg('-o')
-    .withArg(orgInfo.alias || username)
+    .withArg(alias || orgInfo.username)
     .withArg('-n')
     .withArg('scratch-org')
     .withJson()
