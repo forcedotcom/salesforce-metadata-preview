@@ -6,7 +6,7 @@
  */
 
 export const stripAnsiInJson = (str: string, hasJson: boolean): string =>
-  hasJson ? str.replaceAll(ansiRegex(), '') : str;
+  hasJson ? str.replace(ansiRegex(), '') : str;
 
 /*
 Copied from https://github.com/sindresorhus/strip-ansi/blob/master/index.js

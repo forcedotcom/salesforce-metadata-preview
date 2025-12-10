@@ -6,14 +6,20 @@
     "packages/*"
   ],
   "scripts": {
-    "compile": "npm --workspace @salesforce/salesforcedx-vscode-metadata-preview run compile",
-    "watch": "npm --workspace @salesforce/salesforcedx-vscode-metadata-preview run watch",
-    "lint": "npm --workspace @salesforce/salesforcedx-vscode-metadata-preview run lint",
+    "bootstrap": "npm install --workspaces --include-workspace-root",
+    "compile": "lerna run compile --stream",
+    "watch": "lerna run watch --parallel --stream",
+    "lint": "lerna run lint --stream",
     "format": "prettier --check .",
     "format:write": "prettier --write .",
-    "clean": "npm -ws run clean"
+    "clean": "lerna run clean --stream"
   },
   "devDependencies": {
-    "prettier": "^3.4.1"
+    "@typescript-eslint/eslint-plugin": "^8.49.0",
+    "@typescript-eslint/parser": "^8.49.0",
+    "eslint": "^9.39.1",
+    "lerna": "^9.0.3",
+    "prettier": "^3.4.1",
+    "typescript": "^5.9.3"
   }
 }
