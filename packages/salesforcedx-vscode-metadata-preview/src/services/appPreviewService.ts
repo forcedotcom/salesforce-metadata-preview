@@ -1,7 +1,7 @@
 import { CommandOutput, OrgDisplay, OrgInfo, SfCommandBuilder } from '@salesforce/salesforcedx-utils';
-import { CliCommandExecutor, CliCommandExecution } from '@salesforce/salesforcedx-utils-vscode';
+import { createOrg } from '@salesforce/salesforcedx-utils-preview-org';
+import { ChannelService, CliCommandExecutor } from '@salesforce/salesforcedx-utils-vscode';
 import * as vscode from 'vscode';
-import { ChannelService } from '@salesforce/salesforcedx-utils-vscode';
 
 const channelService = ChannelService.getInstance('app-preview');
 
@@ -9,12 +9,12 @@ export class AppPreviewService {
   private constructor() {}
 
   static async previewAppMetadata(appName: string) {
+    await createOrg();
     // Get the target org
     const org = await getTargetOrg();
     if (!org) {
       throw new Error('No org selected for preview');
     }
-    const selectedOrg = org;
 
     const commandToExecute = new SfCommandBuilder()
       .withDescription('Lightning Application Local Preview')

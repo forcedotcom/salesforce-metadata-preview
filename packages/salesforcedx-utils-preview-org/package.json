@@ -1,0 +1,25 @@
+{
+  "name": "@salesforce/salesforcedx-utils-preview-org",
+  "displayName": "Salesforce DX Utils - Preview Org",
+  "version": "0.0.1",
+  "description": "Shared utilities for preview org workflows used by the metadata previewer.",
+  "license": "BSD-3-Clause",
+  "private": true,
+  "main": "out/src",
+  "scripts": {
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./",
+    "clean": "shx rm -rf node_modules && shx rm -rf out && shx rm -rf coverage",
+    "test": "echo \"No tests yet\"",
+    "lint": "echo \"No lint configured\""
+  },
+  "dependencies": {
+    "@salesforce/salesforcedx-utils": "file:../salesforcedx-utils",
+    "@salesforce/salesforcedx-utils-vscode": "file:../salesforcedx-utils-vscode"
+  },
+  "devDependencies": {
+    "shx": "^0.3.4",
+    "typescript": "^5.6.0"
+  }
+}
+

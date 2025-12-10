@@ -31,6 +31,7 @@
   },
   "dependencies": {
     "@salesforce/salesforcedx-utils": "file:../salesforcedx-utils",
+    "@salesforce/salesforcedx-utils-preview-org": "file:../salesforcedx-utils-preview-org",
     "@salesforce/salesforcedx-utils-vscode": "file:../salesforcedx-utils-vscode"
   },
   "devDependencies": {
