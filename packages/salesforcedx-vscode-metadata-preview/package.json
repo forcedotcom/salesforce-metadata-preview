@@ -22,12 +22,12 @@
   },
   "scripts": {
     "vscode:prepublish": "npm run compile",
-    "compile": "tsc -p ./ && npm run copy-webview",
+    "compile": "tsc --build && npm run copy-webview",
     "copy-webview": "mkdir -p out/webview && cp -R src/webview/* out/webview/",
     "watch": "npm run copy-webview && tsc -watch -p ./",
     "lint": "eslint . --ext ts",
     "lint:fix": "npm run lint -- --fix",
-    "clean": "shx rm -rf node_modules && shx rm -rf out && shx rm -rf coverage"
+    "clean": "shx rm -rf out && shx rm -rf coverage && shx rm -rf tsconfig.tsbuildinfo"
   },
   "dependencies": {
     "@salesforce/salesforcedx-utils": "file:../salesforcedx-utils",

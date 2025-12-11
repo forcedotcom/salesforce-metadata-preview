@@ -7,9 +7,9 @@
   "private": true,
   "main": "out/src",
   "scripts": {
-    "compile": "tsc -p ./",
+    "compile": "tsc --build",
     "watch": "tsc -watch -p ./",
-    "clean": "shx rm -rf node_modules && shx rm -rf out && shx rm -rf coverage",
+    "clean": "shx rm -rf out && shx rm -rf coverage && shx rm -rf tsconfig.tsbuildinfo",
     "test": "echo \"No tests yet\"",
     "lint": "echo \"No lint configured\""
   },

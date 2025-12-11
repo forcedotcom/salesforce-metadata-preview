@@ -7,11 +7,11 @@
   "license": "BSD-3-Clause",
   "main": "out/src",
   "scripts": {
-    "compile": "tsc -p ./",
+    "compile": "tsc --build",
     "lint": "eslint .",
     "lint:fix": "npm run lint -- --fix",
     "watch": "tsc -watch -p .",
-    "clean": "shx rm -rf node_modules && shx rm -rf out && shx rm -rf coverage",
+    "clean": "shx rm -rf out && shx rm -rf coverage && shx rm -rf tsconfig.tsbuildinfo",
     "test": "jest --coverage"
   },
   "dependencies": {

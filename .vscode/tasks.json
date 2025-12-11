@@ -1,0 +1,27 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "type": "npm",
+      "script": "clean",
+      "label": "npm: clean",
+      "group": "build",
+      "presentation": {
+        "reveal": "always"
+      }
+    },
+    {
+      "type": "npm",
+      "script": "compile",
+      "label": "npm: compile",
+      "group": "build",
+      "dependsOn": ["npm: clean"],
+      "dependsOrder": "sequence",
+      "problemMatcher": "$tsc",
+      "presentation": {
+        "reveal": "always"
+      }
+    }
+  ]
+}
+
