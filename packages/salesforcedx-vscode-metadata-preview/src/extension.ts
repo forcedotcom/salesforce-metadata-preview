@@ -1,10 +1,16 @@
 import * as vscode from 'vscode';
-import * as fs from 'fs';
-import * as path from 'path';
 import { previewMetadata } from './commands/previewMetadata';
+import { PluginManager } from './framework/pluginManager';
 
 export function activate(context: vscode.ExtensionContext) {
-  const previewMetadataCmd = previewMetadata();
+  // Load all plugins
+  const pluginManager = new PluginManager();
+  pluginManager.loadPlugins();
+
+  console.log(`Loaded ${pluginManager.getPlugins().length} plugin(s)`);
+
+  // Register command with pluginManager
+  const previewMetadataCmd = previewMetadata(pluginManager);
   context.subscriptions.push(previewMetadataCmd);
 }
 

@@ -9,13 +9,7 @@ const headerPlugin = {
   }
 };
 
-const ignores = [
-  '**/node_modules/**',
-  '**/out/**',
-  '**/dist/**',
-  '**/coverage/**',
-  '**/.nyc_output/**'
-];
+const ignores = ['**/node_modules/**', '**/out/**', '**/dist/**', '**/coverage/**', '**/.nyc_output/**'];
 
 const baseTsRules = {
   ...tsPlugin.configs.recommended.rules,
@@ -62,4 +56,3 @@ module.exports = [
     rules: baseTsRules
   }
 ];
-
