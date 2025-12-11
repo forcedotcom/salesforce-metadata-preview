@@ -1,19 +1,29 @@
-import { CommandOutput, OrgDisplay, OrgInfo, SfCommandBuilder } from '@salesforce/salesforcedx-utils';
-import { createOrg } from '@salesforce/salesforcedx-utils-preview-org';
+// Implement PluginMetadata for Custom App
+import { CommandOutput, OrgInfo, SfCommandBuilder } from '@salesforce/salesforcedx-utils';
 import { ChannelService, CliCommandExecutor } from '@salesforce/salesforcedx-utils-vscode';
 import * as vscode from 'vscode';
+import { PluginMetadata } from '../sdk/pluginMetadata';
+import { PreviewPlugin } from '../sdk/previewPlugin';
 
 const channelService = ChannelService.getInstance('app-preview');
 
-export class AppPreviewService {
-  private constructor() {}
+export class CustomAppMetadata implements PreviewPlugin {
+  readonly metadata: PluginMetadata = {
+    id: 'salesforce.customApplication',
+    name: 'Custom Application',
+    version: '1.0.0',
+    description: 'Preview and manage Salesforce Custom Applications',
+    author: 'Salesforce',
+    filePatterns: ['**/*.app-meta.xml'],
+    supportsPreviewInIDE: false
+  };
 
-  static async previewAppMetadata(appName: string) {
-    await createOrg();
-    // Get the target org
-    const org = await getTargetOrg();
-    if (!org) {
-      throw new Error('No org selected for preview');
+  async openPreview(org: OrgInfo, filePath: string): Promise<void> {
+    // Extract app name from filePath. app name ends with .app-meta.xml
+    const appName = filePath?.split('/').pop()?.split('.')[0];
+    if (!appName) {
+      vscode.window.showErrorMessage('No app name found');
+      return;
     }
 
     const commandToExecute = new SfCommandBuilder()
@@ -57,24 +67,5 @@ export class AppPreviewService {
         // todo: implement
       }
     });
-  }
-}
-
-async function getTargetOrg(): Promise<OrgInfo | undefined> {
-  try {
-    console.log('[OrgSelector.getTargetOrg] Checking for default org');
-    const orgDisplay = new OrgDisplay();
-    const orgInfo = await orgDisplay.getOrgInfo();
-    if (orgInfo) {
-      console.log('[OrgSelector.getTargetOrg] Found default org:', {
-        username: orgInfo.username,
-        alias: orgInfo.alias,
-        instanceUrl: orgInfo.instanceUrl
-      });
-      return orgInfo;
-    }
-    console.log('[OrgSelector.getTargetOrg] No default org found');
-  } catch (error) {
-    console.error('[OrgSelector.getTargetOrg] Error getting default org:', error);
   }
 }
