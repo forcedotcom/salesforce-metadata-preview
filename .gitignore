@@ -3,6 +3,7 @@ out
 .vscode-test
 *.vsix
 .cursor
+*.tsbuildinfo
 
 
 
