@@ -1,9 +1,4 @@
-import { AppPreviewService } from '../services/appPreviewService';
 import * as vscode from 'vscode';
-<<<<<<< Updated upstream
-
-export const previewMetadata = () => {
-=======
 import { PluginManager } from '../framework/pluginManager';
 import { getTargetOrg } from '../utils/orgUtils';
 import { Logger } from '../logger/Logger';
@@ -11,7 +6,6 @@ import { Logger } from '../logger/Logger';
 export const previewMetadata = (pluginManager: PluginManager) => {
   const logger = new Logger('PreviewMetadataCommand');
 
->>>>>>> Stashed changes
   return vscode.commands.registerCommand('sf.metadata.preview', async (uri?: vscode.Uri) => {
     logger.info('Preview metadata command invoked');
 
@@ -26,9 +20,6 @@ export const previewMetadata = (pluginManager: PluginManager) => {
       }
     }
 
-<<<<<<< Updated upstream
-    await handleAppMetadataPreview(filePath);
-=======
     if (!filePath) {
       logger.warn('No file selected for preview');
       vscode.window.showErrorMessage('No file selected for preview');
@@ -67,16 +58,5 @@ export const previewMetadata = (pluginManager: PluginManager) => {
       vscode.window.showErrorMessage(`Failed to preview metadata: ${error}`);
       console.error('Preview error:', error);
     }
->>>>>>> Stashed changes
   });
 };
-
-async function handleAppMetadataPreview(filePath: string | undefined) {
-  // extract app name from filePath. app name ends with .app-meta.xml
-  const appName = filePath?.split('/').pop()?.split('.')[0];
-  if (!appName) {
-    vscode.window.showErrorMessage('No app name found');
-    return;
-  }
-  await AppPreviewService.previewAppMetadata(appName);
-}

@@ -1,12 +1,5 @@
 import * as vscode from 'vscode';
-import * as fs from 'fs';
-import * as path from 'path';
 import { previewMetadata } from './commands/previewMetadata';
-<<<<<<< Updated upstream
-
-export function activate(context: vscode.ExtensionContext) {
-  const previewMetadataCmd = previewMetadata();
-=======
 import { PluginManager } from './framework/pluginManager';
 import { Logger } from './logger/Logger';
 
@@ -26,7 +19,6 @@ export function activate(context: vscode.ExtensionContext) {
 
   // Register command with pluginManager
   const previewMetadataCmd = previewMetadata(pluginManager);
->>>>>>> Stashed changes
   context.subscriptions.push(previewMetadataCmd);
 
   logger.info('Extension activation complete');
