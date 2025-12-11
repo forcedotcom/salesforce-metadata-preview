@@ -1,16 +1,9 @@
 {
-  "compilerOptions": {
-    "module": "commonjs",
-    "target": "es2020",
-    "outDir": "out",
-    "lib": ["es2020"],
-    "sourceMap": true,
-    "rootDir": "src",
-    "strict": true,
-    "noImplicitAny": true,
-    "strictNullChecks": true,
-    "esModuleInterop": true,
-    "skipLibCheck": true
-  },
-  "include": ["src"]
+  "files": [],
+  "references": [
+    { "path": "./packages/salesforcedx-utils" },
+    { "path": "./packages/salesforcedx-utils-vscode" },
+    { "path": "./packages/salesforcedx-utils-preview-org" },
+    { "path": "./packages/salesforcedx-vscode-metadata-preview" }
+  ]
 }
