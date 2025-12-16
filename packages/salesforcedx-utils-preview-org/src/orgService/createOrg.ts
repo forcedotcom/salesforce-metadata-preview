@@ -1,14 +1,5 @@
-import { Org } from "@salesforce/core";
-
-
-export interface OrgInfo {
-	orgId: string;
-	apiVersion: string;
-	instanceUrl: string;
-	username: string;
-	accessToken: string;
-	orgAlias?: string;
-}
+import { Org } from '@salesforce/core';
+import { OrgInfo } from '../types/orgInfo';
 
 export async function getOrCreatePreviewOrg() {
   // TODO: Code to create preview orgs
@@ -23,32 +14,32 @@ export async function getOrCreatePreviewOrg() {
  * @returns Promise resolving to org info or null if authentication fails
  */
 export async function getOrgInfo(orgAlias?: string): Promise<OrgInfo | undefined> {
-	const org = await createOrg(orgAlias);
-	if (!org) {
-		return;
-	}
+  const org = await createOrg(orgAlias);
+  if (!org) {
+    return;
+  }
 
-	const connection = org.getConnection();
-	const authInfo = connection.getAuthInfo();
-	const authFields = authInfo.getFields();
+  const connection = org.getConnection();
+  const authInfo = connection.getAuthInfo();
+  const authFields = authInfo.getFields();
 
-	return {
-		apiVersion: connection.getApiVersion(),
-		orgId: authFields.orgId ?? "",
-		instanceUrl: connection.instanceUrl,
-		username: authFields.username ?? "",
-		accessToken: connection.accessToken ?? "",
-		orgAlias,
-	};
+  return {
+    apiVersion: connection.getApiVersion(),
+    orgId: authFields.orgId ?? '',
+    instanceUrl: connection.instanceUrl,
+    username: authFields.username ?? '',
+    accessToken: connection.accessToken ?? '',
+    orgAlias
+  };
 }
 
-export async function createOrg(orgAlias?: string): Promise<Org | undefined> {
-	try {
-		if (!orgAlias) {
-			return await Org.create({});
-		}
-		return await Org.create({ aliasOrUsername: orgAlias });
-	} catch (error) {
-		console.error("Failed to get SF org info:", error);
-	}
+async function createOrg(orgAlias?: string): Promise<Org | undefined> {
+  try {
+    if (!orgAlias) {
+      return await Org.create({});
+    }
+    return await Org.create({ aliasOrUsername: orgAlias });
+  } catch (error) {
+    console.error('Failed to get SF org info:', error);
+  }
 }

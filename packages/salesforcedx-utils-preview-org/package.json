@@ -14,7 +14,7 @@
     "lint": "echo \"No lint configured\""
   },
   "dependencies": {
-   "@salesforce/core": "^8.24.0"
+    "@salesforce/core": "^8.24.0"
   },
   "devDependencies": {
     "shx": "^0.3.4",

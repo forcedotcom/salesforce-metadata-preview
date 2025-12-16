@@ -4,6 +4,7 @@ import { PluginMetadata } from '../sdk/pluginMetadata';
 import { PreviewPlugin } from '../sdk/previewPlugin';
 import { Logger } from '../logger/Logger';
 import * as vscode from 'vscode';
+import open from 'open';
 
 export class CustomAppMetadata implements PreviewPlugin {
   private logger: Logger;
@@ -42,7 +43,7 @@ export class CustomAppMetadata implements PreviewPlugin {
 
     const previewUrl = `${org.instanceUrl}/lightning/app/${durableId}`;
     this.logger.info('Opening app preview URL', { previewUrl });
-    await vscode.env.openExternal(vscode.Uri.parse(previewUrl));
+    await open(previewUrl);
   }
 
   async getAppDefinitionDurableId(org: OrgInfo, appName: string): Promise<string | undefined> {
