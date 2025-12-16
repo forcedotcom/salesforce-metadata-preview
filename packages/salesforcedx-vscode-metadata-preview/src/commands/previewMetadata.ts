@@ -1,6 +1,5 @@
 import * as vscode from 'vscode';
 import { PluginManager } from '../framework/pluginManager';
-import { getTargetOrg } from '../utils/orgUtils';
 import { Logger } from '../logger/Logger';
 
 export const previewMetadata = (pluginManager: PluginManager) => {
@@ -42,7 +41,7 @@ export const previewMetadata = (pluginManager: PluginManager) => {
 
     // Get org info
     try {
-      const orgInfo = await getTargetOrg();
+      const orgInfo = await getOrCreatePreviewOrg();
       if (!orgInfo) {
         logger.warn('No org selected for preview');
         vscode.window.showErrorMessage('No org selected for preview');

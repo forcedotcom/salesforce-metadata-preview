@@ -14,8 +14,7 @@
     "lint": "echo \"No lint configured\""
   },
   "dependencies": {
-    "@salesforce/salesforcedx-utils": "file:../salesforcedx-utils",
-    "@salesforce/salesforcedx-utils-vscode": "file:../salesforcedx-utils-vscode"
+   "@salesforce/core": "^8.24.0"
   },
   "devDependencies": {
     "shx": "^0.3.4",

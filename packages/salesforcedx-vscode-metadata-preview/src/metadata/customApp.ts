@@ -1,12 +1,9 @@
 // Implement PluginMetadata for Custom App
-import { CommandOutput, OrgInfo, SfCommandBuilder } from '@salesforce/salesforcedx-utils';
-import { ChannelService, CliCommandExecutor } from '@salesforce/salesforcedx-utils-vscode';
-import * as vscode from 'vscode';
+import { OrgInfo } from '@salesforce/salesforcedx-utils-preview-org';
 import { PluginMetadata } from '../sdk/pluginMetadata';
 import { PreviewPlugin } from '../sdk/previewPlugin';
 import { Logger } from '../logger/Logger';
 
-const channelService = ChannelService.getInstance('app-preview');
 
 export class CustomAppMetadata implements PreviewPlugin {
   private logger: Logger;
@@ -29,65 +26,27 @@ export class CustomAppMetadata implements PreviewPlugin {
     this.logger.info('Opening custom app preview', { filePath });
 
     // Extract app name from filePath. app name ends with .app-meta.xml
-    const appName = filePath?.split('/').pop()?.split('.')[0];
-    if (!appName) {
-      this.logger.error('No app name found in file path', { filePath });
-      vscode.window.showErrorMessage('No app name found');
-      return;
+    
+  }
+
+  async getAppDefinitionDurableId(connection: Connection, appName: string): Promise<string | undefined> {
+    // NOTE: We have to break up the query and run against different columns separately instead
+    // of using OR statement, otherwise we'll get the error 'Disjunctions not supported'
+    const devNameQuery = `SELECT DurableId FROM AppDefinition WHERE DeveloperName LIKE '${appName}'`;
+    const labelQuery = `SELECT DurableId FROM AppDefinition WHERE Label LIKE '${appName}'`;
+
+    // First attempt to resolve using DeveloperName
+    let result = await connection.query<{ DurableId: string }>(devNameQuery);
+    if (result.totalSize > 0) {
+      return result.records[0].DurableId;
     }
 
-    this.logger.debug('Extracted app name', { appName });
-
-    const commandToExecute = new SfCommandBuilder()
-      .withDescription('Lightning Application Local Preview')
-      .withArg('lightning')
-      .withArg('dev')
-      .withArg('app')
-      .withArg('-n')
-      .withArg(appName)
-      .withArg('-t')
-      .withArg('desktop')
-      .withFlag('--target-org', org.alias || org.username)
-      .build();
-
-    this.logger.info('Executing lightning dev app command', { appName, org: org.alias || org.username });
-
-    const executor = new CliCommandExecutor(commandToExecute, {
-      cwd: vscode.workspace.workspaceFolders?.[0].uri.fsPath,
-      env: {
-        OPEN_BROWSER: 'false',
-        AUTO_ENABLE_LOCAL_DEV: 'true',
-        AUTO_ENABLE_THIRD_PARTY_COOKIES: 'true',
-        SKIP_API_VERSION_CHECK: 'true' // TODO: Temp fix
-      }
-    });
-    const execution = executor.execute();
-
-    // log the command output
-    channelService.streamCommandOutput(execution);
-    const cmdOutput = new CommandOutput();
-
-    try {
-      const output = await cmdOutput.getCmdResultLive(execution);
-      const cliOutput = JSON.parse(output)?.result;
-
-      this.logger.info('Lightning dev app command completed', { appName });
-      console.log(cliOutput);
-
-      // Subscribe to process exit for completion logging
-      execution.processExitSubject.subscribe(exitCode => {
-        this.logger.debug('Process exited', { exitCode });
-      });
-
-      // Subscribe to process errors
-      execution.processErrorSubject.subscribe(error => {
-        if (error) {
-          this.logger.error('Process error occurred', error);
-        }
-      });
-    } catch (error) {
-      this.logger.error('Failed to execute lightning dev app command', error);
-      throw error;
+    // If no matches, then resolve using Label
+    result = await connection.query<{ DurableId: string }>(labelQuery);
+    if (result.totalSize > 0) {
+      return result.records[0].DurableId;
     }
+
+    return undefined;
   }
 }

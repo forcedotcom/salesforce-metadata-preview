@@ -29,9 +29,8 @@
     "clean": "shx rm -rf out && shx rm -rf coverage && shx rm -rf tsconfig.tsbuildinfo"
   },
   "dependencies": {
-    "@salesforce/salesforcedx-utils": "file:../salesforcedx-utils",
-    "@salesforce/salesforcedx-utils-preview-org": "file:../salesforcedx-utils-preview-org",
-    "@salesforce/salesforcedx-utils-vscode": "file:../salesforcedx-utils-vscode"
+    "@salesforce/core": "^8.24.0",
+    "@salesforce/salesforcedx-utils-preview-org": "file:../salesforcedx-utils-preview-org"
   },
   "devDependencies": {
     "@types/vscode": "^1.85.0",
