@@ -6,13 +6,5 @@
     "tsBuildInfoFile": "tsconfig.tsbuildinfo"
   },
   "exclude": ["node_modules", ".vscode-test", "out", "dist"],
-  "include": ["src/**/*.ts"],
-  "references": [
-    {
-      "path": "../salesforcedx-utils"
-    },
-    {
-      "path": "../salesforcedx-utils-vscode"
-    }
-  ]
+  "include": ["src/**/*.ts"]
 }

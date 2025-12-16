@@ -1,4 +1,4 @@
-import { OrgInfo } from '@salesforce/salesforcedx-utils';
+import { OrgInfo } from '@salesforce/salesforcedx-utils-preview-org';
 import { PluginMetadata } from './pluginMetadata';
 
 export interface PreviewPlugin {

@@ -1,12 +1,10 @@
 // Implement PluginMetadata for Custom App
-import { CommandOutput, OrgInfo, SfCommandBuilder } from '@salesforce/salesforcedx-utils';
-import { ChannelService, CliCommandExecutor } from '@salesforce/salesforcedx-utils-vscode';
-import * as vscode from 'vscode';
+import { OrgInfo } from '@salesforce/salesforcedx-utils-preview-org';
 import { PluginMetadata } from '../sdk/pluginMetadata';
 import { PreviewPlugin } from '../sdk/previewPlugin';
 import { Logger } from '../logger/Logger';
-
-const channelService = ChannelService.getInstance('app-preview');
+import * as vscode from 'vscode';
+import open from 'open';
 
 export class CustomAppMetadata implements PreviewPlugin {
   private logger: Logger;
@@ -35,59 +33,58 @@ export class CustomAppMetadata implements PreviewPlugin {
       vscode.window.showErrorMessage('No app name found');
       return;
     }
+    const durableId = await this.getAppDefinitionDurableId(org, appName);
 
-    this.logger.debug('Extracted app name', { appName });
+    if (!durableId) {
+      this.logger.error('No DurableId found for app', { appName });
+      vscode.window.showErrorMessage(`Could not find app: ${appName}`);
+      return;
+    }
 
-    const commandToExecute = new SfCommandBuilder()
-      .withDescription('Lightning Application Local Preview')
-      .withArg('lightning')
-      .withArg('dev')
-      .withArg('app')
-      .withArg('-n')
-      .withArg(appName)
-      .withArg('-t')
-      .withArg('desktop')
-      .withFlag('--target-org', org.alias || org.username)
-      .build();
+    const previewUrl = `${org.instanceUrl}/lightning/app/${durableId}`;
+    this.logger.info('Opening app preview URL', { previewUrl });
+    await open(previewUrl);
+  }
 
-    this.logger.info('Executing lightning dev app command', { appName, org: org.alias || org.username });
+  async getAppDefinitionDurableId(org: OrgInfo, appName: string): Promise<string | undefined> {
+    // NOTE: We have to break up the query and run against different columns separately instead
+    // of using OR statement, otherwise we'll get the error 'Disjunctions not supported'
+    const queries = [
+      `SELECT DurableId FROM AppDefinition WHERE DeveloperName LIKE '${appName}'`,
+      `SELECT DurableId FROM AppDefinition WHERE Label LIKE '${appName}'`
+    ];
 
-    const executor = new CliCommandExecutor(commandToExecute, {
-      cwd: vscode.workspace.workspaceFolders?.[0].uri.fsPath,
-      env: {
-        OPEN_BROWSER: 'false',
-        AUTO_ENABLE_LOCAL_DEV: 'true',
-        AUTO_ENABLE_THIRD_PARTY_COOKIES: 'true',
-        SKIP_API_VERSION_CHECK: 'true' // TODO: Temp fix
+    const { instanceUrl, accessToken } = org;
+
+    for (const query of queries) {
+      try {
+        const durableId = await this.executeQuery(instanceUrl, accessToken, query);
+        if (durableId) {
+          return durableId;
+        }
+      } catch (error) {
+        this.logger.error('Query failed', { query, error });
+      }
+    }
+
+    return undefined;
+  }
+
+  private async executeQuery(instanceUrl: string, accessToken: string, query: string): Promise<string | null> {
+    const apiUrl = `${instanceUrl}/services/data/v64.0/query?q=${query.replace(/\s/g, '+')}`;
+    const response = await fetch(apiUrl, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json'
       }
     });
-    const execution = executor.execute();
 
-    // log the command output
-    channelService.streamCommandOutput(execution);
-    const cmdOutput = new CommandOutput();
-
-    try {
-      const output = await cmdOutput.getCmdResultLive(execution);
-      const cliOutput = JSON.parse(output)?.result;
-
-      this.logger.info('Lightning dev app command completed', { appName });
-      console.log(cliOutput);
-
-      // Subscribe to process exit for completion logging
-      execution.processExitSubject.subscribe(exitCode => {
-        this.logger.debug('Process exited', { exitCode });
-      });
-
-      // Subscribe to process errors
-      execution.processErrorSubject.subscribe(error => {
-        if (error) {
-          this.logger.error('Process error occurred', error);
-        }
-      });
-    } catch (error) {
-      this.logger.error('Failed to execute lightning dev app command', error);
-      throw error;
+    const data: any = await response.json();
+    if (data?.done && data.records?.length > 0) {
+      return data.records[0]?.DurableId || null;
     }
+
+    return null;
   }
 }

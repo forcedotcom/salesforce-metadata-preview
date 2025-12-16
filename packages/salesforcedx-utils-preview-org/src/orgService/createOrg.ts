@@ -1,43 +1,45 @@
-import { OrgDisplay } from '@salesforce/salesforcedx-utils';
+import { Org } from '@salesforce/core';
+import { OrgInfo } from '../types/orgInfo';
+
+export async function getOrCreatePreviewOrg() {
+  // TODO: Code to create preview orgs
+  // Returning current org for now
+  return getOrgInfo();
+}
 
 /**
- * Create a preview org from a snapshot of the current default org.
- * Returns the CLI result payload.
+ * Get Salesforce org info and authentication details
+ *
+ * @param orgAlias - Optional org alias or username, uses default org if not provided
+ * @returns Promise resolving to org info or null if authentication fails
  */
-export const createOrg = async (): Promise<unknown> => {
-  const orgDisplay = new OrgDisplay();
-  const org = await orgDisplay.getOrg();
-  const conn = org.getConnection();
-  const accessToken = conn.accessToken;
-  const instanceUrl = conn.instanceUrl;
-
-  if (!accessToken) {
-    // log error
+export async function getOrgInfo(orgAlias?: string): Promise<OrgInfo | undefined> {
+  const org = await createOrg(orgAlias);
+  if (!org) {
+    return;
   }
 
+  const connection = org.getConnection();
+  const authInfo = connection.getAuthInfo();
+  const authFields = authInfo.getFields();
+
+  return {
+    apiVersion: connection.getApiVersion(),
+    orgId: authFields.orgId ?? '',
+    instanceUrl: connection.instanceUrl,
+    username: authFields.username ?? '',
+    accessToken: connection.accessToken ?? '',
+    orgAlias
+  };
+}
+
+async function createOrg(orgAlias?: string): Promise<Org | undefined> {
   try {
-    // Call the communities API to get the preview URL
-    const apiUrl = `${instanceUrl}/services/data/v63.0/connect/lightning-model/types`;
-    const response = await fetch(apiUrl, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify({
-        language: 'en_US',
-        typeConfigs: [
-          {
-            descriptor: 'propertyType/lightning__textType'
-          }
-        ]
-      })
-    });
-
-    const data = await response.json();
-    console.log(data);
+    if (!orgAlias) {
+      return await Org.create({});
+    }
+    return await Org.create({ aliasOrUsername: orgAlias });
   } catch (error) {
-    console.log(error);
+    console.error('Failed to get SF org info:', error);
   }
-  return null;
-};
+}
