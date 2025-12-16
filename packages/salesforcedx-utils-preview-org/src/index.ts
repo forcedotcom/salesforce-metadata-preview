@@ -3,7 +3,7 @@ export type PreviewOrgInfo = {
   loginUrl: string;
 };
 
-export { createOrg } from './orgService/createOrg';
+export { createOrg, getOrCreatePreviewOrg, OrgInfo } from './orgService/createOrg';
 
 /**
  * Creates a typed preview org descriptor. Extend this as preview-org

@@ -1,6 +1,7 @@
 import * as vscode from 'vscode';
 import { PluginManager } from '../framework/pluginManager';
 import { Logger } from '../logger/Logger';
+import { getOrCreatePreviewOrg } from '@salesforce/salesforcedx-utils-preview-org';
 
 export const previewMetadata = (pluginManager: PluginManager) => {
   const logger = new Logger('PreviewMetadataCommand');
@@ -48,7 +49,7 @@ export const previewMetadata = (pluginManager: PluginManager) => {
         return;
       }
 
-      logger.info('Opening preview', { org: orgInfo.alias || orgInfo.username });
+      logger.info('Opening preview', { org: orgInfo.orgAlias || orgInfo.username });
       // Use the plugin to open preview
       await plugin.openPreview(orgInfo, filePath);
       logger.info('Preview opened successfully');
