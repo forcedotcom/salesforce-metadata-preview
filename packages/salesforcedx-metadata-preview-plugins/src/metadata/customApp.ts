@@ -1,16 +1,17 @@
 // Implement PluginMetadata for Custom App
-import { OrgInfo } from '@salesforce/salesforcedx-utils-preview-org';
-import { PluginMetadata } from '../sdk/pluginMetadata';
-import { PreviewPlugin } from '../sdk/previewPlugin';
-import { Logger } from '../logger/Logger';
-import * as vscode from 'vscode';
+import { PluginMetadata, PreviewPlugin, Logger, OrgInfo, UIService } from '@salesforce/salesforcedx-preview-core';
 import open from 'open';
 
 export class CustomAppMetadata implements PreviewPlugin {
   private logger: Logger;
+  private uiService!: UIService;
 
   constructor() {
     this.logger = new Logger('CustomAppMetadata');
+  }
+
+  initialize(uiService: UIService): void {
+    this.uiService = uiService;
   }
 
   readonly metadata: PluginMetadata = {
@@ -30,14 +31,14 @@ export class CustomAppMetadata implements PreviewPlugin {
     const appName = filePath?.split('/').pop()?.split('.')[0];
     if (!appName) {
       this.logger.error('No app name found in file path', { filePath });
-      vscode.window.showErrorMessage('No app name found');
+      this.uiService.showError('No app name found');
       return;
     }
     const durableId = await this.getAppDefinitionDurableId(org, appName);
 
     if (!durableId) {
       this.logger.error('No DurableId found for app', { appName });
-      vscode.window.showErrorMessage(`Could not find app: ${appName}`);
+      this.uiService.showError(`Could not find app: ${appName}`);
       return;
     }
 

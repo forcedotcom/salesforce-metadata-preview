@@ -1,9 +1,9 @@
 import * as vscode from 'vscode';
+import { Logger, UIService } from '@salesforce/salesforcedx-preview-core';
+import { getOrCreatePreviewOrg } from '@salesforce/salesforcedx-preview-org-utils';
 import { PluginManager } from '../framework/pluginManager';
-import { Logger } from '../logger/Logger';
-import { getOrCreatePreviewOrg } from '@salesforce/salesforcedx-utils-preview-org';
 
-export const previewMetadata = (pluginManager: PluginManager) => {
+export const previewMetadata = (pluginManager: PluginManager, uiService: UIService) => {
   const logger = new Logger('PreviewMetadataCommand');
 
   return vscode.commands.registerCommand('sf.metadata.preview', async (uri?: vscode.Uri) => {
@@ -22,7 +22,7 @@ export const previewMetadata = (pluginManager: PluginManager) => {
 
     if (!filePath) {
       logger.warn('No file selected for preview');
-      vscode.window.showErrorMessage('No file selected for preview');
+      uiService.showError('No file selected for preview');
       return;
     }
 
@@ -33,7 +33,7 @@ export const previewMetadata = (pluginManager: PluginManager) => {
 
     if (!plugin) {
       logger.warn('No plugin found to handle file', { filePath });
-      vscode.window.showErrorMessage(`No plugin found to handle file: ${filePath}`);
+      uiService.showError(`No plugin found to handle file: ${filePath}`);
       return;
     }
 
@@ -45,7 +45,7 @@ export const previewMetadata = (pluginManager: PluginManager) => {
       const orgInfo = await getOrCreatePreviewOrg();
       if (!orgInfo) {
         logger.warn('No org selected for preview');
-        vscode.window.showErrorMessage('No org selected for preview');
+        uiService.showError('No org selected for preview');
         return;
       }
 
@@ -55,7 +55,7 @@ export const previewMetadata = (pluginManager: PluginManager) => {
       logger.info('Preview opened successfully');
     } catch (error) {
       logger.error('Failed to preview metadata', error);
-      vscode.window.showErrorMessage(`Failed to preview metadata: ${error}`);
+      uiService.showError(`Failed to preview metadata: ${error}`);
       console.error('Preview error:', error);
     }
   });

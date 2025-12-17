@@ -5,7 +5,7 @@ export type PreviewOrgInfo = {
 
 export { getOrCreatePreviewOrg } from './orgService/createOrg';
 
-export { OrgInfo } from './types/orgInfo';
+export { OrgInfo } from '@salesforce/salesforcedx-preview-core';
 
 /**
  * Creates a typed preview org descriptor. Extend this as preview-org

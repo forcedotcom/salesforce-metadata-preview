@@ -5,14 +5,22 @@
     "outDir": "out",
     "baseUrl": ".",
     "paths": {
-      "@salesforce/salesforcedx-utils-preview-org": ["../salesforcedx-utils-preview-org/src"]
+      "@salesforce/salesforcedx-preview-org-utils": ["../salesforcedx-preview-org-utils/src"],
+      "@salesforce/salesforcedx-preview-core": ["../salesforcedx-preview-core/src"],
+      "@salesforce/salesforcedx-metadata-preview-plugins": ["../salesforcedx-metadata-preview-plugins/src"]
     }
   },
   "exclude": ["node_modules", ".vscode-test", "out", "dist"],
   "include": ["src/**/*.ts", "test/**/*.ts"],
   "references": [
     {
-      "path": "../salesforcedx-utils-preview-org"
+      "path": "../salesforcedx-preview-org-utils"
+    },
+    {
+      "path": "../salesforcedx-preview-core"
+    },
+    {
+      "path": "../salesforcedx-metadata-preview-plugins"
     }
   ]
 }

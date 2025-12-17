@@ -5,6 +5,6 @@
     "outDir": "out",
     "tsBuildInfoFile": "tsconfig.tsbuildinfo"
   },
-  "exclude": ["node_modules", ".vscode-test", "out", "dist"],
+  "exclude": ["node_modules", "out"],
   "include": ["src/**/*.ts"]
 }

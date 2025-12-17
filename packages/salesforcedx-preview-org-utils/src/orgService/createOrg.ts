@@ -1,9 +1,12 @@
 import { Org } from '@salesforce/core';
-import { OrgInfo } from '../types/orgInfo';
+import { Logger, OrgInfo } from '@salesforce/salesforcedx-preview-core';
 
-export async function getOrCreatePreviewOrg() {
+const logger = new Logger('PreviewOrgService');
+
+export async function getOrCreatePreviewOrg(): Promise<OrgInfo | undefined> {
   // TODO: Code to create preview orgs
   // Returning current org for now
+  logger.info('Getting or creating preview org');
   return getOrgInfo();
 }
 
@@ -11,11 +14,13 @@ export async function getOrCreatePreviewOrg() {
  * Get Salesforce org info and authentication details
  *
  * @param orgAlias - Optional org alias or username, uses default org if not provided
- * @returns Promise resolving to org info or null if authentication fails
+ * @returns Promise resolving to org info or undefined if authentication fails
  */
 export async function getOrgInfo(orgAlias?: string): Promise<OrgInfo | undefined> {
+  logger.debug('Getting org info', { orgAlias });
   const org = await createOrg(orgAlias);
   if (!org) {
+    logger.warn('Failed to create org instance');
     return;
   }
 
@@ -23,7 +28,7 @@ export async function getOrgInfo(orgAlias?: string): Promise<OrgInfo | undefined
   const authInfo = connection.getAuthInfo();
   const authFields = authInfo.getFields();
 
-  return {
+  const orgInfo: OrgInfo = {
     apiVersion: connection.getApiVersion(),
     orgId: authFields.orgId ?? '',
     instanceUrl: connection.instanceUrl,
@@ -31,15 +36,20 @@ export async function getOrgInfo(orgAlias?: string): Promise<OrgInfo | undefined
     accessToken: connection.accessToken ?? '',
     orgAlias
   };
+
+  logger.info('Retrieved org info', { username: orgInfo.username, orgId: orgInfo.orgId });
+  return orgInfo;
 }
 
 async function createOrg(orgAlias?: string): Promise<Org | undefined> {
   try {
     if (!orgAlias) {
+      logger.debug('Creating org with default credentials');
       return await Org.create({});
     }
+    logger.debug('Creating org with alias', { orgAlias });
     return await Org.create({ aliasOrUsername: orgAlias });
   } catch (error) {
-    console.error('Failed to get SF org info:', error);
+    logger.error('Failed to get SF org info', error);
   }
 }
