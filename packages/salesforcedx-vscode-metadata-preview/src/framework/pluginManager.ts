@@ -1,21 +1,38 @@
-import { CustomAppMetadata } from '../metadata/customApp';
-import { PreviewPlugin } from '../sdk/previewPlugin';
-import { Logger } from '../logger/Logger';
+import { PreviewPlugin, Logger, UIService } from '@salesforce/salesforcedx-preview-core';
 import { minimatch } from 'minimatch';
+import { getAllPlugins } from '@salesforce/salesforcedx-metadata-preview-plugins';
 
 export class PluginManager {
   private plugins: Map<string, PreviewPlugin> = new Map();
   private logger: Logger;
+  private uiService: UIService;
 
-  constructor() {
+  constructor(uiService: UIService) {
     this.logger = new Logger('PluginManager');
+    this.uiService = uiService;
+    // Automatically load all plugins
+    this.loadPlugins();
   }
 
-  loadPlugins() {
-    const appMetadata = new CustomAppMetadata();
+  private loadPlugins(): void {
+    this.logger.info('Loading plugins...');
+    const plugins = getAllPlugins();
+    for (const plugin of plugins) {
+      this.registerPlugin(plugin);
+    }
+    this.logger.info(`Loaded ${plugins.length} plugin(s)`);
+  }
 
-    this.plugins.set(appMetadata.metadata.id, appMetadata);
-    this.logger.debug(`Loaded plugin: ${appMetadata.metadata.name}`);
+  registerPlugin(plugin: PreviewPlugin): void {
+    plugin.initialize(this.uiService);
+    this.plugins.set(plugin.metadata.id, plugin);
+    this.logger.debug(`Registered plugin: ${plugin.metadata.name}`, { id: plugin.metadata.id });
+  }
+
+  registerPlugins(plugins: PreviewPlugin[]): void {
+    for (const plugin of plugins) {
+      this.registerPlugin(plugin);
+    }
   }
 
   getPlugin(id: string): PreviewPlugin | undefined {

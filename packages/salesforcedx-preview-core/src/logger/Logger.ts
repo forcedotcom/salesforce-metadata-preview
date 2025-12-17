@@ -1,4 +1,9 @@
-import * as vscode from 'vscode';
+// Type definition for VS Code OutputChannel to avoid direct vscode dependency
+interface OutputChannel {
+  appendLine(value: string): void;
+  show(preserveFocus?: boolean): void;
+  dispose(): void;
+}
 
 export enum LogLevel {
   DEBUG = 0,
@@ -8,7 +13,7 @@ export enum LogLevel {
 }
 
 export class Logger {
-  private static sharedOutputChannel: vscode.OutputChannel;
+  private static sharedOutputChannel?: OutputChannel;
   private static logLevel: LogLevel = LogLevel.INFO;
   private className: string;
 
@@ -16,16 +21,11 @@ export class Logger {
     this.className = className;
   }
 
-  public static initializeOutputChannel(channelName: string = 'Metadata Preview'): void {
-    if (!Logger.sharedOutputChannel) {
-      Logger.sharedOutputChannel = vscode.window.createOutputChannel(channelName);
-    }
+  public static initializeOutputChannel(outputChannel: OutputChannel): void {
+    Logger.sharedOutputChannel = outputChannel;
   }
 
-  public static getOutputChannel(): vscode.OutputChannel {
-    if (!Logger.sharedOutputChannel) {
-      throw new Error('Logger output channel not initialized. Call Logger.initializeOutputChannel() first.');
-    }
+  public static getOutputChannel(): OutputChannel | undefined {
     return Logger.sharedOutputChannel;
   }
 
@@ -36,6 +36,7 @@ export class Logger {
   public static disposeOutputChannel(): void {
     if (Logger.sharedOutputChannel) {
       Logger.sharedOutputChannel.dispose();
+      Logger.sharedOutputChannel = undefined;
     }
   }
 
@@ -65,10 +66,10 @@ export class Logger {
       this.log('ERROR', message, ...args);
 
       if (errorMessage) {
-        Logger.sharedOutputChannel.appendLine(`  Error: ${errorMessage}`);
+        this.logToOutput(`  Error: ${errorMessage}`);
       }
       if (errorStack) {
-        Logger.sharedOutputChannel.appendLine(`  Stack: ${errorStack}`);
+        this.logToOutput(`  Stack: ${errorStack}`);
       }
     }
   }
@@ -76,7 +77,17 @@ export class Logger {
   private log(level: string, message: string, ...args: any[]): void {
     const timestamp = new Date().toISOString();
     const formattedMessage = this.formatMessage(message, ...args);
-    Logger.sharedOutputChannel.appendLine(`[${timestamp}] [${level}] [${this.className}] ${formattedMessage}`);
+    const logLine = `[${timestamp}] [${level}] [${this.className}] ${formattedMessage}`;
+    this.logToOutput(logLine);
+  }
+
+  private logToOutput(message: string): void {
+    if (Logger.sharedOutputChannel) {
+      Logger.sharedOutputChannel.appendLine(message);
+    } else {
+      // Fallback to console when output channel is not initialized
+      console.log(message);
+    }
   }
 
   private formatMessage(message: string, ...args: any[]): string {
@@ -101,6 +112,8 @@ export class Logger {
   }
 
   public show(): void {
-    Logger.sharedOutputChannel.show(true);
+    if (Logger.sharedOutputChannel) {
+      Logger.sharedOutputChannel.show(true);
+    }
   }
 }

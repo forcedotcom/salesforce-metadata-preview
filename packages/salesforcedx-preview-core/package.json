@@ -1,0 +1,21 @@
+{
+  "name": "@salesforce/salesforcedx-preview-core",
+  "displayName": "Salesforce DX Preview Core",
+  "version": "0.0.1",
+  "description": "Core framework and SDK for Salesforce metadata preview plugins.",
+  "license": "BSD-3-Clause",
+  "private": true,
+  "main": "out/src",
+  "scripts": {
+    "compile": "tsc --build",
+    "watch": "tsc -watch -p ./",
+    "clean": "shx rm -rf out && shx rm -rf coverage && shx rm -rf tsconfig.tsbuildinfo",
+    "test": "echo \"No tests yet\"",
+    "lint": "echo \"No lint configured\""
+  },
+  "dependencies": {},
+  "devDependencies": {
+    "shx": "^0.3.4",
+    "typescript": "^5.6.0"
+  }
+}

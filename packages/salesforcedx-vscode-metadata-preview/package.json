@@ -30,8 +30,10 @@
   },
   "dependencies": {
     "@salesforce/core": "^8.24.0",
-    "@salesforce/salesforcedx-utils-preview-org": "file:../salesforcedx-utils-preview-org",
-    "open": "^8.4.2"
+    "@salesforce/salesforcedx-preview-org-utils": "file:../salesforcedx-preview-org-utils",
+    "@salesforce/salesforcedx-preview-core": "file:../salesforcedx-preview-core",
+    "@salesforce/salesforcedx-metadata-preview-plugins": "file:../salesforcedx-metadata-preview-plugins",
+    "minimatch": "^9.0.5"
   },
   "devDependencies": {
     "@types/node": ">=18.0.0",

@@ -1,6 +1,6 @@
 {
-  "name": "@salesforce/salesforcedx-utils-preview-org",
-  "displayName": "Salesforce DX Utils - Preview Org",
+  "name": "@salesforce/salesforcedx-preview-org-utils",
+  "displayName": "Salesforce DX Preview Org Utils",
   "version": "0.0.1",
   "description": "Shared utilities for preview org workflows used by the metadata previewer.",
   "license": "BSD-3-Clause",
@@ -14,7 +14,8 @@
     "lint": "echo \"No lint configured\""
   },
   "dependencies": {
-    "@salesforce/core": "^8.24.0"
+    "@salesforce/core": "^8.24.0",
+    "@salesforce/salesforcedx-preview-core": "file:../salesforcedx-preview-core"
   },
   "devDependencies": {
     "shx": "^0.3.4",

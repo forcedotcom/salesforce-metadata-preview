@@ -1,24 +1,27 @@
 import * as vscode from 'vscode';
 import { previewMetadata } from './commands/previewMetadata';
+import { Logger } from '@salesforce/salesforcedx-preview-core';
 import { PluginManager } from './framework/pluginManager';
-import { Logger } from './logger/Logger';
+import { VSCodeUIService } from './ui/VSCodeUIService';
 
 export function activate(context: vscode.ExtensionContext) {
   // Initialize shared output channel
-  Logger.initializeOutputChannel('Metadata Preview');
+  const outputChannel = vscode.window.createOutputChannel('Metadata Preview');
+  Logger.initializeOutputChannel(outputChannel);
 
   const logger = new Logger('Extension');
   logger.info('Activating Salesforce Metadata Previewer extension');
 
-  // Load all plugins
-  const pluginManager = new PluginManager();
-  pluginManager.loadPlugins();
+  // Create UI service
+  const uiService = new VSCodeUIService();
+
+  // Create plugin manager (automatically loads all plugins)
+  const pluginManager = new PluginManager(uiService);
 
   logger.info(`Loaded ${pluginManager.getPlugins().length} plugin(s)`);
-  console.log(`Loaded ${pluginManager.getPlugins().length} plugin(s)`);
 
-  // Register command with pluginManager
-  const previewMetadataCmd = previewMetadata(pluginManager);
+  // Register command with pluginManager and uiService
+  const previewMetadataCmd = previewMetadata(pluginManager, uiService);
   context.subscriptions.push(previewMetadataCmd);
 
   logger.info('Extension activation complete');

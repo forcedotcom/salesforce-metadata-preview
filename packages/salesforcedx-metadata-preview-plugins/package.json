@@ -1,0 +1,24 @@
+{
+  "name": "@salesforce/salesforcedx-metadata-preview-plugins",
+  "displayName": "Salesforce DX Metadata Preview Plugins",
+  "version": "0.0.1",
+  "description": "Plugin implementations for previewing Salesforce metadata types.",
+  "license": "BSD-3-Clause",
+  "private": true,
+  "main": "out/src",
+  "scripts": {
+    "compile": "tsc --build",
+    "watch": "tsc -watch -p ./",
+    "clean": "shx rm -rf out && shx rm -rf coverage && shx rm -rf tsconfig.tsbuildinfo",
+    "test": "echo \"No tests yet\"",
+    "lint": "echo \"No lint configured\""
+  },
+  "dependencies": {
+    "@salesforce/salesforcedx-preview-core": "file:../salesforcedx-preview-core",
+    "open": "^8.4.2"
+  },
+  "devDependencies": {
+    "shx": "^0.3.4",
+    "typescript": "^5.6.0"
+  }
+}
