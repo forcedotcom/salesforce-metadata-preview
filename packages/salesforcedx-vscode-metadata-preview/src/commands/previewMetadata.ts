@@ -1,7 +1,10 @@
 import * as vscode from 'vscode';
+import * as path from 'path';
+import * as fs from 'fs';
 import { Logger, UIService } from '@salesforce/salesforcedx-preview-core';
-import { getOrCreatePreviewOrg } from '@salesforce/salesforcedx-preview-org-utils';
+import { getOrCreatePreviewOrg, deployMetadata } from '@salesforce/salesforcedx-preview-org-utils';
 import { PluginManager } from '../framework/pluginManager';
+import { DEFAULT_PROJECT_SOURCE } from '../constants/constants';
 
 export const previewMetadata = (pluginManager: PluginManager, uiService: UIService) => {
   const logger = new Logger('PreviewMetadataCommand');
@@ -47,6 +50,23 @@ export const previewMetadata = (pluginManager: PluginManager, uiService: UIServi
         logger.warn('No org selected for preview');
         uiService.showError('No org selected for preview');
         return;
+      }
+
+      // Deploy current metadata to the org
+      const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+      if (workspaceRoot) {
+        const projectSourcePath = path.join(workspaceRoot, DEFAULT_PROJECT_SOURCE);
+
+        if (fs.existsSync(projectSourcePath)) {
+          logger.info('Deploying metadata', { projectSourcePath });
+          await deployMetadata(orgInfo, projectSourcePath, uiService);
+        } else {
+          logger.warn('Project source path does not exist', { projectSourcePath });
+          uiService.showWarning(`Project source path does not exist: ${projectSourcePath}`);
+        }
+      } else {
+        logger.warn('No workspace folder found');
+        uiService.showWarning('No workspace folder found for deployment');
       }
 
       logger.info('Opening preview', { org: orgInfo.orgAlias || orgInfo.username });
