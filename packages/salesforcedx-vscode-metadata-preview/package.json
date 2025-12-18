@@ -1,9 +1,9 @@
 {
-  "name": "@salesforce/salesforcedx-vscode-metadata-preview",
+  "name": "salesforcedx-vscode-metadata-preview",
   "displayName": "Salesforce Metadata Previewer",
   "description": "VS Code extension for previewing Salesforce metadata.",
   "version": "0.0.1",
-  "publisher": "your-publisher-id",
+  "publisher": "salesforce",
   "private": true,
   "engines": {
     "vscode": "^1.85.0"
