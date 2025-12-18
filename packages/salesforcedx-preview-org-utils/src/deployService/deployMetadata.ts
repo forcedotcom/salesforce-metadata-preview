@@ -19,6 +19,11 @@ export const deployMetadata = async (orgInfo: OrgInfo, projectSource: string, ui
       logger.info(message);
     });
 
+    // Attach error listener
+    deploy.onError(error => {
+      logger.error('Deploy error occurred', error);
+    });
+
     const deployResult = await deploy.pollStatus();
 
     logger.info('Deploy completed', { success: deployResult.response.success });

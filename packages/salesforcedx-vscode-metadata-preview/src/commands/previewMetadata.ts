@@ -53,13 +53,21 @@ export const previewMetadata = (pluginManager: PluginManager, uiService: UIServi
       }
 
       // Deploy current metadata to the org
+      let deploySuccessful = false;
       const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
       if (workspaceRoot) {
         const projectSourcePath = path.join(workspaceRoot, DEFAULT_PROJECT_SOURCE);
 
         if (fs.existsSync(projectSourcePath)) {
           logger.info('Deploying metadata', { projectSourcePath });
-          await deployMetadata(orgInfo, projectSourcePath, uiService);
+          const deployResult = await deployMetadata(orgInfo, projectSourcePath, uiService);
+          deploySuccessful = deployResult?.response?.success ?? false;
+
+          if (!deploySuccessful) {
+            logger.error('Deployment failed');
+            uiService.showError('Deployment failed. Preview will not be opened.');
+            return;
+          }
         } else {
           logger.warn('Project source path does not exist', { projectSourcePath });
           uiService.showWarning(`Project source path does not exist: ${projectSourcePath}`);
