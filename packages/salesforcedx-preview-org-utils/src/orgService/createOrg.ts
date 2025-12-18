@@ -1,7 +1,7 @@
 import { Org } from '@salesforce/core';
 import { Logger, OrgInfo } from '@salesforce/salesforcedx-preview-core';
 
-const logger = new Logger('PreviewOrgService');
+const logger = new Logger('CreateOrgService');
 
 export async function getOrCreatePreviewOrg(): Promise<OrgInfo | undefined> {
   // TODO: Code to create preview orgs

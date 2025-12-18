@@ -9,7 +9,5 @@ export { CustomAppMetadata } from './metadata/customApp';
  * @returns Array of PreviewPlugin instances
  */
 export function getAllPlugins(): PreviewPlugin[] {
-  return [
-    new CustomAppMetadata()
-  ];
+  return [new CustomAppMetadata()];
 }
