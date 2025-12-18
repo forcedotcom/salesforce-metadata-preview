@@ -62,12 +62,6 @@ export const previewMetadata = (pluginManager: PluginManager, uiService: UIServi
           logger.info('Deploying metadata', { projectSourcePath });
           const deployResult = await deployMetadata(orgInfo, projectSourcePath, uiService);
           deploySuccessful = deployResult?.response?.success ?? false;
-
-          if (!deploySuccessful) {
-            logger.error('Deployment failed');
-            uiService.showError('Deployment failed. Preview will not be opened.');
-            return;
-          }
         } else {
           logger.warn('Project source path does not exist', { projectSourcePath });
           uiService.showWarning(`Project source path does not exist: ${projectSourcePath}`);
@@ -75,6 +69,12 @@ export const previewMetadata = (pluginManager: PluginManager, uiService: UIServi
       } else {
         logger.warn('No workspace folder found');
         uiService.showWarning('No workspace folder found for deployment');
+      }
+
+      if (!deploySuccessful) {
+        logger.error('Deployment failed');
+        uiService.showError('Deployment failed. Preview will not be opened.');
+        return;
       }
 
       logger.info('Opening preview', { org: orgInfo.orgAlias || orgInfo.username });
