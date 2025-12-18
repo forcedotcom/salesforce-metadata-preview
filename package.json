@@ -12,12 +12,14 @@
     "lint": "lerna run lint --stream",
     "format": "prettier --check .",
     "format:write": "prettier --write .",
-    "clean": "lerna run clean --stream"
+    "clean": "lerna run clean --stream",
+    "prepare": "husky"
   },
   "devDependencies": {
     "@typescript-eslint/eslint-plugin": "^8.49.0",
     "@typescript-eslint/parser": "^8.49.0",
     "eslint": "^9.39.1",
+    "husky": "^9.1.7",
     "lerna": "^9.0.3",
     "prettier": "^3.4.1",
     "typescript": "^5.9.3"
