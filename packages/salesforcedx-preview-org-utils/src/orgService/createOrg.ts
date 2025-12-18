@@ -1,13 +1,15 @@
 import { Org } from '@salesforce/core';
-import { Logger, OrgInfo } from '@salesforce/salesforcedx-preview-core';
+import { Logger, OrgInfo, UIService } from '@salesforce/salesforcedx-preview-core';
 
 const logger = new Logger('CreateOrgService');
 
-export async function getOrCreatePreviewOrg(): Promise<OrgInfo | undefined> {
+export async function getOrCreatePreviewOrg(uiService: UIService): Promise<OrgInfo | undefined> {
   // TODO: Code to create preview orgs
   // Returning current org for now
   logger.info('Getting or creating preview org');
-  return getOrgInfo();
+  return uiService.withProgress('Getting org info...', async () => {
+    return getOrgInfo();
+  });
 }
 
 /**
