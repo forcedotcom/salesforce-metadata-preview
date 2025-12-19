@@ -34,9 +34,7 @@ export function activate(context: vscode.ExtensionContext) {
   };
 
   // Update on editor change
-  context.subscriptions.push(
-    vscode.window.onDidChangeActiveTextEditor(updatePreviewContext)
-  );
+  context.subscriptions.push(vscode.window.onDidChangeActiveTextEditor(updatePreviewContext));
 
   // Update for initial active editor
   updatePreviewContext(vscode.window.activeTextEditor);
