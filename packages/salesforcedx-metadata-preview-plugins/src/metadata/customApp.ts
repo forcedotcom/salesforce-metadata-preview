@@ -21,7 +21,8 @@ export class CustomAppMetadata implements PreviewPlugin {
     description: 'Preview and manage Salesforce Custom Applications',
     author: 'Salesforce',
     filePatterns: ['**/*.app-meta.xml'],
-    supportsPreviewInIDE: false
+    supportsPreviewInIDE: false,
+    assignPermsets: true
   };
 
   async openPreview(org: OrgInfo, filePath: string): Promise<void> {

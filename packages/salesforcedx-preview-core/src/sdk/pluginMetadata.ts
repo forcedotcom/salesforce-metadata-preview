@@ -24,4 +24,7 @@ export interface PluginMetadata {
 
   /** Informs if a plugin supports preview in IDE */
   supportsPreviewInIDE: boolean;
+
+  /** Indicates if permission sets should be assigned before preview (default: false) */
+  assignPermsets?: boolean;
 }
