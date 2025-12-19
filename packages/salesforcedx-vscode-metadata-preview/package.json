@@ -19,9 +19,18 @@
     "commands": [
       {
         "command": "sf.metadata.preview",
-        "title": "Salesforce Metadata Previewer: Open Metadata Preview"
+        "title": "Preview in Org"
       }
-    ]
+    ],
+    "menus": {
+      "editor/title": [
+        {
+          "command": "sf.metadata.preview",
+          "when": "sf.metadata.previewSupported",
+          "group": "navigation@1"
+        }
+      ]
+    }
   },
   "scripts": {
     "vscode:prepublish": "npm run compile",

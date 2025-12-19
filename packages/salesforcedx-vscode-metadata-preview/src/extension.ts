@@ -22,6 +22,25 @@ export function activate(context: vscode.ExtensionContext) {
 
   logger.info(`Loaded ${pluginManager.getPlugins().length} plugin(s)`);
 
+  // Update context for active editor to show/hide preview button
+  const updatePreviewContext = (editor: vscode.TextEditor | undefined) => {
+    if (editor) {
+      const filePath = editor.document.uri.fsPath;
+      const plugin = pluginManager.findPluginForFile(filePath);
+      vscode.commands.executeCommand('setContext', 'sf.metadata.previewSupported', !!plugin);
+    } else {
+      vscode.commands.executeCommand('setContext', 'sf.metadata.previewSupported', false);
+    }
+  };
+
+  // Update on editor change
+  context.subscriptions.push(
+    vscode.window.onDidChangeActiveTextEditor(updatePreviewContext)
+  );
+
+  // Update for initial active editor
+  updatePreviewContext(vscode.window.activeTextEditor);
+
   const workspaceFolder = vscode.workspace.workspaceFolders?.[0];
 
   if (workspaceFolder) {
