@@ -2,13 +2,13 @@ import * as vscode from 'vscode';
 import * as path from 'path';
 import * as fs from 'fs';
 import { Logger, UIService } from '@salesforce/salesforcedx-preview-core';
-import { PreviewOrchestrator } from '@salesforce/salesforcedx-preview-org-utils';
+import { PreviewOrchestrator, OrgManager } from '@salesforce/salesforcedx-preview-org-utils';
 import { PluginManager } from '../framework/pluginManager';
 import { DEFAULT_PROJECT_SOURCE } from '../constants/constants';
 
-export const previewMetadata = (pluginManager: PluginManager, uiService: UIService) => {
+export const previewMetadata = (pluginManager: PluginManager, uiService: UIService, orgManager: OrgManager) => {
   const logger = new Logger('PreviewMetadataCommand');
-  const orchestrator = new PreviewOrchestrator(uiService);
+  const orchestrator = new PreviewOrchestrator(uiService, orgManager);
 
   return vscode.commands.registerCommand('sf.metadata.preview', async (uri?: vscode.Uri) => {
     logger.info('Preview metadata command invoked');

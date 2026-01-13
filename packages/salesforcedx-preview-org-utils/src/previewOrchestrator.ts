@@ -1,16 +1,19 @@
 import * as path from 'path';
 import * as fs from 'fs';
 import { Logger, OrgInfo, UIService } from '@salesforce/salesforcedx-preview-core';
-import { createOrgUtils, OrgUtilsContext } from './serviceContext';
+import { createOrgUtils, OrgUtilsContext } from './orgUtils';
+import { OrgManager } from './orgManager';
 
 export class PreviewOrchestrator {
   private uiService: UIService;
   private orgUtils: OrgUtilsContext;
+  private orgManager: OrgManager;
 
   private logger: Logger = new Logger('PreviewOrchestrator');
 
-  constructor(uiService: UIService) {
+  constructor(uiService: UIService, orgManager: OrgManager) {
     this.uiService = uiService;
+    this.orgManager = orgManager;
     this.orgUtils = createOrgUtils(uiService);
   }
 
@@ -18,7 +21,7 @@ export class PreviewOrchestrator {
     // Create a preview org if not available
     let orgInfo;
     try {
-      orgInfo = await this.orgUtils.getOrCreatePreviewOrg();
+      orgInfo = await this.orgManager.getOrCreatePreviewOrg(this.uiService);
     } catch (error) {
       this.logger.error('Failed to get or create preview org', error);
       this.uiService.showError(`Failed to get or create preview org: ${error}`);

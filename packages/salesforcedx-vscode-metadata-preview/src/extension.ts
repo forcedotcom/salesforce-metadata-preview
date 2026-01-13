@@ -5,6 +5,7 @@ import { PluginManager } from './framework/pluginManager';
 import { VSCodeUIService } from './ui/VSCodeUIService';
 import { registerWatcherEvents } from './watchers/watcherHandlers';
 import { DEFAULT_PROJECT_SOURCE } from './constants/constants';
+import { OrgManager } from '@salesforce/salesforcedx-preview-org-utils';
 
 export function activate(context: vscode.ExtensionContext) {
   // Initialize shared output channel
@@ -41,6 +42,9 @@ export function activate(context: vscode.ExtensionContext) {
 
   const workspaceFolder = vscode.workspace.workspaceFolders?.[0];
 
+  // Create an instance of org manager
+  const orgManager = new OrgManager();
+
   if (workspaceFolder) {
     // This watches everything inside ${DEFAULT_PROJECT_SOURCE} recursively
     const pattern = new vscode.RelativePattern(workspaceFolder, `${DEFAULT_PROJECT_SOURCE}/**/*`);
@@ -48,13 +52,13 @@ export function activate(context: vscode.ExtensionContext) {
     // Create the watcher using the pattern
     const watcher = vscode.workspace.createFileSystemWatcher(pattern);
 
-    registerWatcherEvents(watcher);
+    registerWatcherEvents(watcher, orgManager);
 
     context.subscriptions.push(watcher);
   }
 
-  // Register command with pluginManager and uiService
-  const previewMetadataCmd = previewMetadata(pluginManager, uiService);
+  // Register command with pluginManager, uiService, and orgManager
+  const previewMetadataCmd = previewMetadata(pluginManager, uiService, orgManager);
   context.subscriptions.push(previewMetadataCmd);
 
   logger.info('Extension activation complete');
