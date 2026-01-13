@@ -1,5 +1,5 @@
 import { UIService, OrgInfo } from '@salesforce/salesforcedx-preview-core';
-import { getOrCreatePreviewOrg as getOrCreatePreviewOrgImpl, getOrgInfo } from './orgService/createOrg';
+import { getOrgInfo } from './orgManager';
 import { deployMetadata as deployMetadataImpl } from './deployService/deployMetadata';
 import { assignPermset as assignPermsetImpl } from './accessService/assignPermset';
 
@@ -8,13 +8,6 @@ import { assignPermset as assignPermsetImpl } from './accessService/assignPermse
  */
 export class OrgUtilsContext {
   constructor(private uiService: UIService) {}
-
-  /**
-   * Get or create a preview org
-   */
-  async getOrCreatePreviewOrg(): Promise<OrgInfo | undefined> {
-    return getOrCreatePreviewOrgImpl(this.uiService);
-  }
 
   /**
    * Get org info for a specific org alias
@@ -27,14 +20,28 @@ export class OrgUtilsContext {
    * Deploy metadata to an org
    */
   async deployMetadata(orgInfo: OrgInfo, projectSource: string) {
-    return deployMetadataImpl(orgInfo, projectSource, this.uiService);
+    try {
+      return await this.uiService.withProgress('Deploying metadata to org...', async () => {
+        return await deployMetadataImpl(orgInfo, projectSource);
+      });
+    } catch (error) {
+      this.uiService.showError(`Failed to deploy metadata: ${error}`);
+      throw error;
+    }
   }
 
   /**
    * Assign permission sets to a user
    */
   async assignPermset(orgInfo: OrgInfo, permsetNames: string[]) {
-    return assignPermsetImpl(orgInfo, permsetNames, this.uiService);
+    try {
+      return await this.uiService.withProgress(`Assigning permission sets: ${permsetNames.join(', ')}...`, async () => {
+        return await assignPermsetImpl(orgInfo, permsetNames);
+      });
+    } catch (error) {
+      this.uiService.showError(`Failed to assign permission sets: ${error}`);
+      throw error;
+    }
   }
 }
 
