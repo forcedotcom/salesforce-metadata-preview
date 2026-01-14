@@ -43,7 +43,7 @@ export function activate(context: vscode.ExtensionContext) {
   const workspaceFolder = vscode.workspace.workspaceFolders?.[0];
 
   // Create an instance of org manager
-  const orgManager = new OrgManager();
+  const orgManager = new OrgManager(uiService);
 
   if (workspaceFolder) {
     // This watches everything inside ${DEFAULT_PROJECT_SOURCE} recursively

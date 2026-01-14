@@ -8,11 +8,16 @@ const logger = new Logger('OrgManager');
  */
 export class OrgManager {
   private currentOrg: OrgInfo | undefined;
+  private readonly uiService: UIService;
+
+  constructor(uiService: UIService) {
+    this.uiService = uiService;
+  }
 
   /**
    * Get the current org or create a new preview org if none exists
    */
-  async getOrCreatePreviewOrg(uiService: UIService): Promise<OrgInfo | undefined> {
+  async getOrCreatePreviewOrg(): Promise<OrgInfo | undefined> {
     if (this.currentOrg) {
       logger.info('Returning existing preview org', { username: this.currentOrg.username });
       return this.currentOrg;
@@ -21,7 +26,7 @@ export class OrgManager {
     // TODO: Code to create preview orgs
     // Returning current org for now
     logger.info('Getting or creating preview org');
-    this.currentOrg = await uiService.withProgress('Getting org info...', async () => {
+    this.currentOrg = await this.uiService.withProgress('Getting org info...', async () => {
       return getOrgInfo();
     });
 
