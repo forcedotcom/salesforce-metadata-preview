@@ -3,9 +3,9 @@ import { minimatch } from 'minimatch';
 import { getAllPlugins } from '@salesforce/salesforcedx-metadata-preview-plugins';
 
 export class PluginManager {
-  private plugins: Map<string, PreviewPlugin> = new Map();
-  private logger: Logger;
-  private uiService: UIService;
+  private readonly plugins: Map<string, PreviewPlugin> = new Map();
+  private readonly logger: Logger;
+  private readonly uiService: UIService;
 
   constructor(uiService: UIService) {
     this.logger = new Logger('PluginManager');
