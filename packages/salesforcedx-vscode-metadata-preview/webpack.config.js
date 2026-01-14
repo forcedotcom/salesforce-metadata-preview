@@ -18,7 +18,9 @@ const config = (env, argv) => {
       ignored: ['**/node_modules', '**/dist', '**/out']
     },
     externals: {
-      vscode: 'commonjs vscode'
+      vscode: 'commonjs vscode',
+      '@salesforce/core': 'commonjs @salesforce/core',
+      '@salesforce/source-deploy-retrieve': 'commonjs @salesforce/source-deploy-retrieve'
     },
     resolve: {
       extensions: ['.ts', '.js'],

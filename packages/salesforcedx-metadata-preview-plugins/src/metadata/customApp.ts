@@ -1,13 +1,26 @@
 // Implement PluginMetadata for Custom App
-import { PluginMetadata, PreviewPlugin, Logger, OrgInfo, UIService } from '@salesforce/salesforcedx-preview-core';
+import {
+  PluginMetadata,
+  PreviewPlugin,
+  Logger,
+  OrgInfo,
+  UIService,
+  SalesforceQueryService
+} from '@salesforce/salesforcedx-preview-core';
 import open from 'open';
 
+interface AppDefinitionRecord {
+  DurableId: string;
+}
+
 export class CustomAppMetadata implements PreviewPlugin {
-  private logger: Logger;
+  private readonly logger: Logger;
+  private readonly queryService: SalesforceQueryService;
   private uiService!: UIService;
 
   constructor() {
     this.logger = new Logger('CustomAppMetadata');
+    this.queryService = new SalesforceQueryService();
   }
 
   initialize(uiService: UIService): void {
@@ -56,13 +69,18 @@ export class CustomAppMetadata implements PreviewPlugin {
       `SELECT DurableId FROM AppDefinition WHERE Label LIKE '${appName}'`
     ];
 
-    const { instanceUrl, accessToken } = org;
+    const { instanceUrl, accessToken, apiVersion } = org;
 
     for (const query of queries) {
       try {
-        const durableId = await this.executeQuery(instanceUrl, accessToken, query);
-        if (durableId) {
-          return durableId;
+        const result = await this.queryService.executeQuery<AppDefinitionRecord>(
+          instanceUrl,
+          accessToken,
+          apiVersion,
+          query
+        );
+        if (result && result.records.length > 0) {
+          return result.records[0].DurableId;
         }
       } catch (error) {
         this.logger.error('Query failed', { query, error });
@@ -70,23 +88,5 @@ export class CustomAppMetadata implements PreviewPlugin {
     }
 
     return undefined;
-  }
-
-  private async executeQuery(instanceUrl: string, accessToken: string, query: string): Promise<string | null> {
-    const apiUrl = `${instanceUrl}/services/data/v64.0/query?q=${query.replace(/\s/g, '+')}`;
-    const response = await fetch(apiUrl, {
-      method: 'GET',
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-        'Content-Type': 'application/json'
-      }
-    });
-
-    const data: any = await response.json();
-    if (data?.done && data.records?.length > 0) {
-      return data.records[0]?.DurableId || null;
-    }
-
-    return null;
   }
 }

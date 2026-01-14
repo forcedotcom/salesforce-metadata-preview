@@ -20,28 +20,18 @@ export class OrgUtilsContext {
    * Deploy metadata to an org
    */
   async deployMetadata(orgInfo: OrgInfo, projectSource: string) {
-    try {
-      return await this.uiService.withProgress('Deploying metadata to org...', async () => {
-        return await deployMetadataImpl(orgInfo, projectSource);
-      });
-    } catch (error) {
-      this.uiService.showError(`Failed to deploy metadata: ${error}`);
-      throw error;
-    }
+    return this.uiService.withProgress('Deploying metadata to org...', async () => {
+      return deployMetadataImpl(orgInfo, projectSource);
+    });
   }
 
   /**
    * Assign permission sets to a user
    */
   async assignPermset(orgInfo: OrgInfo, permsetNames: string[]) {
-    try {
-      return await this.uiService.withProgress(`Assigning permission sets: ${permsetNames.join(', ')}...`, async () => {
-        return await assignPermsetImpl(orgInfo, permsetNames);
-      });
-    } catch (error) {
-      this.uiService.showError(`Failed to assign permission sets: ${error}`);
-      throw error;
-    }
+    return this.uiService.withProgress(`Assigning permission sets: ${permsetNames.join(', ')}...`, async () => {
+      return assignPermsetImpl(orgInfo, permsetNames);
+    });
   }
 }
 

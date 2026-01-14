@@ -1,20 +1,29 @@
-import * as path from 'path';
-import * as fs from 'fs';
 import { Logger, OrgInfo, UIService } from '@salesforce/salesforcedx-preview-core';
 import { createOrgUtils, OrgUtilsContext } from './orgUtils';
 import { OrgManager } from './orgManager';
+import { PermissionSetScanner } from './accessService/permissionSetScanner';
 
 export class PreviewOrchestrator {
-  private uiService: UIService;
-  private orgUtils: OrgUtilsContext;
-  private orgManager: OrgManager;
+  private readonly uiService: UIService;
+  private readonly orgUtils: OrgUtilsContext;
+  private readonly orgManager: OrgManager;
+  private readonly permissionSetScanner: PermissionSetScanner;
 
-  private logger: Logger = new Logger('PreviewOrchestrator');
+  private readonly logger: Logger = new Logger('PreviewOrchestrator');
 
   constructor(uiService: UIService, orgManager: OrgManager) {
     this.uiService = uiService;
     this.orgManager = orgManager;
     this.orgUtils = createOrgUtils(uiService);
+    this.permissionSetScanner = new PermissionSetScanner();
+  }
+
+  /**
+   * Centralized error handling for preview orchestration operations
+   */
+  private handleError(message: string, error: unknown): void {
+    this.logger.error(message, error);
+    this.uiService.showError(`${message}: ${error}`);
   }
 
   async setupPreviewOrg(projectSourcePath: string, assignPermsets: boolean = false): Promise<OrgInfo | undefined> {
@@ -23,8 +32,7 @@ export class PreviewOrchestrator {
     try {
       orgInfo = await this.orgManager.getOrCreatePreviewOrg();
     } catch (error) {
-      this.logger.error('Failed to get or create preview org', error);
-      this.uiService.showError(`Failed to get or create preview org: ${error}`);
+      this.handleError('Failed to get or create preview org', error);
       return;
     }
 
@@ -42,8 +50,7 @@ export class PreviewOrchestrator {
       const deployResult = await this.orgUtils.deployMetadata(orgInfo, projectSourcePath);
       deploySuccessful = deployResult?.response?.success ?? false;
     } catch (error) {
-      this.logger.error('Failed to deploy metadata', error);
-      this.uiService.showError(`Failed to deploy metadata: ${error}`);
+      this.handleError('Failed to deploy metadata', error);
       return;
     }
 
@@ -55,28 +62,18 @@ export class PreviewOrchestrator {
 
     // Assign permsets if requested
     if (assignPermsets) {
-      const permsetPath = path.join(projectSourcePath, 'permissionsets');
+      try {
+        const permsetFiles = this.permissionSetScanner.scanPermissionSets(projectSourcePath);
 
-      if (fs.existsSync(permsetPath)) {
-        try {
-          const permsetFiles = fs
-            .readdirSync(permsetPath)
-            .filter(file => file.endsWith('.permissionset-meta.xml'))
-            .map(file => file.replace('.permissionset-meta.xml', ''));
-
-          if (permsetFiles.length > 0) {
-            this.logger.info('Found permission sets to assign', { permsets: permsetFiles });
-            await this.orgUtils.assignPermset(orgInfo, permsetFiles);
-          } else {
-            this.logger.debug('No permission sets found to assign');
-          }
-        } catch (error) {
-          this.logger.error('Failed to assign permission sets', error);
-          this.uiService.showError(`Failed to assign permission sets: ${error}`);
-          return;
+        if (permsetFiles.length > 0) {
+          this.logger.info('Assigning permission sets', { permsets: permsetFiles });
+          await this.orgUtils.assignPermset(orgInfo, permsetFiles);
+        } else {
+          this.logger.debug('No permission sets found to assign');
         }
-      } else {
-        this.logger.debug('Permission sets directory does not exist', { permsetPath });
+      } catch (error) {
+        this.handleError('Failed to assign permission sets', error);
+        return;
       }
     }
 
