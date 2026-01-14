@@ -43,7 +43,6 @@
     "package": "npm run compile:prod && vsce package --no-dependencies"
   },
   "dependencies": {
-    "@salesforce/core": "^8.24.0",
     "@salesforce/salesforcedx-metadata-preview-plugins": "file:../salesforcedx-metadata-preview-plugins",
     "@salesforce/salesforcedx-preview-core": "file:../salesforcedx-preview-core",
     "@salesforce/salesforcedx-preview-org-utils": "file:../salesforcedx-preview-org-utils",
