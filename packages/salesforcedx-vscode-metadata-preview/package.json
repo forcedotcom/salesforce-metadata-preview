@@ -11,7 +11,7 @@
   "categories": [
     "Other"
   ],
-  "main": "./out/extension.js",
+  "main": "./dist/extension.js",
   "activationEvents": [
     "onStartupFinished"
   ],
@@ -33,18 +33,20 @@
     }
   },
   "scripts": {
-    "vscode:prepublish": "npm run compile",
-    "compile": "tsc --build",
-    "watch": "tsc -watch -p ./",
+    "vscode:prepublish": "npm run compile:prod",
+    "compile": "webpack --mode development",
+    "compile:prod": "webpack --mode production",
+    "watch": "webpack --mode development --watch",
     "lint": "eslint . --ext ts",
     "lint:fix": "npm run lint -- --fix",
-    "clean": "shx rm -rf out && shx rm -rf coverage && shx rm -rf tsconfig.tsbuildinfo"
+    "clean": "shx rm -rf out && shx rm -rf dist && shx rm -rf coverage && shx rm -rf tsconfig.tsbuildinfo",
+    "package": "npm run compile:prod && vsce package --no-dependencies"
   },
   "dependencies": {
     "@salesforce/core": "^8.24.0",
-    "@salesforce/salesforcedx-preview-org-utils": "file:../salesforcedx-preview-org-utils",
-    "@salesforce/salesforcedx-preview-core": "file:../salesforcedx-preview-core",
     "@salesforce/salesforcedx-metadata-preview-plugins": "file:../salesforcedx-metadata-preview-plugins",
+    "@salesforce/salesforcedx-preview-core": "file:../salesforcedx-preview-core",
+    "@salesforce/salesforcedx-preview-org-utils": "file:../salesforcedx-preview-org-utils",
     "minimatch": "^9.0.5"
   },
   "devDependencies": {
@@ -52,8 +54,12 @@
     "@types/vscode": "^1.85.0",
     "@typescript-eslint/eslint-plugin": "^8.0.0",
     "@typescript-eslint/parser": "^8.0.0",
+    "@vscode/vsce": "^3.2.1",
     "eslint": "^9.0.0",
     "shx": "^0.3.4",
-    "typescript": "^5.6.0"
+    "ts-loader": "^9.5.4",
+    "typescript": "^5.6.0",
+    "webpack": "^5.104.1",
+    "webpack-cli": "^6.0.1"
   }
 }

@@ -1,9 +1,11 @@
 node_modules
 out
+dist
 .vscode-test
 *.vsix
 .cursor
 *.tsbuildinfo
+.DS_Store
 
 
 
