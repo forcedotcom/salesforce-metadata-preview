@@ -43,6 +43,14 @@ npm run watch
 npm run clean
 ```
 
+**Package the extension**:
+
+```bash
+npm run package
+```
+
+This creates a `.vsix` file that can be installed in VS Code.
+
 ### Run the Extension
 
 1. Open this folder in VS Code

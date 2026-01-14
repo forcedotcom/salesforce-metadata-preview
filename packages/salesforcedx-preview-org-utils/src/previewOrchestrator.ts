@@ -21,7 +21,7 @@ export class PreviewOrchestrator {
     // Create a preview org if not available
     let orgInfo;
     try {
-      orgInfo = await this.orgManager.getOrCreatePreviewOrg(this.uiService);
+      orgInfo = await this.orgManager.getOrCreatePreviewOrg();
     } catch (error) {
       this.logger.error('Failed to get or create preview org', error);
       this.uiService.showError(`Failed to get or create preview org: ${error}`);
