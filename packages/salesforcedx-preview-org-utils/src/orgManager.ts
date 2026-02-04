@@ -1,4 +1,4 @@
-import { Org } from '@salesforce/core';
+import { Org, StateAggregator } from '@salesforce/core';
 import { Logger, OrgInfo, UIService } from '@salesforce/salesforcedx-preview-core';
 
 const logger = new Logger('OrgManager');

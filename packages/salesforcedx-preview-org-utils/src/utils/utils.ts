@@ -1,7 +1,7 @@
 import { UIService, OrgInfo } from '@salesforce/salesforcedx-preview-core';
-import { getOrgInfo } from './orgManager';
-import { deployMetadata as deployMetadataImpl } from './deployService/deployMetadata';
-import { assignPermset as assignPermsetImpl } from './accessService/assignPermset';
+import { getOrgInfo } from '../orgManager';
+import { deployMetadata as deployMetadataImpl } from '../deployService/deployMetadata';
+import { assignPermset as assignPermsetImpl } from '../accessService/assignPermset';
 
 /**
  * Context class that provides access to org utility services with a shared UIService instance
