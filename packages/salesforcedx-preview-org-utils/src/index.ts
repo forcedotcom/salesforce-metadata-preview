@@ -1,5 +1,5 @@
 // Export the factory pattern (recommended)
-export { createOrgUtils, OrgUtilsContext } from './utils/utils';
+export { createOrgUtils, OrgUtilsContext } from './orchestratorUtils/utils';
 
 // Export orchestrator for high-level workflows
 export { PreviewOrchestrator } from './previewOrchestrator';

@@ -1,5 +1,5 @@
 import { Logger, OrgInfo, UIService } from '@salesforce/salesforcedx-preview-core';
-import { createOrgUtils, OrgUtilsContext } from './utils/utils';
+import { createOrgUtils, OrgUtilsContext } from './orchestratorUtils/utils';
 import { OrgManager } from './orgManager';
 import { PermissionSetScanner } from './accessService/permissionSetScanner';
 
