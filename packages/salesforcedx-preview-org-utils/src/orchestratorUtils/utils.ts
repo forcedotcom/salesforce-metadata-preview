@@ -1,20 +1,12 @@
 import { UIService, OrgInfo } from '@salesforce/salesforcedx-preview-core';
-import { getOrgInfo } from './orgManager';
-import { deployMetadata as deployMetadataImpl } from './deployService/deployMetadata';
-import { assignPermset as assignPermsetImpl } from './accessService/assignPermset';
+import { deployMetadata as deployMetadataImpl } from '../deployService/deployMetadata';
+import { assignPermset as assignPermsetImpl } from '../accessService/assignPermset';
 
 /**
  * Context class that provides access to org utility services with a shared UIService instance
  */
 export class OrgUtilsContext {
   constructor(private uiService: UIService) {}
-
-  /**
-   * Get org info for a specific org alias
-   */
-  async getOrgInfo(orgAlias?: string): Promise<OrgInfo | undefined> {
-    return getOrgInfo(orgAlias);
-  }
 
   /**
    * Deploy metadata to an org

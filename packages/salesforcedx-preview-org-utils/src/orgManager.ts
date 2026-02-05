@@ -1,13 +1,17 @@
-import { Org } from '@salesforce/core';
+import { Org, AuthFields, StateAggregator, AuthRemover } from '@salesforce/core';
 import { Logger, OrgInfo, UIService } from '@salesforce/salesforcedx-preview-core';
+import { PreviewOrgConfig, PreviewOrgFields } from '@salesforce/salesforcedx-preview-core';
 
 const logger = new Logger('OrgManager');
+
+interface PreviewAuthFields extends AuthFields {
+  isPreview?: boolean;
+}
 
 /**
  * Manages a single preview org instance throughout its lifecycle
  */
 export class OrgManager {
-  private currentOrg: OrgInfo | undefined;
   private readonly uiService: UIService;
 
   constructor(uiService: UIService) {
@@ -18,29 +22,35 @@ export class OrgManager {
    * Get the current org or create a new preview org if none exists
    */
   async getOrCreatePreviewOrg(): Promise<OrgInfo | undefined> {
-    if (this.currentOrg) {
-      logger.info('Returning existing preview org', { username: this.currentOrg.username });
-      return this.currentOrg;
+    // Find preview org
+    const previewOrg = await this.getCurrentOrg();
+    // const isDeploymentDone = previewOrg && await isDeploymentDoneInCurrentOrg(previewOrg.orgId);
+    // Add !isDeployment done in below if condition
+    if (previewOrg) {
+      logger.info('Returning existing preview org', { username: previewOrg.username });
+      return previewOrg;
     }
 
-    // TODO: Code to create preview orgs
-    // Returning current org for now
-    logger.info('Getting or creating preview org');
-    this.currentOrg = await this.uiService.withProgress('Getting org info...', async () => {
-      return getOrgInfo();
-    });
-
-    return this.currentOrg;
+    logger.info('Creating a new preview org');
+    // TODO: Call createOrg
+    // return await this.uiService.withProgress('Creating a new preview org...', async () => {
+    //   return getOrgInfo();
+    // });
   }
 
   /**
    * Delete the current org instance
    */
-  deleteOrg(): void {
-    if (this.currentOrg) {
-      logger.info('Deleting org', { username: this.currentOrg.username });
-      // TODO: Add actual org deletion logic here
-      this.currentOrg = undefined;
+  async deleteOrg(): Promise<void> {
+    // Find preview org
+    const previewOrg = await this.getCurrentOrg();
+
+    if (previewOrg) {
+      logger.info('Deleting org', { username: previewOrg.username });
+      // TODO: Call discardOrg
+      // do we need to wrap the process in uiService.withProgress or should this be hidden from user?
+      await removeUsername(previewOrg.username);
+      await removePreviewConfig(previewOrg.orgId);
     } else {
       logger.debug('No org to delete');
     }
@@ -49,8 +59,17 @@ export class OrgManager {
   /**
    * Get the current org if one exists
    */
-  getCurrentOrg(): OrgInfo | undefined {
-    return this.currentOrg;
+  async getCurrentOrg(): Promise<OrgInfo | undefined> {
+    const stateAgg = await StateAggregator.getInstance();
+    const allOrgs = await stateAgg.orgs.readAll(true);
+
+    // Find preview org
+    const previewOrg = allOrgs.find(org => (org as PreviewAuthFields).isPreview === true);
+    if (previewOrg && previewOrg.username) {
+      logger.debug('Found existing preview org', { username: previewOrg.username });
+      return await getOrgInfo(previewOrg.username);
+    }
+    return undefined;
   }
 }
 
@@ -60,9 +79,9 @@ export class OrgManager {
  * @param orgAlias - Optional org alias or username, uses default org if not provided
  * @returns Promise resolving to org info or undefined if authentication fails
  */
-export async function getOrgInfo(orgAlias?: string): Promise<OrgInfo | undefined> {
+async function getOrgInfo(orgAlias?: string): Promise<OrgInfo | undefined> {
   logger.debug('Getting org info', { orgAlias });
-  const org = await getOrgInstance(orgAlias);
+  const org = await Org.create({ aliasOrUsername: orgAlias });
   if (!org) {
     logger.warn('Failed to create org instance');
     return;
@@ -85,15 +104,38 @@ export async function getOrgInfo(orgAlias?: string): Promise<OrgInfo | undefined
   return orgInfo;
 }
 
-async function getOrgInstance(orgAlias?: string): Promise<Org | undefined> {
+const removeUsername = async (username: string) => {
   try {
-    if (!orgAlias) {
-      logger.debug('Creating org with default credentials');
-      return await Org.create({});
-    }
-    logger.debug('Creating org with alias', { orgAlias });
-    return await Org.create({ aliasOrUsername: orgAlias });
-  } catch (error) {
-    logger.error('Failed to get SF org info', error);
+    logger.debug(`Removing user name: ${username}`);
+    const authRemover = await AuthRemover.create();
+    await authRemover.removeAuth(username);
+  } catch (err) {
+    const error = err as Error;
+    logger.warn(`Failed to remove auth config: ${error.message}`);
   }
-}
+};
+
+/**
+ * Remove PreviewOrg config file
+ */
+const removePreviewConfig = async (orgId: string): Promise<void> => {
+  try {
+    const config = await PreviewOrgConfig.create(PreviewOrgConfig.getOptions(orgId));
+
+    if (await config.exists()) {
+      await config.unlink();
+      logger.info(`Removed preview config: ${config.getPath()}`);
+    } else {
+      logger.debug(`Preview config not found (may have been already removed): ${orgId}`);
+    }
+  } catch (err) {
+    const error = err as Error;
+    logger.warn(`Failed to remove preview config: ${error.message}`);
+  }
+};
+
+const isDeploymentDoneInCurrentOrg = async (orgId: string): Promise<boolean> => {
+  const config = await PreviewOrgConfig.create(PreviewOrgConfig.getOptions(orgId));
+
+  return !!config.get('isDeploymentDone');
+};
