@@ -1,5 +1,6 @@
 import { ComponentSet } from '@salesforce/source-deploy-retrieve';
 import { Logger, OrgInfo } from '@salesforce/salesforcedx-preview-core';
+import { PreviewOrgConfig } from '@salesforce/salesforcedx-preview-core';
 
 const logger = new Logger('DeployMetadataService');
 
@@ -24,6 +25,16 @@ export const deployMetadata = async (orgInfo: OrgInfo, projectSource: string) =>
   });
 
   const deployResult = await deploy.pollStatus();
+
+  if (deployResult.response.success) {
+    try {
+      const config = await PreviewOrgConfig.create(PreviewOrgConfig.getOptions(orgInfo.orgId));
+      config.set('isDeploymentDone', true);
+      await config.write();
+    } catch (err) {
+      logger.warn('Failed to update deployment status in config', err);
+    }
+  }
 
   logger.info('Deploy completed', { success: deployResult.response.success });
   return deployResult;

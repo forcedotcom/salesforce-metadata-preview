@@ -1,5 +1,6 @@
 import { Org, User, UserFields, Connection, AuthInfo } from '@salesforce/core';
 import { Logger, OrgInfo, isSalesforceError } from '@salesforce/salesforcedx-preview-core';
+import { PreviewOrgConfig } from '@salesforce/salesforcedx-preview-core';
 
 const logger = new Logger('AssignPermset');
 
@@ -55,6 +56,17 @@ export const assignPermset = async (orgInfo: OrgInfo, permsetNames: string[]) =>
         logger.error(`Failed to assign ${permset}`, error);
         throw error;
       }
+    }
+  }
+
+  // Only mark as done if all assignments succeeded or were already assigned
+  if (assignedCount + skippedCount === permsetNames.length) {
+    try {
+      const config = await PreviewOrgConfig.create(PreviewOrgConfig.getOptions(orgInfo.orgId));
+      config.set('isPermsetAssignmentDone', true);
+      await config.write();
+    } catch (err) {
+      logger.warn('Failed to update permission set status in config', err);
     }
   }
 
