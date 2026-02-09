@@ -1,11 +1,11 @@
 import { Logger, OrgInfo, UIService } from '@salesforce/salesforcedx-preview-core';
-import { createOrgUtils, OrgUtilsContext } from './orchestratorUtils/utils';
+import { createOrchestratorUtils, OrchestratorUtilsContext } from './orchestratorUtils/utils';
 import { OrgManager } from './orgManager';
 import { PermissionSetScanner } from './accessService/permissionSetScanner';
 
 export class PreviewOrchestrator {
   private readonly uiService: UIService;
-  private readonly orgUtils: OrgUtilsContext;
+  private readonly orchestratorUtils: OrchestratorUtilsContext;
   private readonly orgManager: OrgManager;
   private readonly permissionSetScanner: PermissionSetScanner;
 
@@ -14,7 +14,7 @@ export class PreviewOrchestrator {
   constructor(uiService: UIService, orgManager: OrgManager) {
     this.uiService = uiService;
     this.orgManager = orgManager;
-    this.orgUtils = createOrgUtils(uiService);
+    this.orchestratorUtils = createOrchestratorUtils(uiService);
     this.permissionSetScanner = new PermissionSetScanner();
   }
 
@@ -47,7 +47,7 @@ export class PreviewOrchestrator {
 
     try {
       this.logger.info('Deploying metadata', { projectSourcePath });
-      const deployResult = await this.orgUtils.deployMetadata(orgInfo, projectSourcePath);
+      const deployResult = await this.orchestratorUtils.deployMetadata(orgInfo, projectSourcePath);
       deploySuccessful = deployResult?.response?.success ?? false;
     } catch (error) {
       this.handleError('Failed to deploy metadata', error);
@@ -67,7 +67,7 @@ export class PreviewOrchestrator {
 
         if (permsetFiles.length > 0) {
           this.logger.info('Assigning permission sets', { permsets: permsetFiles });
-          await this.orgUtils.assignPermset(orgInfo, permsetFiles);
+          await this.orchestratorUtils.assignPermset(orgInfo, permsetFiles);
         } else {
           this.logger.debug('No permission sets found to assign');
         }

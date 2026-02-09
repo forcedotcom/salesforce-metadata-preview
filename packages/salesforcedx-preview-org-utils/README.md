@@ -51,23 +51,20 @@ const orgInfo = await orchestrator.setupPreviewOrg(
 - Optionally assigns permission sets found in project
 - Handles errors with user-friendly messages
 
-### OrgUtilsContext
+### OrchestratorUtilsContext
 
 Provides utilities for common org operations with integrated UI feedback.
 
 ```typescript
-import { createOrgUtils } from '@salesforce/salesforcedx-preview-org-utils';
+import { createOrchestratorUtils } from '@salesforce/salesforcedx-preview-org-utils';
 
-const orgUtils = createOrgUtils(uiService);
-
-// Get org info by alias
-const orgInfo = await orgUtils.getOrgInfo('myOrgAlias');
+const orchestratorUtils = createOrchestratorUtils(uiService);
 
 // Deploy metadata (shows progress indicator)
-await orgUtils.deployMetadata(orgInfo, '/path/to/source');
+await orchestratorUtils.deployMetadata(orgInfo, '/path/to/source');
 
 // Assign permission sets (shows progress indicator)
-await orgUtils.assignPermset(orgInfo, ['PermSet1', 'PermSet2']);
+await orchestratorUtils.assignPermset(orgInfo, ['PermSet1', 'PermSet2']);
 ```
 
 ## Services
@@ -117,9 +114,9 @@ The `OrgManager` maintains a singleton instance of a preview org:
 - **Lifecycle Management**: Provides explicit control over org creation and deletion
 - **UI Integration**: Uses `UIService` for progress indicators during org operations
 
-### OrgUtils Pattern
+### OrchestratorUtils Pattern
 
-The `OrgUtilsContext` wraps service calls with:
+The `OrchestratorUtilsContext` wraps service calls with:
 
 - **Progress Tracking**: Automatic `UIService.withProgress()` for long operations
 - **Error Handling**: Catches and displays user-friendly error messages
@@ -166,7 +163,7 @@ All services throw errors that can be caught and handled:
 
 ```typescript
 try {
-  await orgUtils.deployMetadata(orgInfo, sourcePath);
+  await orchestratorUtils.deployMetadata(orgInfo, sourcePath);
 } catch (error) {
   // Error already shown to user via UIService
   console.error('Deployment failed:', error);

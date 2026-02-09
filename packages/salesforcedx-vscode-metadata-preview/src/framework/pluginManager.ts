@@ -24,7 +24,6 @@ export class PluginManager {
   }
 
   registerPlugin(plugin: PreviewPlugin): void {
-    plugin.initialize(this.uiService);
     this.plugins.set(plugin.metadata.id, plugin);
     this.logger.debug(`Registered plugin: ${plugin.metadata.name}`, { id: plugin.metadata.id });
   }
