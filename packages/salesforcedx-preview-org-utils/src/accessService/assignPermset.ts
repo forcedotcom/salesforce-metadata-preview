@@ -1,5 +1,5 @@
-import { Org, User, UserFields, Connection, AuthInfo } from '@salesforce/core';
-import { Logger, OrgInfo, isSalesforceError } from '@salesforce/salesforcedx-preview-core';
+import { Org, User, UserFields } from '@salesforce/core';
+import { Logger, isSalesforceError } from '@salesforce/salesforcedx-preview-core';
 import { PreviewOrgConfig } from '../config/previewOrgConfig';
 
 const logger = new Logger('AssignPermset');
@@ -19,24 +19,20 @@ function isDuplicatePermsetError(error: unknown): boolean {
 }
 
 /**
- * Create User and retrieve user fields from org info
+ * Create User and retrieve user fields from org
  */
-async function createUserFromOrgInfo(orgInfo: OrgInfo): Promise<{ user: User; fields: UserFields }> {
-  const username = orgInfo.username;
-  const connection: Connection = await Connection.create({
-    authInfo: await AuthInfo.create({ username })
-  });
-  const org = await Org.create({ connection });
+async function createUserFromOrg(org: Org): Promise<{ user: User; fields: UserFields }> {
+  const username = org.getUsername()!;
   const user: User = await User.create({ org });
   const fields: UserFields = await user.retrieve(username);
 
   return { user, fields };
 }
 
-export const assignPermset = async (orgInfo: OrgInfo, permsetNames: string[]) => {
-  logger.info(`Assigning ${permsetNames.length} permset(s) to ${orgInfo.username}`, { permsetNames });
+export const assignPermset = async (org: Org, permsetNames: string[]) => {
+  logger.info(`Assigning ${permsetNames.length} permset(s) to ${org.getUsername()}`, { permsetNames });
 
-  const { user, fields } = await createUserFromOrgInfo(orgInfo);
+  const { user, fields } = await createUserFromOrg(org);
 
   let assignedCount = 0;
   let skippedCount = 0;
@@ -62,7 +58,7 @@ export const assignPermset = async (orgInfo: OrgInfo, permsetNames: string[]) =>
   // Only mark as done if all assignments succeeded or were already assigned
   if (assignedCount + skippedCount === permsetNames.length) {
     try {
-      const config = await PreviewOrgConfig.create(PreviewOrgConfig.getOptions(orgInfo.orgId));
+      const config = await PreviewOrgConfig.create(PreviewOrgConfig.getOptions(org.getOrgId()));
       config.set('isPermsetAssignmentDone', true);
       await config.write();
     } catch (err) {

@@ -70,18 +70,13 @@ To add support for a new metadata type:
 Example:
 
 ```typescript
-import { PreviewPlugin, PluginMetadata, UIService, OrgInfo, Logger } from '@salesforce/salesforcedx-preview-core';
+import { PreviewPlugin, PluginMetadata, OrgUtils, Logger } from '@salesforce/salesforcedx-preview-core';
 
 export class MyMetadata implements PreviewPlugin {
-  private logger: Logger;
-  private uiService!: UIService;
+  private readonly logger: Logger;
 
   constructor() {
     this.logger = new Logger('MyMetadata');
-  }
-
-  initialize(uiService: UIService): void {
-    this.uiService = uiService;
   }
 
   readonly metadata: PluginMetadata = {
@@ -94,9 +89,10 @@ export class MyMetadata implements PreviewPlugin {
     supportsPreviewInIDE: false
   };
 
-  async openPreview(org: OrgInfo, filePath: string): Promise<void> {
-    this.logger.info('Opening preview', { filePath });
-    // Implementation here
+  async getMetadataUIURL(orgUtils: OrgUtils, filePath: string): Promise<string> {
+    this.logger.info('Generating preview URL', { filePath });
+    // Implementation here - return relative URL
+    return '/lightning/r/MyMetadata__c/recordId/view';
   }
 }
 ```

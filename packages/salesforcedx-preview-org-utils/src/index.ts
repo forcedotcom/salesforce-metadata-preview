@@ -12,8 +12,5 @@ export { assignPermset } from './accessService/assignPermset';
 // Config exports
 export { PreviewOrgConfig, PreviewOrgFields } from './config/previewOrgConfig';
 
-// Type exports
-export { OrgInfo } from '@salesforce/salesforcedx-preview-core';
-
 // Utils exports
 export { OrgUtilsImpl } from './utils/orgUtilsImpl';

@@ -1,14 +1,15 @@
 import { ComponentSet } from '@salesforce/source-deploy-retrieve';
-import { Logger, OrgInfo } from '@salesforce/salesforcedx-preview-core';
+import { Org } from '@salesforce/core';
+import { Logger } from '@salesforce/salesforcedx-preview-core';
 import { PreviewOrgConfig } from '../config/previewOrgConfig';
 
 const logger = new Logger('DeployMetadataService');
 
-export const deployMetadata = async (orgInfo: OrgInfo, projectSource: string) => {
-  logger.debug(`Deploying metadata to org/username: ${orgInfo.username}`);
+export const deployMetadata = async (org: Org, projectSource: string) => {
+  logger.debug(`Deploying metadata to org/username: ${org.getUsername()}`);
 
   const deploy = await ComponentSet.fromSource(projectSource).deploy({
-    usernameOrConnection: orgInfo.username
+    usernameOrConnection: org.getUsername()!
   });
 
   // Attach a listener to check the deploy status on each poll
@@ -28,7 +29,7 @@ export const deployMetadata = async (orgInfo: OrgInfo, projectSource: string) =>
 
   if (deployResult.response.success) {
     try {
-      const config = await PreviewOrgConfig.create(PreviewOrgConfig.getOptions(orgInfo.orgId));
+      const config = await PreviewOrgConfig.create(PreviewOrgConfig.getOptions(org.getOrgId()));
       config.set('isDeploymentDone', true);
       await config.write();
     } catch (err) {
