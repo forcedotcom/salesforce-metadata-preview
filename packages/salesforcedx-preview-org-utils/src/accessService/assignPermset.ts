@@ -1,6 +1,6 @@
 import { Org, User, UserFields, Connection, AuthInfo } from '@salesforce/core';
 import { Logger, OrgInfo, isSalesforceError } from '@salesforce/salesforcedx-preview-core';
-import { PreviewOrgConfig } from '@salesforce/salesforcedx-preview-core';
+import { PreviewOrgConfig } from '../config/previewOrgConfig';
 
 const logger = new Logger('AssignPermset');
 

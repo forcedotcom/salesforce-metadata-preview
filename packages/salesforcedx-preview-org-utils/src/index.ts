@@ -11,4 +11,7 @@ export { OrgManager } from './orgManager';
 export { deployMetadata } from './deployService/deployMetadata';
 export { assignPermset } from './accessService/assignPermset';
 
+// Export config
+export { PreviewOrgConfig, PreviewOrgFields } from './config/previewOrgConfig';
+
 export { OrgInfo } from '@salesforce/salesforcedx-preview-core';

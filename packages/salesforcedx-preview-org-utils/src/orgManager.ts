@@ -1,6 +1,6 @@
 import { Org, AuthFields, StateAggregator, AuthRemover } from '@salesforce/core';
 import { Logger, OrgInfo, UIService } from '@salesforce/salesforcedx-preview-core';
-import { PreviewOrgConfig, PreviewOrgFields } from '@salesforce/salesforcedx-preview-core';
+import { PreviewOrgConfig, PreviewOrgFields } from './config/previewOrgConfig';
 
 const logger = new Logger('OrgManager');
 
@@ -35,6 +35,13 @@ export class OrgManager {
     // TODO: Call createOrg
     // return await this.uiService.withProgress('Creating a new preview org...', async () => {
     //   return getOrgInfo();
+    //   const stateAgg = await StateAggregator.getInstance();
+
+    //   stateAgg.orgs.update(<username of the preview org>, {
+    //     isPreview: true
+    //   } as PreviewAuthFields);
+
+    //   await stateAgg.orgs.write(authFields.username!);
     // });
   }
 
