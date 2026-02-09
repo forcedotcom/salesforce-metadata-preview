@@ -13,7 +13,12 @@ This package provides the foundational interfaces, types, and utilities for the 
 - **`PreviewPlugin`**: Core interface that all metadata preview plugins must implement
 - **`PluginMetadata`**: Metadata describing a plugin (ID, name, file patterns, etc.)
 - **`UIService`**: Abstract interface for UI interactions (progress indicators, error messages)
-- **`OrgInfo`**: Salesforce org connection information
+- **`OrgUtils`**: Interface for org-related operations (queries, opening browser)
+
+### Types
+
+- **`Record`**: Salesforce record type with standard fields
+- **`SalesforceError`**: Salesforce API error type
 
 ### Utilities
 
@@ -25,11 +30,15 @@ This package provides the foundational interfaces, types, and utilities for the 
 ### Implementing a Preview Plugin
 
 ```typescript
-import { PreviewPlugin, PluginMetadata, UIService, OrgInfo, Logger } from '@salesforce/salesforcedx-preview-core';
+import { PreviewPlugin, PluginMetadata, OrgUtils, Logger, Record } from '@salesforce/salesforcedx-preview-core';
+
+interface MyMetadataRecord extends Record {
+  Id: string;
+  Name: string;
+}
 
 export class MyPlugin implements PreviewPlugin {
-  private logger: Logger;
-  private uiService!: UIService;
+  private readonly logger: Logger;
 
   constructor() {
     this.logger = new Logger('MyPlugin');
@@ -42,17 +51,30 @@ export class MyPlugin implements PreviewPlugin {
     description: 'Preview my metadata type',
     author: 'Your Name',
     filePatterns: ['**/*.mytype-meta.xml'],
-    supportsPreviewInIDE: false
+    supportsPreviewInIDE: false,
+    assignPermsets: false
   };
 
-  initialize(uiService: UIService): void {
-    this.uiService = uiService;
-    this.logger.info('Plugin initialized');
-  }
+  async getMetadataUIURL(orgUtils: OrgUtils, filePath: string): Promise<string> {
+    this.logger.info('Generating preview URL', { filePath });
 
-  async openPreview(orgInfo: OrgInfo, filePath: string): Promise<void> {
-    this.logger.info('Opening preview', { filePath });
-    // Implementation here
+    // Extract metadata name from file path
+    const metadataName = filePath?.split('/').pop()?.split('.')[0];
+    if (!metadataName) {
+      throw new Error('Unable to determine metadata name from file path');
+    }
+
+    // Query for the metadata record (with SQL injection prevention)
+    const escapedName = metadataName.replace(/'/g, "\\'");
+    const query = `SELECT Id FROM MyMetadata__c WHERE Name = '${escapedName}'`;
+
+    const result = await orgUtils.querySingleRecord<MyMetadataRecord>(query, { tooling: false });
+    if (!result?.Id) {
+      throw new Error(`Metadata '${metadataName}' not found in org`);
+    }
+
+    // Return relative URL for preview
+    return `/lightning/r/MyMetadata__c/${result.Id}/view`;
   }
 }
 ```
@@ -100,9 +122,47 @@ class MyUIService implements UIService {
 ```typescript
 interface PreviewPlugin {
   readonly metadata: PluginMetadata;
-  initialize(uiService: UIService): void;
-  openPreview(orgInfo: OrgInfo, filePath: string): Promise<void>;
+  getMetadataUIURL(orgUtils: OrgUtils, filePath: string): Promise<string>;
 }
+```
+
+**Key Points:**
+
+- Plugins should throw errors with descriptive messages - command handlers will display them to users
+- Return relative URLs (e.g., `/lightning/app/{appId}`)
+- Use `OrgUtils` for org operations (queries, browser operations)
+
+### OrgUtils
+
+```typescript
+interface OrgUtils {
+  readonly uiService: UIService;
+  readonly org: Org;
+
+  /**
+   * Executes a SOQL query and returns a single record
+   */
+  querySingleRecord<T extends Record>(query: string, options: { tooling?: boolean }): Promise<T>;
+
+  /**
+   * Opens the org in a browser with optional redirect URI
+   */
+  openOrgUI(redirectUri?: string): Promise<void>;
+}
+```
+
+### Record
+
+```typescript
+type Record = {
+  [field: string]: any;
+  Id?: string;
+  attributes?: {
+    type: string;
+    url: string;
+    [prop: string]: any;
+  };
+};
 ```
 
 ### PluginMetadata
@@ -120,16 +180,14 @@ interface PluginMetadata {
 }
 ```
 
-### OrgInfo
+### UIService
 
 ```typescript
-interface OrgInfo {
-  apiVersion: string;
-  orgId: string;
-  instanceUrl: string;
-  username: string;
-  accessToken: string;
-  orgAlias?: string;
+interface UIService {
+  withProgress<T>(message: string, task: () => Promise<T>): Promise<T>;
+  showError(message: string): void;
+  showWarning(message: string): void;
+  showInfo(message: string): void;
 }
 ```
 

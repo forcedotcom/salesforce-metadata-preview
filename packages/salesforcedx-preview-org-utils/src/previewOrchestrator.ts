@@ -1,4 +1,5 @@
-import { Logger, OrgInfo, UIService } from '@salesforce/salesforcedx-preview-core';
+import { Org } from '@salesforce/core';
+import { Logger, UIService } from '@salesforce/salesforcedx-preview-core';
 import { createOrchestratorUtils, OrchestratorUtilsContext } from './orchestratorUtils/utils';
 import { OrgManager } from './orgManager';
 import { PermissionSetScanner } from './accessService/permissionSetScanner';
@@ -26,17 +27,17 @@ export class PreviewOrchestrator {
     this.uiService.showError(`${message}: ${error}`);
   }
 
-  async setupPreviewOrg(projectSourcePath: string, assignPermsets: boolean = false): Promise<OrgInfo | undefined> {
+  async setupPreviewOrg(projectSourcePath: string, assignPermsets: boolean = false): Promise<Org | undefined> {
     // Create a preview org if not available
-    let orgInfo;
+    let org;
     try {
-      orgInfo = await this.orgManager.getOrCreatePreviewOrg();
+      org = await this.orgManager.getOrCreatePreviewOrg();
     } catch (error) {
       this.handleError('Failed to get or create preview org', error);
       return;
     }
 
-    if (!orgInfo) {
+    if (!org) {
       this.logger.warn('No org selected for preview');
       this.uiService.showError('No org selected for preview');
       return;
@@ -47,7 +48,7 @@ export class PreviewOrchestrator {
 
     try {
       this.logger.info('Deploying metadata', { projectSourcePath });
-      const deployResult = await this.orchestratorUtils.deployMetadata(orgInfo, projectSourcePath);
+      const deployResult = await this.orchestratorUtils.deployMetadata(org, projectSourcePath);
       deploySuccessful = deployResult?.response?.success ?? false;
     } catch (error) {
       this.handleError('Failed to deploy metadata', error);
@@ -67,7 +68,7 @@ export class PreviewOrchestrator {
 
         if (permsetFiles.length > 0) {
           this.logger.info('Assigning permission sets', { permsets: permsetFiles });
-          await this.orchestratorUtils.assignPermset(orgInfo, permsetFiles);
+          await this.orchestratorUtils.assignPermset(org, permsetFiles);
         } else {
           this.logger.debug('No permission sets found to assign');
         }
@@ -77,6 +78,6 @@ export class PreviewOrchestrator {
       }
     }
 
-    return orgInfo;
+    return org;
   }
 }

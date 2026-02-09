@@ -47,11 +47,15 @@ To add support for a new metadata type:
 ### Example Plugin
 
 ```typescript
-import { PreviewPlugin, PluginMetadata, UIService, OrgInfo, Logger } from '@salesforce/salesforcedx-preview-core';
+import { PreviewPlugin, PluginMetadata, OrgUtils, Logger, Record } from '@salesforce/salesforcedx-preview-core';
+
+interface MyMetadataRecord extends Record {
+  Id: string;
+  Name: string;
+}
 
 export class MyMetadataPlugin implements PreviewPlugin {
-  private logger: Logger;
-  private uiService!: UIService;
+  private readonly logger: Logger;
 
   constructor() {
     this.logger = new Logger('MyMetadataPlugin');
@@ -68,23 +72,34 @@ export class MyMetadataPlugin implements PreviewPlugin {
     assignPermsets: true // Optional: assign permission sets before preview
   };
 
-  initialize(uiService: UIService): void {
-    this.uiService = uiService;
-    this.logger.info('Plugin initialized');
-  }
+  async getMetadataUIURL(orgUtils: OrgUtils, filePath: string): Promise<string> {
+    this.logger.info('Generating preview URL', { filePath });
 
-  async openPreview(orgInfo: OrgInfo, filePath: string): Promise<void> {
-    this.logger.info('Opening preview', { filePath });
+    // Extract metadata name from file path
+    const metadataName = filePath?.split('/').pop()?.split('.')[0];
+    if (!metadataName) {
+      throw new Error('Unable to determine metadata name from file path');
+    }
 
-    // Parse metadata file
-    // Construct preview URL
-    const previewUrl = `${orgInfo.instanceUrl}/path/to/preview`;
+    // Query org for metadata record (escape single quotes to prevent SQL injection)
+    const escapedName = metadataName.replace(/'/g, "\\'");
+    const query = `SELECT Id FROM MyMetadata__c WHERE Name = '${escapedName}'`;
 
-    this.uiService.showInfo(`Opening preview: ${previewUrl}`);
+    try {
+      const result = await orgUtils.querySingleRecord<MyMetadataRecord>(query, { tooling: false });
 
-    // Open URL in default browser using the open package
-    const open = require('open');
-    await open(previewUrl);
+      if (!result?.Id) {
+        throw new Error(`Metadata '${metadataName}' not found in org`);
+      }
+
+      // Return relative URL for preview
+      const previewUrl = `/lightning/r/MyMetadata__c/${result.Id}/view`;
+      this.logger.info('Generated preview URL', { metadataName, previewUrl });
+      return previewUrl;
+    } catch (error) {
+      this.logger.error('Failed to generate preview URL', error);
+      throw error;
+    }
   }
 }
 
@@ -104,19 +119,37 @@ export function getAllPlugins(): PreviewPlugin[] {
 }
 ```
 
+## Plugin Contract
+
+### PreviewPlugin Interface
+
+```typescript
+interface PreviewPlugin {
+  readonly metadata: PluginMetadata;
+  getMetadataUIURL(orgUtils: OrgUtils, filePath: string): Promise<string>;
+}
+```
+
+### Key Points
+
+1. **No UIService dependency**: Plugins should only throw errors with clear messages. The command handler will display them to users.
+2. **Use OrgUtils**: Access `orgUtils.querySingleRecord()` for SOQL queries and `orgUtils.openOrgUI()` for browser operations.
+3. **Return relative URLs**: Return paths like `/lightning/app/appId` or `/lightning/r/Object/recordId/view`.
+4. **SQL injection prevention**: Always escape user input in SOQL queries using `value.replace(/'/g, "\\'")`.
+5. **Error handling**: Throw errors with descriptive messages - they'll be caught and shown to users by the command handler.
+
 ## Plugin Structure
 
 Each plugin must:
 
 1. Implement the `PreviewPlugin` interface
 2. Define metadata with unique ID and file patterns
-3. Initialize with a `UIService` instance
-4. Implement `openPreview()` to handle the preview logic
+3. Implement `getMetadataUIURL()` to return a relative URL for the metadata preview
+4. Use `OrgUtils` for org operations (queries, opening browser)
 
 ## Dependencies
 
 - `@salesforce/salesforcedx-preview-core`: Core interfaces and utilities
-- `open`: Opens URLs in the default browser
 
 ## Scripts
 

@@ -1,4 +1,4 @@
-import { OrgInfo } from '../types/orgInfo';
+import { Org } from '@salesforce/core';
 import { UIService } from '../ui/UIService';
 
 /**
@@ -19,7 +19,7 @@ export type Record = {
  */
 export interface OrgUtils {
   readonly uiService: UIService;
-  readonly orgInfo: OrgInfo;
+  readonly org: Org;
 
   /**
    * Executes a SOQL query and returns a single record

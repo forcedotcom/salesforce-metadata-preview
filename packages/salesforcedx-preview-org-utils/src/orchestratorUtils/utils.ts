@@ -1,4 +1,5 @@
-import { UIService, OrgInfo } from '@salesforce/salesforcedx-preview-core';
+import { UIService } from '@salesforce/salesforcedx-preview-core';
+import { Org } from '@salesforce/core';
 import { deployMetadata as deployMetadataImpl } from '../deployService/deployMetadata';
 import { assignPermset as assignPermsetImpl } from '../accessService/assignPermset';
 
@@ -11,18 +12,18 @@ export class OrchestratorUtilsContext {
   /**
    * Deploy metadata to an org
    */
-  async deployMetadata(orgInfo: OrgInfo, projectSource: string) {
+  async deployMetadata(org: Org, projectSource: string) {
     return this.uiService.withProgress('Deploying metadata to org...', async () => {
-      return deployMetadataImpl(orgInfo, projectSource);
+      return deployMetadataImpl(org, projectSource);
     });
   }
 
   /**
    * Assign permission sets to a user
    */
-  async assignPermset(orgInfo: OrgInfo, permsetNames: string[]) {
+  async assignPermset(org: Org, permsetNames: string[]) {
     return this.uiService.withProgress(`Assigning permission sets: ${permsetNames.join(', ')}...`, async () => {
-      return assignPermsetImpl(orgInfo, permsetNames);
+      return assignPermsetImpl(org, permsetNames);
     });
   }
 }
