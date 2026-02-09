@@ -32,5 +32,5 @@ export interface OrgUtils {
    * Opens the org in a browser with optional redirect URI
    * @param redirectUri - Optional relative URI to redirect to after authentication
    */
-  openOrgUI(redirectUri?: string): void;
+  openOrgUI(redirectUri?: string): Promise<void>;
 }

@@ -3,9 +3,9 @@ import { deployMetadata as deployMetadataImpl } from '../deployService/deployMet
 import { assignPermset as assignPermsetImpl } from '../accessService/assignPermset';
 
 /**
- * Context class that provides access to org utility services with a shared UIService instance
+ * Context class that provides access to orchestrator utility services with a shared UIService instance
  */
-export class OrgUtilsContext {
+export class OrchestratorUtilsContext {
   constructor(private uiService: UIService) {}
 
   /**
@@ -28,11 +28,11 @@ export class OrgUtilsContext {
 }
 
 /**
- * Factory function to create an OrgUtilsContext instance
+ * Factory function to create an OrchestratorUtilsContext instance
  *
  * @param uiService - The UIService instance to use for all operations
- * @returns A new OrgUtilsContext instance
+ * @returns A new OrchestratorUtilsContext instance
  */
-export function createOrgUtils(uiService: UIService): OrgUtilsContext {
-  return new OrgUtilsContext(uiService);
+export function createOrchestratorUtils(uiService: UIService): OrchestratorUtilsContext {
+  return new OrchestratorUtilsContext(uiService);
 }

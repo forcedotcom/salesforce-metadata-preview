@@ -52,8 +52,9 @@ export const previewMetadata = (pluginManager: PluginManager, uiService: UIServi
       logger.info('Opening preview in browser', { org: orgInfo.orgAlias || orgInfo.username, redirectUri });
       await orgUtils.openOrgUI(redirectUri);
     } catch (error) {
+      const errorMessage = error instanceof Error ? error.message : String(error);
       logger.error('Failed to open preview', error);
-      uiService.showError(`Failed to open preview: ${error}`);
+      uiService.showError(errorMessage);
     }
   });
 };

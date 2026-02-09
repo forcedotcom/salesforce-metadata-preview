@@ -28,16 +28,12 @@ export class OrgUtilsImpl implements OrgUtils {
         const frontDoorUrl = await org.getFrontDoorUrl(redirectUri);
         await new SfdcUrl(frontDoorUrl).checkLightningDomain();
         const childProcess = await openUrl(frontDoorUrl, {});
-        childProcess.on('error', (error) => {
-          const errorMsg = `Failed to launch browser: ${error.message}`;
-          this.uiService.showError(errorMsg);
-          throw new Error(errorMsg);
+        childProcess.on('error', error => {
+          throw new Error(`Failed to launch browser: ${error.message}`);
         });
       } catch (error) {
         const message = error instanceof Error ? error.message : 'Unknown error';
-        const errorMsg = `Failed to open org in browser: ${message}`;
-        this.uiService.showError(errorMsg);
-        throw new Error(errorMsg);
+        throw new Error(`Failed to open org in browser: ${message}`);
       }
     });
   }

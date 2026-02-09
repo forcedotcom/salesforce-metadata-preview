@@ -1,14 +1,7 @@
 /**
  * Plugin for previewing Salesforce Custom Applications
  */
-import {
-  PluginMetadata,
-  PreviewPlugin,
-  Logger,
-  UIService,
-  OrgUtils,
-  Record
-} from '@salesforce/salesforcedx-preview-core';
+import { PluginMetadata, PreviewPlugin, Logger, OrgUtils, Record } from '@salesforce/salesforcedx-preview-core';
 
 interface AppDefinitionRecord extends Record {
   DurableId: string;
@@ -16,14 +9,9 @@ interface AppDefinitionRecord extends Record {
 
 export class CustomAppMetadata implements PreviewPlugin {
   private readonly logger: Logger;
-  private uiService!: UIService;
 
   constructor() {
     this.logger = new Logger('CustomAppMetadata');
-  }
-
-  initialize(uiService: UIService): void {
-    this.uiService = uiService;
   }
 
   readonly metadata: PluginMetadata = {
@@ -42,14 +30,12 @@ export class CustomAppMetadata implements PreviewPlugin {
     const appName = filePath?.split('/').pop()?.split('.')[0];
     if (!appName) {
       this.logger.error('Failed to extract app name from file path', { filePath });
-      this.uiService.showError('Unable to determine app name from file path');
       throw new Error('Unable to determine app name from file path');
     }
 
     const durableId = await this.getAppDefinitionDurableId(orgUtils, appName);
     if (!durableId) {
       this.logger.error('App not found in org', { appName });
-      this.uiService.showError(`App '${appName}' not found in org`);
       throw new Error(`App '${appName}' not found in org`);
     }
 
@@ -59,10 +45,13 @@ export class CustomAppMetadata implements PreviewPlugin {
   }
 
   private async getAppDefinitionDurableId(orgUtils: OrgUtils, appName: string): Promise<string | undefined> {
+    // Escape single quotes to prevent SQL injection
+    const escapedAppName = appName.replace(/'/g, "\\'");
+
     // Query by DeveloperName and Label separately (OR not supported in AppDefinition queries)
     const queries = [
-      `SELECT DurableId FROM AppDefinition WHERE DeveloperName LIKE '${appName}'`,
-      `SELECT DurableId FROM AppDefinition WHERE Label LIKE '${appName}'`
+      `SELECT DurableId FROM AppDefinition WHERE DeveloperName LIKE '${escapedAppName}'`,
+      `SELECT DurableId FROM AppDefinition WHERE Label LIKE '${escapedAppName}'`
     ];
 
     for (const query of queries) {

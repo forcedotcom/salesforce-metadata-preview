@@ -1,5 +1,4 @@
 import { PluginMetadata } from './pluginMetadata';
-import { UIService } from '../ui/UIService';
 import { OrgUtils } from '../utils/orgUtils';
 
 /**
@@ -7,12 +6,6 @@ import { OrgUtils } from '../utils/orgUtils';
  */
 export interface PreviewPlugin {
   readonly metadata: PluginMetadata;
-
-  /**
-   * Initialize the plugin with UI service
-   * @param uiService - The UI service for showing messages and progress
-   */
-  initialize(uiService: UIService): void;
 
   /**
    * Get the metadata UI URL for previewing in the browser

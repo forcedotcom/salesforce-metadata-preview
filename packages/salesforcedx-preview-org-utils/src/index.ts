@@ -1,5 +1,5 @@
 // Factory pattern exports
-export { createOrgUtils, OrgUtilsContext } from './orchestratorUtils/utils';
+export { createOrchestratorUtils, OrchestratorUtilsContext } from './orchestratorUtils/utils';
 
 // Orchestrator exports
 export { PreviewOrchestrator } from './previewOrchestrator';
@@ -16,4 +16,4 @@ export { PreviewOrgConfig, PreviewOrgFields } from './config/previewOrgConfig';
 export { OrgInfo } from '@salesforce/salesforcedx-preview-core';
 
 // Utils exports
-export { OrgUtilsImpl } from './utils/orgUtils';
+export { OrgUtilsImpl } from './utils/orgUtilsImpl';
