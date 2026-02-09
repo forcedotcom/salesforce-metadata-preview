@@ -40,16 +40,16 @@ export const previewMetadata = (pluginManager: PluginManager, uiService: UIServi
       return;
     }
 
-    const orgInfo = await orchestrator.setupPreviewOrg(projectSource.path, plugin.metadata.assignPermsets ?? false);
-    if (!orgInfo) {
+    const org = await orchestrator.setupPreviewOrg(projectSource.path, plugin.metadata.assignPermsets ?? false);
+    if (!org) {
       logger.warn('Preview org setup failed');
       return;
     }
 
     try {
-      const orgUtils = new OrgUtilsImpl(uiService, orgInfo);
+      const orgUtils = new OrgUtilsImpl(uiService, org);
       const redirectUri = await plugin.getMetadataUIURL(orgUtils, filePath);
-      logger.info('Opening preview in browser', { org: orgInfo.orgAlias || orgInfo.username, redirectUri });
+      logger.info('Opening preview in browser', { org: org.getUsername(), redirectUri });
       await orgUtils.openOrgUI(redirectUri);
     } catch (error) {
       const errorMessage = error instanceof Error ? error.message : String(error);
