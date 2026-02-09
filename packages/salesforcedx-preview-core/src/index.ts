@@ -12,8 +12,5 @@ export { UIService } from './ui/UIService';
 export { OrgInfo } from './types/orgInfo';
 export { SalesforceError, isSalesforceError } from './types/salesforceError';
 
-// Services exports
-export { SalesforceQueryService } from './services/salesforceQueryService';
-
 // Utils exports
 export { OrgUtils, Record } from './utils/orgUtils';
