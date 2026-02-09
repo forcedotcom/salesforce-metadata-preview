@@ -1,6 +1,6 @@
 import { ComponentSet } from '@salesforce/source-deploy-retrieve';
 import { Logger, OrgInfo } from '@salesforce/salesforcedx-preview-core';
-import { PreviewOrgConfig } from '@salesforce/salesforcedx-preview-core';
+import { PreviewOrgConfig } from '../config/previewOrgConfig';
 
 const logger = new Logger('DeployMetadataService');
 

@@ -14,6 +14,3 @@ export { SalesforceError, isSalesforceError } from './types/salesforceError';
 
 // Services exports
 export { SalesforceQueryService, QueryResult } from './services/salesforceQueryService';
-
-// Config exports
-export { PreviewOrgConfig, PreviewOrgFields } from './config/previewOrgConfig';
