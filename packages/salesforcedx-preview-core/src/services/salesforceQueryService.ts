@@ -1,13 +1,9 @@
 import { Logger } from '../logger/Logger';
-
-export interface QueryResult<T = any> {
-  done: boolean;
-  totalSize: number;
-  records: T[];
-}
+import { OrgInfo } from '../types/orgInfo';
+import { Org } from '@salesforce/core';
 
 /**
- * Service for executing SOQL queries against Salesforce REST API
+ * Service for executing SOQL queries against Salesforce
  */
 export class SalesforceQueryService {
   private readonly logger: Logger;
@@ -17,49 +13,18 @@ export class SalesforceQueryService {
   }
 
   /**
-   * Executes a SOQL query against Salesforce
-   * @param instanceUrl - Salesforce instance URL
-   * @param accessToken - OAuth access token
-   * @param apiVersion - Salesforce API version
+   * Executes a SOQL query and returns a single record
+   * @param orgInfo - Org information containing username
    * @param query - SOQL query string
    * @returns Query result or null if no records found
    */
-  async executeQuery<T = any>(
-    instanceUrl: string,
-    accessToken: string,
-    apiVersion: string,
-    query: string
-  ): Promise<QueryResult<T> | null> {
-    const encodedQuery = encodeURIComponent(query);
-    const apiUrl = `${instanceUrl}/services/data/v${apiVersion}/query?q=${encodedQuery}`;
-
-    this.logger.debug('Executing SOQL query', { query });
-
+  async executeQuery<T = any>(orgInfo: OrgInfo, query: string): Promise<T | null> {
     try {
-      const response = await fetch(apiUrl, {
-        method: 'GET',
-        headers: {
-          Authorization: `Bearer ${accessToken}`,
-          'Content-Type': 'application/json'
-        }
-      });
-
-      if (!response.ok) {
-        this.logger.error('Query request failed', { status: response.status, statusText: response.statusText });
-        return null;
-      }
-
-      const data = (await response.json()) as QueryResult<T>;
-
-      if (data?.done && data.records?.length > 0) {
-        this.logger.debug('Query returned results', { totalSize: data.totalSize });
-        return data;
-      }
-
-      this.logger.debug('Query returned no results');
-      return null;
+      const org = await Org.create({ aliasOrUsername: orgInfo.username });
+      const connection = org.getConnection();
+      return (await connection.singleRecordQuery(query)) as T;
     } catch (error) {
-      this.logger.error('Query execution failed', error);
+      this.logger.error('SOQL query failed', { query, error });
       throw error;
     }
   }

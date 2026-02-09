@@ -1,26 +1,25 @@
-// Implement PluginMetadata for Custom App
+/**
+ * Plugin for previewing Salesforce Custom Applications
+ */
 import {
   PluginMetadata,
   PreviewPlugin,
   Logger,
-  OrgInfo,
   UIService,
-  SalesforceQueryService
+  OrgUtils,
+  Record
 } from '@salesforce/salesforcedx-preview-core';
-import open from 'open';
 
-interface AppDefinitionRecord {
+interface AppDefinitionRecord extends Record {
   DurableId: string;
 }
 
 export class CustomAppMetadata implements PreviewPlugin {
   private readonly logger: Logger;
-  private readonly queryService: SalesforceQueryService;
   private uiService!: UIService;
 
   constructor() {
     this.logger = new Logger('CustomAppMetadata');
-    this.queryService = new SalesforceQueryService();
   }
 
   initialize(uiService: UIService): void {
@@ -38,52 +37,42 @@ export class CustomAppMetadata implements PreviewPlugin {
     assignPermsets: true
   };
 
-  async openPreview(org: OrgInfo, filePath: string): Promise<void> {
-    this.logger.info('Opening custom app preview', { filePath });
-
-    // Extract app name from filePath. app name ends with .app-meta.xml
+  async getMetadataUIURL(orgUtils: OrgUtils, filePath: string): Promise<string> {
+    // Extract app name from file path (e.g., MyApp.app-meta.xml -> MyApp)
     const appName = filePath?.split('/').pop()?.split('.')[0];
     if (!appName) {
-      this.logger.error('No app name found in file path', { filePath });
-      this.uiService.showError('No app name found');
-      return;
+      this.logger.error('Failed to extract app name from file path', { filePath });
+      this.uiService.showError('Unable to determine app name from file path');
+      throw new Error('Unable to determine app name from file path');
     }
-    const durableId = await this.getAppDefinitionDurableId(org, appName);
 
+    const durableId = await this.getAppDefinitionDurableId(orgUtils, appName);
     if (!durableId) {
-      this.logger.error('No DurableId found for app', { appName });
-      this.uiService.showError(`Could not find app: ${appName}`);
-      return;
+      this.logger.error('App not found in org', { appName });
+      this.uiService.showError(`App '${appName}' not found in org`);
+      throw new Error(`App '${appName}' not found in org`);
     }
 
-    const previewUrl = `${org.instanceUrl}/lightning/app/${durableId}`;
-    this.logger.info('Opening app preview URL', { previewUrl });
-    await open(previewUrl);
+    const previewUrl = `/lightning/app/${durableId}`;
+    this.logger.info('Generated preview URL', { appName, previewUrl });
+    return previewUrl;
   }
 
-  async getAppDefinitionDurableId(org: OrgInfo, appName: string): Promise<string | undefined> {
-    // NOTE: We have to break up the query and run against different columns separately instead
-    // of using OR statement, otherwise we'll get the error 'Disjunctions not supported'
+  private async getAppDefinitionDurableId(orgUtils: OrgUtils, appName: string): Promise<string | undefined> {
+    // Query by DeveloperName and Label separately (OR not supported in AppDefinition queries)
     const queries = [
       `SELECT DurableId FROM AppDefinition WHERE DeveloperName LIKE '${appName}'`,
       `SELECT DurableId FROM AppDefinition WHERE Label LIKE '${appName}'`
     ];
 
-    const { instanceUrl, accessToken, apiVersion } = org;
-
     for (const query of queries) {
       try {
-        const result = await this.queryService.executeQuery<AppDefinitionRecord>(
-          instanceUrl,
-          accessToken,
-          apiVersion,
-          query
-        );
-        if (result && result.records.length > 0) {
-          return result.records[0].DurableId;
+        const result = await orgUtils.querySingleRecord<AppDefinitionRecord>(query, { tooling: false });
+        if (result?.DurableId) {
+          return result.DurableId;
         }
       } catch (error) {
-        this.logger.error('Query failed', { query, error });
+        this.logger.debug('Query attempt failed', { query, error });
       }
     }
 

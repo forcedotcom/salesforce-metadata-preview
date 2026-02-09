@@ -1,17 +1,19 @@
-// Export the factory pattern (recommended)
+// Factory pattern exports
 export { createOrgUtils, OrgUtilsContext } from './orchestratorUtils/utils';
 
-// Export orchestrator for high-level workflows
+// Orchestrator exports
 export { PreviewOrchestrator } from './previewOrchestrator';
-
-// Export OrgManager
 export { OrgManager } from './orgManager';
 
-// Export individual functions for backward compatibility or direct usage
+// Service exports
 export { deployMetadata } from './deployService/deployMetadata';
 export { assignPermset } from './accessService/assignPermset';
 
-// Export config
+// Config exports
 export { PreviewOrgConfig, PreviewOrgFields } from './config/previewOrgConfig';
 
+// Type exports
 export { OrgInfo } from '@salesforce/salesforcedx-preview-core';
+
+// Utils exports
+export { OrgUtilsImpl } from './utils/orgUtils';

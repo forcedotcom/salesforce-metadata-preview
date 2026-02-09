@@ -1,7 +1,10 @@
-import { OrgInfo } from '../types/orgInfo';
 import { PluginMetadata } from './pluginMetadata';
 import { UIService } from '../ui/UIService';
+import { OrgUtils } from '../utils/orgUtils';
 
+/**
+ * Interface for metadata preview plugins
+ */
 export interface PreviewPlugin {
   readonly metadata: PluginMetadata;
 
@@ -11,5 +14,11 @@ export interface PreviewPlugin {
    */
   initialize(uiService: UIService): void;
 
-  openPreview(org: OrgInfo, filePath: string): Promise<void>;
+  /**
+   * Get the metadata UI URL for previewing in the browser
+   * @param orgUtils - Org utilities for querying and operations
+   * @param filePath - Path to the metadata file
+   * @returns Relative URL for the metadata preview
+   */
+  getMetadataUIURL(orgUtils: OrgUtils, filePath: string): Promise<string>;
 }

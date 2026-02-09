@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
 import { Logger, UIService } from '@salesforce/salesforcedx-preview-core';
-import { PreviewOrchestrator, OrgManager } from '@salesforce/salesforcedx-preview-org-utils';
+import { PreviewOrchestrator, OrgManager, OrgUtilsImpl } from '@salesforce/salesforcedx-preview-org-utils';
 import { PluginManager } from '../framework/pluginManager';
 import { WorkspaceHelper } from '../utils/workspaceHelper';
 
@@ -11,53 +11,46 @@ export const previewMetadata = (pluginManager: PluginManager, uiService: UIServi
   return vscode.commands.registerCommand('sf.metadata.preview', async (uri?: vscode.Uri) => {
     logger.info('Preview metadata command invoked');
 
-    // Determine file path
     const filePath = WorkspaceHelper.getActiveFilePath(uri);
     if (!filePath) {
-      logger.warn('No file selected for preview');
+      logger.warn('No file selected');
       uiService.showError('No file selected for preview');
       return;
     }
 
-    logger.debug('File path for preview', { filePath });
-
-    // Find matching plugin for the file
     const plugin = pluginManager.findPluginForFile(filePath);
-
     if (!plugin) {
-      logger.warn('No plugin found to handle file', { filePath });
-      uiService.showError(`No plugin found to handle file: ${filePath}`);
+      logger.warn('No plugin found for file type', { filePath });
+      uiService.showError('This file type is not supported for preview');
       return;
     }
 
-    logger.info(`Found plugin for file`, { plugin: plugin.metadata.name, filePath });
+    logger.info('Using plugin for preview', { plugin: plugin.metadata.name, filePath });
 
-    // Setup preview org (get org, deploy metadata, assign permsets if needed)
     const projectSource = WorkspaceHelper.getProjectSourcePath();
     if (!projectSource) {
       logger.warn('No workspace folder found');
-      uiService.showWarning('No workspace folder found for deployment');
+      uiService.showWarning('No workspace folder found');
       return;
     }
 
     if (!projectSource.exists) {
-      logger.warn('Project source path does not exist', { projectSourcePath: projectSource.path });
+      logger.warn('Project source path does not exist', { path: projectSource.path });
       uiService.showWarning(`Project source path does not exist: ${projectSource.path}`);
       return;
     }
 
     const orgInfo = await orchestrator.setupPreviewOrg(projectSource.path, plugin.metadata.assignPermsets ?? false);
-
     if (!orgInfo) {
-      logger.warn('Failed to setup preview org');
+      logger.warn('Preview org setup failed');
       return;
     }
 
-    // Open preview
     try {
-      logger.info('Opening preview', { org: orgInfo.orgAlias || orgInfo.username });
-      await plugin.openPreview(orgInfo, filePath);
-      logger.info('Preview opened successfully');
+      const orgUtils = new OrgUtilsImpl(uiService, orgInfo);
+      const redirectUri = await plugin.getMetadataUIURL(orgUtils, filePath);
+      logger.info('Opening preview in browser', { org: orgInfo.orgAlias || orgInfo.username, redirectUri });
+      await orgUtils.openOrgUI(redirectUri);
     } catch (error) {
       logger.error('Failed to open preview', error);
       uiService.showError(`Failed to open preview: ${error}`);

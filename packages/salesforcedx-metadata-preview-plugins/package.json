@@ -14,8 +14,7 @@
     "lint": "echo \"No lint configured\""
   },
   "dependencies": {
-    "@salesforce/salesforcedx-preview-core": "file:../salesforcedx-preview-core",
-    "open": "^8.4.2"
+    "@salesforce/salesforcedx-preview-core": "file:../salesforcedx-preview-core"
   },
   "devDependencies": {
     "shx": "^0.3.4",

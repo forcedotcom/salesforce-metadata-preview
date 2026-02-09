@@ -14,6 +14,7 @@
     "lint": "echo \"No lint configured\""
   },
   "dependencies": {
+    "open": "^8.4.2",
     "@salesforce/core": "^8.24.0",
     "@salesforce/salesforcedx-preview-core": "file:../salesforcedx-preview-core",
     "@salesforce/source-deploy-retrieve": "^12.31.0"
