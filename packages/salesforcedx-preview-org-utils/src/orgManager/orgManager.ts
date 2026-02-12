@@ -1,6 +1,6 @@
 import { Org, AuthFields, StateAggregator, AuthRemover } from '@salesforce/core';
 import { Logger, UIService } from '@salesforce/salesforcedx-preview-core';
-import { PreviewOrgConfig, PreviewOrgFields } from './config/previewOrgConfig';
+import { PreviewOrgConfig, PreviewOrgFields } from '../config/previewOrgConfig';
 
 const logger = new Logger('OrgManager');
 
