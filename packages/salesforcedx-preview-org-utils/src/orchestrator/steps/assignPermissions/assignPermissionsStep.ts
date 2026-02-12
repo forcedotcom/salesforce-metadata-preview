@@ -3,6 +3,7 @@ import { SetupContext, SetupStepResult } from '../../contracts/setupContext';
 import { AssignPermissionsConfig } from '../../contracts/setupStepConfig';
 import { assignPermset } from './assignPermset';
 import { PermissionSetScanner } from './permissionSetScanner';
+import { PreviewOrgConfig } from '../../../config/previewOrgConfig';
 
 /**
  * Setup step that assigns permission sets to the preview org user
@@ -65,5 +66,24 @@ export class AssignPermissionsStep extends BaseSetupStep {
 
     this.logger.info('Permission sets assigned successfully');
     return this.createSuccessResult(`Assigned ${permsetFiles.length} permission set(s)`, { permsets: permsetFiles });
+  }
+
+  /**
+   * Update PreviewOrgConfig after successful permission set assignment
+   */
+  protected async afterExecute(context: SetupContext, result: SetupStepResult): Promise<void> {
+    // Only update config if assignment was successful
+    if (!result.success || !context.org) {
+      return;
+    }
+
+    try {
+      const config = await PreviewOrgConfig.create(PreviewOrgConfig.getOptions(context.org.getOrgId()));
+      config.set('isPermsetAssignmentDone', true);
+      await config.write();
+      this.logger.debug('Updated permission set assignment status in config');
+    } catch (err) {
+      this.logger.warn('Failed to update permission set assignment status in config', err);
+    }
   }
 }
