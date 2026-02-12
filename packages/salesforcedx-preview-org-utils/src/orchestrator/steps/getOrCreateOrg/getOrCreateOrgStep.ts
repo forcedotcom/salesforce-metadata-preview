@@ -1,7 +1,6 @@
 import { BaseSetupStep } from '../../base/baseSetupStep';
 import { SetupContext, SetupStepResult } from '../../contracts/setupContext';
 import { GetOrCreateOrgConfig } from '../../contracts/setupStepConfig';
-import { StepEventEmitter } from '../../events/stepEventEmitter';
 import { OrgManager } from '../../../orgManager/orgManager';
 
 /**
@@ -11,8 +10,8 @@ export class GetOrCreateOrgStep extends BaseSetupStep {
   readonly name = 'getOrCreateOrg';
   private readonly orgManager: OrgManager;
 
-  constructor(orgManager: OrgManager, eventEmitter?: StepEventEmitter, config?: GetOrCreateOrgConfig) {
-    super('GetOrCreateOrgStep', eventEmitter, config);
+  constructor(orgManager: OrgManager, config?: GetOrCreateOrgConfig) {
+    super('GetOrCreateOrgStep', config);
     this.orgManager = orgManager;
   }
 

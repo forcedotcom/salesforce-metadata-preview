@@ -1,7 +1,6 @@
 import { BaseSetupStep } from '../../base/baseSetupStep';
 import { SetupContext, SetupStepResult } from '../../contracts/setupContext';
 import { AssignPermissionsConfig } from '../../contracts/setupStepConfig';
-import { StepEventEmitter } from '../../events/stepEventEmitter';
 import { assignPermset } from './assignPermset';
 import { PermissionSetScanner } from './permissionSetScanner';
 
@@ -12,8 +11,8 @@ export class AssignPermissionsStep extends BaseSetupStep {
   readonly name = 'assignPermissions';
   private readonly permissionSetScanner: PermissionSetScanner;
 
-  constructor(eventEmitter?: StepEventEmitter, config?: AssignPermissionsConfig) {
-    super('AssignPermissionsStep', eventEmitter, config);
+  constructor(config?: AssignPermissionsConfig) {
+    super('AssignPermissionsStep', config);
     this.permissionSetScanner = new PermissionSetScanner();
   }
 

@@ -1,8 +1,6 @@
 import { Logger } from '@salesforce/salesforcedx-preview-core';
 import { SetupStepStrategy } from '../contracts/setupStep';
 import { SetupContext, SetupStepResult } from '../contracts/setupContext';
-import { StepEventEmitter } from '../events/stepEventEmitter';
-import { StepEventType } from '../events/stepEvents';
 import { BaseStepConfig } from '../contracts/setupStepConfig';
 
 /**
@@ -11,12 +9,10 @@ import { BaseStepConfig } from '../contracts/setupStepConfig';
 export abstract class BaseSetupStep implements SetupStepStrategy {
   abstract readonly name: string;
   protected readonly logger: Logger;
-  protected readonly eventEmitter?: StepEventEmitter;
   protected readonly config: BaseStepConfig;
 
-  constructor(loggerName?: string, eventEmitter?: StepEventEmitter, config?: BaseStepConfig) {
+  constructor(loggerName?: string, config?: BaseStepConfig) {
     this.logger = new Logger(loggerName || 'BaseSetupStep');
-    this.eventEmitter = eventEmitter;
     this.config = {
       enabled: true,
       maxRetries: 0,
@@ -33,22 +29,8 @@ export abstract class BaseSetupStep implements SetupStepStrategy {
     // Check if step is enabled
     if (this.config.enabled === false) {
       this.logger.info(`Step '${this.name}' is disabled`);
-      await this.emitEvent({
-        type: StepEventType.STEP_SKIPPED,
-        stepName: this.name,
-        timestamp: Date.now(),
-        context
-      });
       return this.createSuccessResult('Step skipped (disabled)');
     }
-
-    // Emit starting event
-    await this.emitEvent({
-      type: StepEventType.STEP_STARTING,
-      stepName: this.name,
-      timestamp: Date.now(),
-      context
-    });
 
     this.logger.info(`Starting step: ${this.name}`);
     const startTime = Date.now();
@@ -65,16 +47,6 @@ export abstract class BaseSetupStep implements SetupStepStrategy {
 
       const duration = Date.now() - startTime;
       this.logger.info(`Step '${this.name}' completed in ${duration}ms`);
-
-      // Emit completed event
-      await this.emitEvent({
-        type: StepEventType.STEP_COMPLETED,
-        stepName: this.name,
-        timestamp: Date.now(),
-        context,
-        result,
-        data: { duration }
-      });
 
       return result;
     } catch (error) {
@@ -141,43 +113,7 @@ export abstract class BaseSetupStep implements SetupStepStrategy {
     this.logger.error(fullMessage, { error, duration });
     context.uiService.showError(fullMessage);
 
-    // Emit failed event
-    const result = this.createFailureResult(errorMessage, error);
-    this.emitEvent({
-      type: StepEventType.STEP_FAILED,
-      stepName: this.name,
-      timestamp: Date.now(),
-      context,
-      result,
-      data: { duration, error }
-    }).catch(err => this.logger.error('Failed to emit error event', err));
-
-    return result;
-  }
-
-  /**
-   * Emit a step event
-   */
-  protected async emitEvent(event: any): Promise<void> {
-    if (this.eventEmitter) {
-      try {
-        await this.eventEmitter.emit(event);
-      } catch (error) {
-        this.logger.error('Failed to emit event', error);
-      }
-    }
-  }
-
-  /**
-   * Emit progress update during step execution
-   */
-  protected async emitProgress(message: string, progress: number, data?: any): Promise<void> {
-    await this.emitEvent({
-      type: StepEventType.STEP_PROGRESS,
-      stepName: this.name,
-      timestamp: Date.now(),
-      data: { message, progress, ...data }
-    });
+    return this.createFailureResult(errorMessage, error);
   }
 
   /**

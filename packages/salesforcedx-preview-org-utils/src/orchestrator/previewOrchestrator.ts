@@ -4,7 +4,6 @@ import { OrgManager } from '../orgManager/orgManager';
 import { SetupStepRegistry } from './setupStepRegistry';
 import { SetupContext } from './contracts/setupContext';
 import { StepConfigMap } from './contracts/setupStepConfig';
-import { StepEventEmitter } from './events/stepEventEmitter';
 import { GetOrCreateOrgStep } from './steps/getOrCreateOrg';
 import { DeployMetadataStep } from './steps/deployMetadata';
 import { AssignPermissionsStep } from './steps/assignPermissions';
@@ -13,14 +12,12 @@ export class PreviewOrchestrator {
   private readonly uiService: UIService;
   private readonly orgManager: OrgManager;
   private readonly stepRegistry: SetupStepRegistry;
-  private readonly eventEmitter: StepEventEmitter;
   private readonly logger: Logger = new Logger('PreviewOrchestrator');
 
-  constructor(uiService: UIService, orgManager: OrgManager, eventEmitter?: StepEventEmitter) {
+  constructor(uiService: UIService, orgManager: OrgManager) {
     this.uiService = uiService;
     this.orgManager = orgManager;
     this.stepRegistry = new SetupStepRegistry();
-    this.eventEmitter = eventEmitter || new StepEventEmitter();
 
     // Register default setup steps
     this.registerDefaultSteps();
@@ -30,9 +27,9 @@ export class PreviewOrchestrator {
    * Register the default setup steps
    */
   private registerDefaultSteps(): void {
-    this.stepRegistry.register(new GetOrCreateOrgStep(this.orgManager, this.eventEmitter));
-    this.stepRegistry.register(new DeployMetadataStep(this.eventEmitter));
-    this.stepRegistry.register(new AssignPermissionsStep(this.eventEmitter));
+    this.stepRegistry.register(new GetOrCreateOrgStep(this.orgManager));
+    this.stepRegistry.register(new DeployMetadataStep());
+    this.stepRegistry.register(new AssignPermissionsStep());
   }
 
   /**
@@ -40,13 +37,6 @@ export class PreviewOrchestrator {
    */
   getStepRegistry(): SetupStepRegistry {
     return this.stepRegistry;
-  }
-
-  /**
-   * Get the event emitter for custom event handling
-   */
-  getEventEmitter(): StepEventEmitter {
-    return this.eventEmitter;
   }
 
   /**

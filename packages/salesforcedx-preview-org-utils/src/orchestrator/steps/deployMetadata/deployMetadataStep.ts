@@ -1,7 +1,6 @@
 import { BaseSetupStep } from '../../base/baseSetupStep';
 import { SetupContext, SetupStepResult } from '../../contracts/setupContext';
 import { DeployMetadataConfig } from '../../contracts/setupStepConfig';
-import { StepEventEmitter } from '../../events/stepEventEmitter';
 import { PreviewOrgConfig } from '../../../config/previewOrgConfig';
 import { deployMetadata } from './deployMetadata';
 
@@ -11,8 +10,8 @@ import { deployMetadata } from './deployMetadata';
 export class DeployMetadataStep extends BaseSetupStep {
   readonly name = 'deployMetadata';
 
-  constructor(eventEmitter?: StepEventEmitter, config?: DeployMetadataConfig) {
-    super('DeployMetadataStep', eventEmitter, config);
+  constructor(config?: DeployMetadataConfig) {
+    super('DeployMetadataStep', config);
   }
 
   async shouldExecute(context: SetupContext): Promise<boolean> {
