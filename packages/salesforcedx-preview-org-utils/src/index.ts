@@ -28,4 +28,4 @@ export { BaseSetupStep } from './orchestrator/base/baseSetupStep';
 // Strategy pattern - Steps
 export { GetOrCreateOrgStep } from './orchestrator/steps/getOrCreateOrg';
 export { DeployMetadataStep, deployMetadata } from './orchestrator/steps/deployMetadata';
-export { AssignPermissionsStep, assignPermset, PermissionSetScanner } from './orchestrator/steps/assignPermissions';
+export { AssignPermissionsStep, assignPermset, scanPermissionSets } from './orchestrator/steps/assignPermissions';
