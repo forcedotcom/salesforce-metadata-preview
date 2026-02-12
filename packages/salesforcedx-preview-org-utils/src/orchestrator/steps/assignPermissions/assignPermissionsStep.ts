@@ -2,7 +2,7 @@ import { BaseSetupStep } from '../../base/baseSetupStep';
 import { SetupContext, SetupStepResult } from '../../contracts/setupContext';
 import { AssignPermissionsConfig } from '../../contracts/setupStepConfig';
 import { assignPermset } from './assignPermset';
-import { PermissionSetScanner } from './permissionSetScanner';
+import { scanPermissionSets } from './permissionSetScanner';
 import { PreviewOrgConfig } from '../../../config/previewOrgConfig';
 
 /**
@@ -10,11 +10,9 @@ import { PreviewOrgConfig } from '../../../config/previewOrgConfig';
  */
 export class AssignPermissionsStep extends BaseSetupStep {
   readonly name = 'assignPermissions';
-  private readonly permissionSetScanner: PermissionSetScanner;
 
   constructor(config?: AssignPermissionsConfig) {
     super('AssignPermissionsStep', config);
-    this.permissionSetScanner = new PermissionSetScanner();
   }
 
   shouldExecute(context: SetupContext): boolean {
@@ -40,7 +38,7 @@ export class AssignPermissionsStep extends BaseSetupStep {
       config
     });
 
-    let permsetFiles = this.permissionSetScanner.scanPermissionSets(context.projectSourcePath);
+    let permsetFiles = scanPermissionSets(context.projectSourcePath);
 
     // Apply filtering based on config
     if (config.allowedPermsets && config.allowedPermsets.length > 0) {
