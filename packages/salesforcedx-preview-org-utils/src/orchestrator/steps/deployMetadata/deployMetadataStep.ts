@@ -2,6 +2,7 @@ import { BaseSetupStep } from '../../base/baseSetupStep';
 import { SetupContext, SetupStepResult } from '../../contracts/setupContext';
 import { DeployMetadataConfig } from '../../contracts/setupStepConfig';
 import { StepEventEmitter } from '../../events/stepEventEmitter';
+import { PreviewOrgConfig } from '../../../config/previewOrgConfig';
 import { deployMetadata } from './deployMetadata';
 
 /**
@@ -14,10 +15,27 @@ export class DeployMetadataStep extends BaseSetupStep {
     super('DeployMetadataStep', eventEmitter, config);
   }
 
-  shouldExecute(context: SetupContext): boolean {
+  async shouldExecute(context: SetupContext): Promise<boolean> {
     // Only execute if we have an org
-    // Check PreviewOrgConfig and if isDeploymentDone is false, then proceed
-    return !!context.org;
+    if (!context.org) {
+      return false;
+    }
+
+    // Check if deployment is already done
+    try {
+      const config = await PreviewOrgConfig.create(PreviewOrgConfig.getOptions(context.org.getOrgId()));
+      const isDeploymentDone = config.get('isDeploymentDone');
+
+      if (isDeploymentDone === true) {
+        this.logger.info('Skipping deployment - already completed for this org');
+        return false;
+      }
+    } catch (err) {
+      // If config doesn't exist or can't be read, proceed with deployment
+      this.logger.debug('Could not read deployment status from config, will proceed with deployment', err);
+    }
+
+    return true;
   }
 
   protected async doExecute(context: SetupContext): Promise<SetupStepResult> {
@@ -53,5 +71,24 @@ export class DeployMetadataStep extends BaseSetupStep {
 
     this.logger.info('Deployment successful');
     return this.createSuccessResult('Metadata deployed successfully', { deployResult });
+  }
+
+  /**
+   * Update PreviewOrgConfig after successful deployment
+   */
+  protected async afterExecute(context: SetupContext, result: SetupStepResult): Promise<void> {
+    // Only update config if deployment was successful
+    if (!result.success || !context.org) {
+      return;
+    }
+
+    try {
+      const config = await PreviewOrgConfig.create(PreviewOrgConfig.getOptions(context.org.getOrgId()));
+      config.set('isDeploymentDone', true);
+      await config.write();
+      this.logger.debug('Updated deployment status in config');
+    } catch (err) {
+      this.logger.warn('Failed to update deployment status in config', err);
+    }
   }
 }

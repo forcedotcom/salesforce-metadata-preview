@@ -10,9 +10,9 @@ export interface SetupStepStrategy {
   /**
    * Determine if this step should execute based on the current context
    * @param context - The current setup context
-   * @returns true if the step should execute, false otherwise
+   * @returns true if the step should execute, false otherwise (can be async)
    */
-  shouldExecute(context: SetupContext): boolean;
+  shouldExecute(context: SetupContext): boolean | Promise<boolean>;
 
   /**
    * Execute the setup step

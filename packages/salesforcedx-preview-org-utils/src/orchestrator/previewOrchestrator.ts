@@ -77,8 +77,9 @@ export class PreviewOrchestrator {
     this.logger.debug(`Executing ${steps.length} setup steps`);
 
     for (const step of steps) {
-      // Check if step should execute
-      if (!step.shouldExecute(context)) {
+      // Check if step should execute (await in case it's async)
+      const shouldExecute = await step.shouldExecute(context);
+      if (!shouldExecute) {
         this.logger.debug(`Skipping step: ${step.name}`);
         continue;
       }

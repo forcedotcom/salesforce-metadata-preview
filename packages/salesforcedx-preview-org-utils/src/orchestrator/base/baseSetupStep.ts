@@ -24,7 +24,7 @@ export abstract class BaseSetupStep implements SetupStepStrategy {
     };
   }
 
-  abstract shouldExecute(context: SetupContext): boolean;
+  abstract shouldExecute(context: SetupContext): boolean | Promise<boolean>;
 
   /**
    * Template method that orchestrates step execution
