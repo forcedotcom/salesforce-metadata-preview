@@ -5,6 +5,7 @@ import { FlexiPageMetadata } from './metadata/flexiPage';
 import { CustomObjectMetadata } from './metadata/customObject';
 import { ApexClassMetadata } from './metadata/apexClass';
 import { AgentMetadata } from './metadata/agent';
+import { PermissionSetMetadata } from './metadata/permissionSet';
 
 // Export all metadata plugins
 export { CustomAppMetadata } from './metadata/customApp';
@@ -13,6 +14,7 @@ export { FlexiPageMetadata } from './metadata/flexiPage';
 export { CustomObjectMetadata } from './metadata/customObject';
 export { ApexClassMetadata } from './metadata/apexClass';
 export { AgentMetadata as BotMetadata } from './metadata/agent';
+export { PermissionSetMetadata } from './metadata/permissionSet';
 
 /**
  * Get all available preview plugins
@@ -25,6 +27,7 @@ export function getAllPlugins(): PreviewPlugin[] {
     new FlexiPageMetadata(),
     new CustomObjectMetadata(),
     new ApexClassMetadata(),
-    new AgentMetadata()
+    new AgentMetadata(),
+    new PermissionSetMetadata()
   ];
 }
