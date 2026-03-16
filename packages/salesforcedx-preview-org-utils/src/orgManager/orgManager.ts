@@ -1,6 +1,7 @@
-import { Org, AuthFields, StateAggregator, AuthRemover } from '@salesforce/core';
+import { Org, AuthInfo, Connection, AuthFields, StateAggregator, AuthRemover } from '@salesforce/core';
 import { Logger, UIService } from '@salesforce/salesforcedx-preview-core';
 import { PreviewOrgConfig, PreviewOrgFields } from '../config/previewOrgConfig';
+import { createOrg } from './createOrg';
 
 const logger = new Logger('OrgManager');
 
@@ -23,34 +24,38 @@ export class OrgManager {
    */
   async getOrCreatePreviewOrg(): Promise<Org | undefined> {
     // Find preview org
-    const previewOrg = await this.getCurrentOrg();
+    const previewOrg = await this.getCurrentPreviewOrg();
     // const isDeploymentDone = previewOrg && await isDeploymentDoneInCurrentOrg(previewOrg.orgId);
     // Add !isDeployment done in below if condition
-    if (previewOrg) {
+    if (previewOrg && (await isAccessTokenValid(previewOrg))) {
       logger.info('Returning existing preview org', { username: previewOrg.getUsername() });
       return previewOrg;
     }
 
     logger.info('Creating a new preview org');
     // TODO: Call createOrg
-    // return await this.uiService.withProgress('Creating a new preview org...', async () => {
-    //   return getOrg();
-    //   const stateAgg = await StateAggregator.getInstance();
+    return await this.uiService.withProgress('Creating a new preview org...', async () => {
+      const currentOrg = await Org.create();
+      const previewOrg = await createOrg(currentOrg);
 
-    //   stateAgg.orgs.update(<username of the preview org>, {
-    //     isPreview: true
-    //   } as PreviewAuthFields);
+      const stateAgg = await StateAggregator.getInstance();
+      const username = previewOrg.getUsername();
 
-    //   await stateAgg.orgs.write(authFields.username!);
-    // });
+      stateAgg.orgs.update(username!, {
+        isPreview: true
+      } as PreviewAuthFields);
+
+      await stateAgg.orgs.write(username!);
+      return previewOrg;
+    });
   }
 
   /**
    * Delete the current org instance
    */
-  async deleteOrg(): Promise<void> {
+  async deleteCurrentPreviewOrg(): Promise<void> {
     // Find preview org
-    const previewOrg = await this.getCurrentOrg();
+    const previewOrg = await this.getCurrentPreviewOrg();
 
     if (previewOrg) {
       const username = previewOrg.getUsername()!;
@@ -68,15 +73,41 @@ export class OrgManager {
   /**
    * Get the current org if one exists
    */
-  async getCurrentOrg(): Promise<Org | undefined> {
+  async getCurrentPreviewOrg(): Promise<Org | undefined> {
     const stateAgg = await StateAggregator.getInstance();
     const allOrgs = await stateAgg.orgs.readAll(true);
 
-    // Find preview org
-    const previewOrg = allOrgs.find(org => (org as PreviewAuthFields).isPreview === true);
-    if (previewOrg && previewOrg.username) {
-      logger.debug('Found existing preview org', { username: previewOrg.username });
-      return await Org.create({ aliasOrUsername: previewOrg.username });
+    // Get current default org ID
+    const currentOrg = await Org.create();
+    const currentOrgId = currentOrg.getOrgId();
+
+    // Find all preview orgs
+    const previewOrgs = allOrgs.filter(org => (org as PreviewAuthFields).isPreview === true);
+
+    // Check each preview org to find one that matches the current source org
+    for (const previewOrg of previewOrgs) {
+      if (previewOrg && previewOrg.username) {
+        logger.debug('Checking preview org', { username: previewOrg.username });
+
+        // Load the preview org to get its org ID
+        const previewOrgInstance = await Org.create({ aliasOrUsername: previewOrg.username });
+        const previewOrgId = previewOrgInstance.getOrgId();
+
+        // Load the preview org config to check source org ID
+        const config = await PreviewOrgConfig.create(PreviewOrgConfig.getOptions(previewOrgId));
+
+        if (await config.exists()) {
+          const sourceOrgId = config.get('sourceOrgId');
+
+          // Return the first preview org whose source org matches the current default org
+          if (sourceOrgId === currentOrgId) {
+            logger.debug('Preview org source matches current org', { sourceOrgId, currentOrgId });
+            return previewOrgInstance;
+          } else {
+            logger.debug('Preview org source does not match current org', { sourceOrgId, currentOrgId });
+          }
+        }
+      }
     }
     return undefined;
   }
@@ -116,4 +147,18 @@ const isDeploymentDoneInCurrentOrg = async (orgId: string): Promise<boolean> => 
   const config = await PreviewOrgConfig.create(PreviewOrgConfig.getOptions(orgId));
 
   return !!config.get('isDeploymentDone');
+};
+
+const isAccessTokenValid = async (org: Org): Promise<boolean> => {
+  const authInfo = await AuthInfo.create({ username: org.getUsername() });
+
+  const connection = await Connection.create({ authInfo });
+
+  // Check if the access token is valid
+  try {
+    await connection.refreshAuth();
+    return true;
+  } catch (_) {
+    return false;
+  }
 };
