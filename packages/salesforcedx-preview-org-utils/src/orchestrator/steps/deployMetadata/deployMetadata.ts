@@ -8,7 +8,11 @@ export const deployMetadata = async (org: Org, projectSource: string) => {
   logger.debug(`Deploying metadata to org/username: ${org.getUsername()}`);
 
   const deploy = await ComponentSet.fromSource(projectSource).deploy({
-    usernameOrConnection: org.getUsername()!
+    usernameOrConnection: org.getUsername()!,
+    apiOptions: {
+      rest: true,
+      rollbackOnError: true
+    }
   });
 
   // Attach a listener to check the deploy status on each poll

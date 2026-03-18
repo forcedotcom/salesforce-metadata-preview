@@ -1,4 +1,12 @@
-import { Org, AuthInfo, Connection, AuthFields, StateAggregator, AuthRemover } from '@salesforce/core';
+import {
+  Org,
+  AuthInfo,
+  Connection,
+  AuthFields,
+  StateAggregator,
+  AuthRemover,
+  ConfigAggregator
+} from '@salesforce/core';
 import { Logger, UIService } from '@salesforce/salesforcedx-preview-core';
 import { PreviewOrgConfig, PreviewOrgFields } from '../config/previewOrgConfig';
 import { createOrg } from './createOrg';
@@ -74,6 +82,9 @@ export class OrgManager {
    * Get the current org if one exists
    */
   async getCurrentPreviewOrg(): Promise<Org | undefined> {
+    // Clear the cache to force reading from disk
+    await ConfigAggregator.clearInstance();
+
     const stateAgg = await StateAggregator.getInstance();
     const allOrgs = await stateAgg.orgs.readAll(true);
 

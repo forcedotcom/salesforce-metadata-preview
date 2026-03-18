@@ -114,9 +114,12 @@ export const createOrg = async (currentOrg: Org): Promise<Org> => {
 
   // Step 6: Save preview org metadata
   logger.debug('Saving preview org metadata');
-  const previewOrgConfig = await PreviewOrgConfig.create(PreviewOrgConfig.getOptions(previewOrgInfo.PreviewOrg));
-  previewOrgConfig.set('orgId', previewOrgInfo.PreviewOrg);
+  const orgId18 = convertTo18CharId(previewOrgInfo.PreviewOrg);
+  const previewOrgConfig = await PreviewOrgConfig.create(PreviewOrgConfig.getOptions(orgId18));
+  previewOrgConfig.set('orgId', orgId18);
   previewOrgConfig.set('username', previewOrgInfo.Username);
+  previewOrgConfig.set('loginUrl', loginUrl);
+  previewOrgConfig.set('userId', previewOrgInfo.User);
   previewOrgConfig.set('sourceOrgId', sourceOrgId);
   previewOrgConfig.set('createdAt', new Date().toISOString());
   if (previewOrgInfo.ExpirationDate) {
@@ -127,4 +130,44 @@ export const createOrg = async (currentOrg: Org): Promise<Org> => {
   // Step 7: Create and return Org instance
   logger.info('Preview org setup complete', { username: previewOrgInfo.Username });
   return await Org.create({ aliasOrUsername: previewOrgInfo.Username });
+};
+
+/**
+ * Converts a 15-character Salesforce ID to its 18-character equivalent.
+ * The 18-character version includes a 3-character checksum suffix for case-insensitive uniqueness.
+ *
+ * @param id - Salesforce ID (15 or 18 characters)
+ * @returns 18-character Salesforce ID
+ * @throws Error if ID is not 15 or 18 characters
+ */
+const convertTo18CharId = (id: string): string => {
+  if (id.length === 18) {
+    return id;
+  }
+
+  if (id.length !== 15) {
+    throw new Error(`Invalid Salesforce ID length: ${id.length}. Expected 15 or 18 characters.`);
+  }
+
+  const CHECKSUM_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ012345';
+  let suffix = '';
+
+  // Process ID in 3 chunks of 5 characters
+  for (let i = 0; i < 3; i++) {
+    let bitmask = 0;
+
+    // Check each character in the chunk
+    for (let j = 0; j < 5; j++) {
+      const char = id.charAt(i * 5 + j);
+      // Set bit if character is uppercase letter
+      if (char >= 'A' && char <= 'Z') {
+        bitmask += 1 << j;
+      }
+    }
+
+    // Convert bitmask to checksum character
+    suffix += CHECKSUM_CHARS.charAt(bitmask);
+  }
+
+  return id + suffix;
 };

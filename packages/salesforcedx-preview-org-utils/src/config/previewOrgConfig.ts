@@ -6,6 +6,8 @@ import { Global, ConfigFile } from '@salesforce/core';
 export type PreviewOrgFields = {
   orgId: string;
   username: string;
+  loginUrl?: string;
+  userId?: string;
 
   // Your custom preview org fields
   expiresAt?: string;
