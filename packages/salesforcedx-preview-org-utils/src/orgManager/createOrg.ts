@@ -99,9 +99,9 @@ export const createOrg = async (currentOrg: Org): Promise<Org> => {
   if (!loginUrl.startsWith('https://')) {
     loginUrl = `https://${loginUrl}`;
   }
-  if (!loginUrl.endsWith(':6101')) {
-    loginUrl = `${loginUrl}:6101`;
-  }
+  // if (!loginUrl.endsWith(':6101')) {
+  //   loginUrl = `${loginUrl}:6101`;
+  // }
 
   const authInfo = await AuthInfo.create({
     username: previewOrgInfo.Username,

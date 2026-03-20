@@ -57,8 +57,12 @@ export class DeployMetadataStep extends BaseSetupStep {
       config
     });
 
+    // Get timeout from step config or instance config
+    const stepConfig = this.getStepConfig(context);
+    const timeout = stepConfig?.timeout ?? this.config.timeout;
+
     const deployResult = await context.uiService.withProgress('Deploying metadata to org...', async () =>
-      deployMetadata(context.org!, context.projectSourcePath)
+      deployMetadata(context.org!, context.projectSourcePath, timeout)
     );
 
     const isSuccess = deployResult?.response?.success ?? false;

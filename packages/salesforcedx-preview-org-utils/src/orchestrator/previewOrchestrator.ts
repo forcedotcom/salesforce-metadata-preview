@@ -55,8 +55,8 @@ export class PreviewOrchestrator {
 
     // Temporarily disable TLS verification for preview org operations
     // Preview orgs use non-standard hostnames that don't match SSL certificates
-    const originalTlsSetting = process.env.NODE_TLS_REJECT_UNAUTHORIZED;
-    process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
+    // const originalTlsSetting = process.env.NODE_TLS_REJECT_UNAUTHORIZED;
+    // process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
 
     try {
       // Create setup context
@@ -99,11 +99,11 @@ export class PreviewOrchestrator {
       return context.org;
     } finally {
       // Restore original TLS setting
-      if (originalTlsSetting === undefined) {
-        delete process.env.NODE_TLS_REJECT_UNAUTHORIZED;
-      } else {
-        process.env.NODE_TLS_REJECT_UNAUTHORIZED = originalTlsSetting;
-      }
+      // if (originalTlsSetting === undefined) {
+      //   delete process.env.NODE_TLS_REJECT_UNAUTHORIZED;
+      // } else {
+      //   process.env.NODE_TLS_REJECT_UNAUTHORIZED = originalTlsSetting;
+      // }
     }
   }
 }
