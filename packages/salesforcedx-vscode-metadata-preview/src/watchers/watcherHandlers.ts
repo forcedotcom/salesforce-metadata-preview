@@ -6,16 +6,28 @@ const logger = new Logger('WatchHandlers');
 
 export const registerWatcherEvents = (watcher: vscode.FileSystemWatcher, orgManager: OrgManager) => {
   // Discard the org on any of these events once deploy and preview is done in a preview org
-  watcher.onDidChange(uri => {
+  watcher.onDidChange(async uri => {
     logger.info(`Changed: ${uri.fsPath}`);
-    // TODO: orgManager.deleteOrg();
+    try {
+      await orgManager.markPreviewOrgDirty();
+    } catch (error) {
+      logger.error('Failed to mark preview org as dirty', error);
+    }
   });
-  watcher.onDidCreate(uri => {
+  watcher.onDidCreate(async uri => {
     logger.info(`Created: ${uri.fsPath}`);
-    // TODO: orgManager.deleteOrg();
+    try {
+      await orgManager.markPreviewOrgDirty();
+    } catch (error) {
+      logger.error('Failed to mark preview org as dirty', error);
+    }
   });
-  watcher.onDidDelete(uri => {
+  watcher.onDidDelete(async uri => {
     logger.info(`Deleted: ${uri.fsPath}`);
-    // TODO: orgManager.deleteOrg();
+    try {
+      await orgManager.deleteAllPreviewOrgs();
+    } catch (error) {
+      logger.error('Failed to delete preview orgs', error);
+    }
   });
 };

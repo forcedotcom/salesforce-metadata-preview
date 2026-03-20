@@ -8,7 +8,7 @@ import {
   ConfigAggregator
 } from '@salesforce/core';
 import { Logger, UIService } from '@salesforce/salesforcedx-preview-core';
-import { PreviewOrgConfig, PreviewOrgFields } from '../config/previewOrgConfig';
+import { PreviewOrgConfig } from '../config/previewOrgConfig';
 import { createOrg } from './createOrg';
 
 const logger = new Logger('OrgManager');
@@ -33,8 +33,7 @@ export class OrgManager {
   async getOrCreatePreviewOrg(): Promise<Org | undefined> {
     // Find preview org
     const previewOrg = await this.getCurrentPreviewOrg();
-    // const isDeploymentDone = previewOrg && await isDeploymentDoneInCurrentOrg(previewOrg.orgId);
-    // Add !isDeployment done in below if condition
+
     if (previewOrg && (await isAccessTokenValid(previewOrg))) {
       logger.info('Returning existing preview org', { username: previewOrg.getUsername() });
       return previewOrg;
@@ -66,15 +65,72 @@ export class OrgManager {
     const previewOrg = await this.getCurrentPreviewOrg();
 
     if (previewOrg) {
-      const username = previewOrg.getUsername()!;
-      const orgId = previewOrg.getOrgId();
-      logger.info('Deleting org', { username });
-      // TODO: Call discardOrg
-      // do we need to wrap the process in uiService.withProgress or should this be hidden from user?
-      await removeUsername(username);
-      await removePreviewConfig(orgId);
+      await deletePreviewOrg(previewOrg);
     } else {
       logger.debug('No org to delete');
+    }
+  }
+
+  /**
+   * Delete all preview orgs
+   */
+  async deleteAllPreviewOrgs(): Promise<void> {
+    logger.info('Deleting all preview orgs');
+
+    const stateAgg = await StateAggregator.getInstance();
+    const allOrgs = await stateAgg.orgs.readAll(true);
+
+    // Find all preview orgs
+    const previewOrgs = allOrgs.filter(org => (org as PreviewAuthFields).isPreview === true);
+
+    if (previewOrgs.length === 0) {
+      logger.info('No preview orgs to delete');
+      return;
+    }
+
+    logger.info(`Found ${previewOrgs.length} preview org(s) to delete`);
+
+    // Delete each preview org
+    for (const previewOrgAuth of previewOrgs) {
+      if (previewOrgAuth && previewOrgAuth.username) {
+        try {
+          const previewOrg = await Org.create({ aliasOrUsername: previewOrgAuth.username });
+          await deletePreviewOrg(previewOrg);
+        } catch (err) {
+          const error = err as Error;
+          logger.warn(`Failed to delete preview org ${previewOrgAuth.username}: ${error.message}`);
+        }
+      }
+    }
+
+    logger.info(`Deleted ${previewOrgs.length} preview org(s)`);
+  }
+
+  /**
+   * Mark the current preview org as dirty (needs redeployment)
+   */
+  async markPreviewOrgDirty(): Promise<void> {
+    const previewOrg = await this.getCurrentPreviewOrg();
+
+    if (!previewOrg) {
+      logger.debug('No preview org to mark as dirty');
+      return;
+    }
+
+    try {
+      const orgId = previewOrg.getOrgId();
+      const config = await PreviewOrgConfig.create(PreviewOrgConfig.getOptions(orgId));
+
+      if (await config.exists()) {
+        config.set('isDeploymentDone', false);
+        await config.write();
+        logger.info('Marked preview org as dirty', { username: previewOrg.getUsername() });
+      } else {
+        logger.debug('Preview org config does not exist, nothing to mark as dirty');
+      }
+    } catch (err) {
+      const error = err as Error;
+      logger.warn(`Failed to mark preview org as dirty: ${error.message}`);
     }
   }
 
@@ -124,6 +180,17 @@ export class OrgManager {
   }
 }
 
+/**
+ * Delete a preview org by removing its auth and config
+ */
+const deletePreviewOrg = async (org: Org): Promise<void> => {
+  const username = org.getUsername()!;
+  const orgId = org.getOrgId();
+  logger.info('Deleting org', { username });
+  await removeUsername(username);
+  await removePreviewConfig(orgId);
+};
+
 const removeUsername = async (username: string) => {
   try {
     logger.debug(`Removing user name: ${username}`);
@@ -152,12 +219,6 @@ const removePreviewConfig = async (orgId: string): Promise<void> => {
     const error = err as Error;
     logger.warn(`Failed to remove preview config: ${error.message}`);
   }
-};
-
-const isDeploymentDoneInCurrentOrg = async (orgId: string): Promise<boolean> => {
-  const config = await PreviewOrgConfig.create(PreviewOrgConfig.getOptions(orgId));
-
-  return !!config.get('isDeploymentDone');
 };
 
 const isAccessTokenValid = async (org: Org): Promise<boolean> => {

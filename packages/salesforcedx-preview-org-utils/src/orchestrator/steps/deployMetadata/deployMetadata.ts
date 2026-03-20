@@ -16,6 +16,7 @@ export const deployMetadata = async (org: Org, projectSource: string, timeout?: 
   });
 
   let timedOut = false;
+  let timeoutId: NodeJS.Timeout | undefined;
 
   // Attach a listener to check the deploy status on each poll
   const updateHandler = (response: any) => {
@@ -31,22 +32,13 @@ export const deployMetadata = async (org: Org, projectSource: string, timeout?: 
 
   deploy.onUpdate(updateHandler);
 
-  // Attach error listener
-  const errorHandler = (error: any) => {
-    if (timedOut) {
-      logger.debug('Ignoring error after timeout');
-      return;
-    }
-    logger.error('Deploy error occurred', error);
-  };
-
-  deploy.onError(errorHandler);
+  deploy.onFinish(() => timeoutId && clearTimeout(timeoutId));
 
   // If timeout is provided, race pollStatus against timeout
   let deployResult: Awaited<ReturnType<typeof deploy.pollStatus>>;
   if (timeout) {
     const timeoutPromise = new Promise<never>((_, reject) => {
-      setTimeout(() => {
+      timeoutId = setTimeout(() => {
         // Ideally, deploy.cancel() should be called, but the issue is that deploy.cancel()
         // only uses SOAP API, which doesn't support JWT authentication
         timedOut = true;
@@ -60,6 +52,13 @@ export const deployMetadata = async (org: Org, projectSource: string, timeout?: 
     deployResult = await deploy.pollStatus();
   }
 
-  logger.info('Deploy completed', { success: deployResult.response.success });
+  if (deployResult.response.success) {
+    logger.info('Deploy completed');
+  } else {
+    logger.error(
+      'Deploy completed with error',
+      JSON.stringify(deployResult.response.details.componentFailures, null, 2)
+    );
+  }
   return deployResult;
 };
