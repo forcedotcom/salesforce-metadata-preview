@@ -95,11 +95,20 @@ export const createOrg = async (currentOrg: Org): Promise<Org> => {
   // Step 5: Create and save AuthInfo
   logger.debug('Creating AuthInfo for preview org');
 
+  // TODO: should this be present by default?
+  let loginUrl = previewOrgInfo.LoginUrl;
+  if (!loginUrl.startsWith('https://')) {
+    loginUrl = `https://${loginUrl}`;
+  }
+  if (!loginUrl.endsWith(':6101')) {
+    loginUrl = `${loginUrl}:6101`;
+  }
+
   const authInfo = await AuthInfo.create({
     username: previewOrgInfo.Username,
     accessTokenOptions: {
       accessToken: previewOrgInfo.AccessToken,
-      instanceUrl: previewOrgInfo.LoginUrl
+      instanceUrl: loginUrl
     }
   });
   await authInfo.save();
@@ -110,7 +119,7 @@ export const createOrg = async (currentOrg: Org): Promise<Org> => {
   const previewOrgConfig = await PreviewOrgConfig.create(PreviewOrgConfig.getOptions(orgId18));
   previewOrgConfig.set('orgId', orgId18);
   previewOrgConfig.set('username', previewOrgInfo.Username);
-  previewOrgConfig.set('loginUrl', previewOrgInfo.LoginUrl);
+  previewOrgConfig.set('loginUrl', loginUrl);
   previewOrgConfig.set('userId', previewOrgInfo.User);
   previewOrgConfig.set('sourceOrgId', sourceOrgId);
   previewOrgConfig.set('createdAt', new Date().toISOString());

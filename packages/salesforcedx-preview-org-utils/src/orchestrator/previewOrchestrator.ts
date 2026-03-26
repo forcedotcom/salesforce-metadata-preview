@@ -53,43 +53,57 @@ export class PreviewOrchestrator {
   ): Promise<Org | undefined> {
     this.logger.info('Starting preview org setup', { projectSourcePath, assignPermsets });
 
-    // Create setup context
-    const context: SetupContext = {
-      projectSourcePath,
-      assignPermsets,
-      uiService: this.uiService,
-      results: new Map(),
-      stepConfigs
-    };
+    // Temporarily disable TLS verification for preview org operations
+    // Preview orgs use non-standard hostnames that don't match SSL certificates
+    const originalTlsSetting = process.env.NODE_TLS_REJECT_UNAUTHORIZED;
+    process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
 
-    // Execute all registered steps
-    const steps = this.stepRegistry.getSteps();
-    this.logger.debug(`Executing ${steps.length} setup steps`);
+    try {
+      // Create setup context
+      const context: SetupContext = {
+        projectSourcePath,
+        assignPermsets,
+        uiService: this.uiService,
+        results: new Map(),
+        stepConfigs
+      };
 
-    for (const step of steps) {
-      // Check if step should execute (await in case it's async)
-      const shouldExecute = await step.shouldExecute(context);
-      if (!shouldExecute) {
-        this.logger.debug(`Skipping step: ${step.name}`);
-        continue;
+      // Execute all registered steps
+      const steps = this.stepRegistry.getSteps();
+      this.logger.debug(`Executing ${steps.length} setup steps`);
+
+      for (const step of steps) {
+        // Check if step should execute (await in case it's async)
+        const shouldExecute = await step.shouldExecute(context);
+        if (!shouldExecute) {
+          this.logger.debug(`Skipping step: ${step.name}`);
+          continue;
+        }
+
+        this.logger.info(`Executing step: ${step.name}`);
+
+        // Execute the step
+        const result = await step.execute(context);
+        context.results.set(step.name, result);
+
+        // Stop execution if step failed
+        if (!result.success) {
+          this.logger.error(`Step '${step.name}' failed: ${result.message}`);
+          return undefined;
+        }
+
+        this.logger.info(`Step '${step.name}' completed successfully`);
       }
 
-      this.logger.info(`Executing step: ${step.name}`);
-
-      // Execute the step
-      const result = await step.execute(context);
-      context.results.set(step.name, result);
-
-      // Stop execution if step failed
-      if (!result.success) {
-        this.logger.error(`Step '${step.name}' failed: ${result.message}`);
-        return undefined;
+      this.logger.info('Preview org setup completed successfully');
+      return context.org;
+    } finally {
+      // Restore original TLS setting
+      if (originalTlsSetting === undefined) {
+        delete process.env.NODE_TLS_REJECT_UNAUTHORIZED;
+      } else {
+        process.env.NODE_TLS_REJECT_UNAUTHORIZED = originalTlsSetting;
       }
-
-      this.logger.info(`Step '${step.name}' completed successfully`);
     }
-
-    this.logger.info('Preview org setup completed successfully');
-    return context.org;
   }
 }
