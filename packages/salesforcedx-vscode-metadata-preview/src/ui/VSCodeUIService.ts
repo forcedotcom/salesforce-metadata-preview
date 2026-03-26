@@ -26,7 +26,13 @@ export class VSCodeUIService implements UIService {
         cancellable: false
       },
       async () => {
-        return await task();
+        try {
+          return await task();
+        } catch (error) {
+          // Re-throw the error to ensure it propagates up the call stack
+          // The progress notification will close when this async function completes (either success or error)
+          throw error;
+        }
       }
     );
   }
