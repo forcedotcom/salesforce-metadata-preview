@@ -11,7 +11,7 @@
   "categories": [
     "Other"
   ],
-  "main": "./dist/extension.js",
+  "main": "./out/extension.js",
   "activationEvents": [
     "onStartupFinished"
   ],
@@ -43,7 +43,7 @@
     "lint": "eslint . --ext ts",
     "lint:fix": "npm run lint -- --fix",
     "clean": "shx rm -rf out && shx rm -rf dist && shx rm -rf coverage && shx rm -rf tsconfig.tsbuildinfo",
-    "package": "npm run compile && npm run bundle:extension && vsce package --no-dependencies"
+    "package": "npm run compile && npm run bundle:extension && node package-vsix.js"
   },
   "dependencies": {
     "@salesforce/salesforcedx-metadata-preview-plugins": "file:../salesforcedx-metadata-preview-plugins",

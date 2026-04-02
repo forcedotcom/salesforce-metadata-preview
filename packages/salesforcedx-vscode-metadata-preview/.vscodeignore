@@ -1,4 +1,3 @@
 **
-!dist/extension.js
-!dist/*.LICENSE.txt
+!dist/**
 !package.json
