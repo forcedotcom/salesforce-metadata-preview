@@ -36,14 +36,14 @@
     }
   },
   "scripts": {
-    "vscode:prepublish": "npm run compile:prod",
-    "compile": "webpack --mode development",
-    "compile:prod": "webpack --mode production",
-    "watch": "webpack --mode development --watch",
+    "vscode:prepublish": "npm run bundle:extension",
+    "compile": "tsc -p ./",
+    "bundle:extension": "node ./esbuild.config.mjs",
+    "watch": "tsc -watch -p .",
     "lint": "eslint . --ext ts",
     "lint:fix": "npm run lint -- --fix",
     "clean": "shx rm -rf out && shx rm -rf dist && shx rm -rf coverage && shx rm -rf tsconfig.tsbuildinfo",
-    "package": "npm run compile:prod && vsce package --no-dependencies"
+    "package": "npm run compile && npm run bundle:extension && vsce package --no-dependencies"
   },
   "dependencies": {
     "@salesforce/salesforcedx-metadata-preview-plugins": "file:../salesforcedx-metadata-preview-plugins",
@@ -57,11 +57,9 @@
     "@typescript-eslint/eslint-plugin": "^8.0.0",
     "@typescript-eslint/parser": "^8.0.0",
     "@vscode/vsce": "^3.2.1",
+    "esbuild": "^0.25.10",
     "eslint": "^9.0.0",
     "shx": "^0.3.4",
-    "ts-loader": "^9.5.4",
-    "typescript": "^5.6.0",
-    "webpack": "^5.104.1",
-    "webpack-cli": "^6.0.1"
+    "typescript": "^5.6.0"
   }
 }
