@@ -1,9 +1,9 @@
 #!/usr/bin/env sh
 . "$(dirname -- "$0")/_/husky.sh"
 
-# Run tests and block push if they fail
-echo "Running tests..."
-npm run test
+# Run tests with coverage and block push if they fail
+echo "Running tests with coverage..."
+npm run test:coverage
 
 # Check if tests passed
 if [ $? -ne 0 ]; then

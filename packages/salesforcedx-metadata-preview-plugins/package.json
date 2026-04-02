@@ -10,7 +10,9 @@
     "compile": "tsc --build",
     "watch": "tsc -watch -p ./",
     "clean": "shx rm -rf out && shx rm -rf coverage && shx rm -rf tsconfig.tsbuildinfo",
-    "test": "echo \"No tests yet\"",
+    "test": "jest",
+    "test:coverage": "jest --coverage",
+    "test:watch": "jest --watch",
     "lint": "echo \"No lint configured\""
   },
   "dependencies": {
