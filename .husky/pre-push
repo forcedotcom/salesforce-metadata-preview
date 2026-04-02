@@ -1,6 +1,14 @@
 #!/usr/bin/env sh
 . "$(dirname -- "$0")/_/husky.sh"
 
-npm run format:write
-git add -A
-git commit --amend --no-edit --no-verify
+# Run tests and block push if they fail
+echo "Running tests..."
+npm run test
+
+# Check if tests passed
+if [ $? -ne 0 ]; then
+  echo "Tests failed! Push blocked."
+  exit 1
+fi
+
+echo "All tests passed!"

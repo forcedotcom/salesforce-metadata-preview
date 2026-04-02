@@ -6,6 +6,7 @@ dist
 .cursor
 *.tsbuildinfo
 .DS_Store
+coverage
 
 
 
