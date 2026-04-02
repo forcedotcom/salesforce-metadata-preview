@@ -1,0 +1,43 @@
+type Handler<T> = (arg: T) => void | Promise<void>;
+
+export const ProgressLocation = {
+  Notification: 15
+};
+
+export class RelativePattern {
+  constructor(
+    public readonly base: unknown,
+    public readonly pattern: string
+  ) {}
+}
+
+export const window = {
+  activeTextEditor: undefined as unknown,
+  showErrorMessage: jest.fn(),
+  showWarningMessage: jest.fn(),
+  showInformationMessage: jest.fn(),
+  withProgress: jest.fn(async (_options, task: () => Promise<unknown>) => task()),
+  createOutputChannel: jest.fn(() => ({
+    appendLine: jest.fn(),
+    show: jest.fn(),
+    dispose: jest.fn()
+  })),
+  onDidChangeActiveTextEditor: jest.fn((_handler: Handler<unknown>) => ({
+    dispose: jest.fn()
+  }))
+};
+
+export const workspace = {
+  workspaceFolders: undefined as unknown,
+  createFileSystemWatcher: jest.fn(() => ({
+    onDidChange: jest.fn(),
+    onDidCreate: jest.fn(),
+    onDidDelete: jest.fn(),
+    dispose: jest.fn()
+  }))
+};
+
+export const commands = {
+  registerCommand: jest.fn(() => ({ dispose: jest.fn() })),
+  executeCommand: jest.fn()
+};

@@ -10,8 +10,8 @@
       "@salesforce/salesforcedx-metadata-preview-plugins": ["../salesforcedx-metadata-preview-plugins/src"]
     }
   },
-  "exclude": ["node_modules", ".vscode-test", "out", "dist"],
-  "include": ["src/**/*.ts", "test/**/*.ts"],
+  "exclude": ["node_modules", ".vscode-test", "out", "dist", "test"],
+  "include": ["src/**/*.ts"],
   "references": [
     {
       "path": "../salesforcedx-preview-org-utils"
