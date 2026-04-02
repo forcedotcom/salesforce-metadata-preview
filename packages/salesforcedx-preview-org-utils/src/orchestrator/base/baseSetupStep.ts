@@ -1,7 +1,8 @@
 import { Logger } from '@salesforce/salesforcedx-preview-core';
 import { SetupStepStrategy } from '../contracts/setupStep';
 import { SetupContext, SetupStepResult } from '../contracts/setupContext';
-import { BaseStepConfig } from '../contracts/setupStepConfig';
+import { BaseStepConfig, DEFAULT_STEP_TIMEOUT } from '../contracts/setupStepConfig';
+import { formatTimeout } from '../../utils/utils';
 
 /**
  * Base class for setup steps that provides common functionality
@@ -16,6 +17,7 @@ export abstract class BaseSetupStep implements SetupStepStrategy {
     this.config = {
       enabled: true,
       maxRetries: 0,
+      timeout: DEFAULT_STEP_TIMEOUT,
       ...config
     };
   }
@@ -71,7 +73,7 @@ export abstract class BaseSetupStep implements SetupStepStrategy {
       }
 
       try {
-        return await this.doExecute(context);
+        return await this.executeWithTimeout(context);
       } catch (error) {
         lastError = error;
         if (attempt < maxRetries) {
@@ -82,6 +84,30 @@ export abstract class BaseSetupStep implements SetupStepStrategy {
 
     // All retries exhausted
     throw lastError;
+  }
+
+  /**
+   * Execute with timeout if configured
+   */
+  private async executeWithTimeout(context: SetupContext): Promise<SetupStepResult> {
+    // Get timeout from step config or context
+    const stepConfig = this.getStepConfig(context);
+    const timeout = stepConfig?.timeout ?? this.config.timeout;
+
+    // If no timeout configured, execute normally
+    if (!timeout) {
+      return await this.doExecute(context);
+    }
+
+    // Race the execution against a timeout
+    return await Promise.race([
+      this.doExecute(context),
+      new Promise<SetupStepResult>((_, reject) => {
+        setTimeout(() => {
+          reject(new Error(`Timed out after ${formatTimeout(timeout)}`));
+        }, timeout);
+      })
+    ]);
   }
 
   /**

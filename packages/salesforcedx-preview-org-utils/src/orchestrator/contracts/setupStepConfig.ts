@@ -1,4 +1,9 @@
 /**
+ * Default timeout for setup steps (3 minutes)
+ */
+export const DEFAULT_STEP_TIMEOUT = 3 * 60 * 1000;
+
+/**
  * Base configuration for all setup steps
  */
 export interface BaseStepConfig {
