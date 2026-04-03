@@ -1,4 +1,4 @@
-import { PluginMetadata, PreviewPlugin, Logger, OrgUtils, Record } from '@salesforce/salesforcedx-preview-core';
+import { PluginMetadata, PreviewPlugin, Logger, PluginOrgContext, Record } from '@salesforce/salesforcedx-preview-core';
 import * as path from 'path';
 
 interface PermissionSetRecord extends Record {
@@ -23,7 +23,7 @@ export class PermissionSetMetadata implements PreviewPlugin {
     assignPermsets: false
   };
 
-  async getMetadataUIURL(orgUtils: OrgUtils, filePath: string): Promise<string> {
+  async getMetadataUIURL(orgContext: PluginOrgContext, filePath: string): Promise<string> {
     this.logger.info('Generating Permission Set Setup URL', { filePath });
 
     const permSetName = path.basename(filePath, '.permissionset-meta.xml');
@@ -32,7 +32,7 @@ export class PermissionSetMetadata implements PreviewPlugin {
       throw new Error('Unable to determine permission set name from file path');
     }
 
-    const permSetId = await this.getPermissionSetId(orgUtils, permSetName);
+    const permSetId = await this.getPermissionSetId(orgContext, permSetName);
     if (!permSetId) {
       this.logger.error('Permission Set not found in org', { permSetName });
       throw new Error(`Permission Set '${permSetName}' not found in org`);
@@ -43,12 +43,12 @@ export class PermissionSetMetadata implements PreviewPlugin {
     return previewUrl;
   }
 
-  private async getPermissionSetId(orgUtils: OrgUtils, permSetName: string): Promise<string | undefined> {
+  private async getPermissionSetId(orgContext: PluginOrgContext, permSetName: string): Promise<string | undefined> {
     try {
       const escapedName = permSetName.replace(/'/g, "\\'");
       const query = `SELECT Id FROM PermissionSet WHERE Name = '${escapedName}'`;
 
-      const result = await orgUtils.querySingleRecord<PermissionSetRecord>(query, { tooling: false });
+      const result = await orgContext.querySingleRecord<PermissionSetRecord>(query, { tooling: false });
       return result?.Id;
     } catch (error) {
       this.logger.error('Failed to query permission set', { permSetName, error });

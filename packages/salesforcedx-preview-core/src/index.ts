@@ -12,4 +12,4 @@ export { UIService } from './ui/UIService';
 export { SalesforceError, isSalesforceError } from './types/salesforceError';
 
 // Utils exports
-export { OrgUtils, Record } from './utils/orgUtils';
+export { OrgUtils, PluginOrgContext, Record } from './utils/orgUtils';

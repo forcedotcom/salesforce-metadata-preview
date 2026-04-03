@@ -1,4 +1,4 @@
-import { PluginMetadata, PreviewPlugin, Logger, OrgUtils, Record } from '@salesforce/salesforcedx-preview-core';
+import { PluginMetadata, PreviewPlugin, Logger, PluginOrgContext, Record } from '@salesforce/salesforcedx-preview-core';
 import * as path from 'path';
 
 interface FlexiPageRecord extends Record {
@@ -23,7 +23,7 @@ export class FlexiPageMetadata implements PreviewPlugin {
     assignPermsets: false
   };
 
-  async getMetadataUIURL(orgUtils: OrgUtils, filePath: string): Promise<string> {
+  async getMetadataUIURL(orgContext: PluginOrgContext, filePath: string): Promise<string> {
     this.logger.info('Generating Lightning App Builder URL', { filePath });
 
     const flexiPageName = path.basename(filePath, '.flexipage-meta.xml');
@@ -32,7 +32,7 @@ export class FlexiPageMetadata implements PreviewPlugin {
       throw new Error('Unable to determine page name from file path');
     }
 
-    const pageId = await this.getFlexiPageId(orgUtils, flexiPageName);
+    const pageId = await this.getFlexiPageId(orgContext, flexiPageName);
     if (!pageId) {
       this.logger.error('Lightning Page not found in org', { flexiPageName });
       throw new Error(`Lightning Page '${flexiPageName}' not found in org`);
@@ -43,12 +43,12 @@ export class FlexiPageMetadata implements PreviewPlugin {
     return previewUrl;
   }
 
-  private async getFlexiPageId(orgUtils: OrgUtils, flexiPageName: string): Promise<string | undefined> {
+  private async getFlexiPageId(orgContext: PluginOrgContext, flexiPageName: string): Promise<string | undefined> {
     try {
       const escapedName = flexiPageName.replace(/'/g, "\\'");
       const query = `SELECT Id FROM FlexiPage WHERE DeveloperName='${escapedName}'`;
 
-      const result = await orgUtils.querySingleRecord<FlexiPageRecord>(query, { tooling: true });
+      const result = await orgContext.querySingleRecord<FlexiPageRecord>(query, { tooling: true });
       return result?.Id;
     } catch (error) {
       this.logger.error('Failed to query flexipage', { flexiPageName, error });

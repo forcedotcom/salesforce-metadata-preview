@@ -1,4 +1,4 @@
-import { PluginMetadata, PreviewPlugin, Logger, OrgUtils, Record } from '@salesforce/salesforcedx-preview-core';
+import { PluginMetadata, PreviewPlugin, Logger, PluginOrgContext, Record } from '@salesforce/salesforcedx-preview-core';
 import * as path from 'path';
 
 interface BotRecord extends Record {
@@ -23,7 +23,7 @@ export class AgentMetadata implements PreviewPlugin {
     assignPermsets: false
   };
 
-  async getMetadataUIURL(orgUtils: OrgUtils, filePath: string): Promise<string> {
+  async getMetadataUIURL(orgContext: PluginOrgContext, filePath: string): Promise<string> {
     this.logger.info('Generating Agentforce Builder URL', { filePath });
 
     const botName = path.basename(filePath, '.bot-meta.xml');
@@ -32,7 +32,7 @@ export class AgentMetadata implements PreviewPlugin {
       throw new Error('Unable to determine bot name from file path');
     }
 
-    const botId = await this.getBotId(orgUtils, botName);
+    const botId = await this.getBotId(orgContext, botName);
     if (!botId) {
       this.logger.error('Bot not found in org', { botName });
       throw new Error(`Bot '${botName}' not found in org`);
@@ -43,12 +43,12 @@ export class AgentMetadata implements PreviewPlugin {
     return previewUrl;
   }
 
-  private async getBotId(orgUtils: OrgUtils, botName: string): Promise<string | undefined> {
+  private async getBotId(orgContext: PluginOrgContext, botName: string): Promise<string | undefined> {
     try {
       const escapedName = botName.replace(/'/g, "\\'");
       const query = `SELECT Id FROM BotDefinition WHERE DeveloperName='${escapedName}'`;
 
-      const result = await orgUtils.querySingleRecord<BotRecord>(query, { tooling: false });
+      const result = await orgContext.querySingleRecord<BotRecord>(query, { tooling: false });
       return result?.Id;
     } catch (error) {
       this.logger.error('Failed to query bot', { botName, error });
