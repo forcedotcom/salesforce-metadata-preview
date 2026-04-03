@@ -1,4 +1,4 @@
-import { PluginMetadata, PreviewPlugin, Logger, OrgUtils, Record } from '@salesforce/salesforcedx-preview-core';
+import { PluginMetadata, PreviewPlugin, Logger, PluginOrgContext, Record } from '@salesforce/salesforcedx-preview-core';
 import * as path from 'path';
 
 interface CustomObjectRecord extends Record {
@@ -23,7 +23,7 @@ export class CustomObjectMetadata implements PreviewPlugin {
     assignPermsets: false
   };
 
-  async getMetadataUIURL(orgUtils: OrgUtils, filePath: string): Promise<string> {
+  async getMetadataUIURL(orgContext: PluginOrgContext, filePath: string): Promise<string> {
     this.logger.info('Generating Object Manager URL', { filePath });
 
     // Remove __c suffix and .object-meta.xml extension
@@ -35,7 +35,7 @@ export class CustomObjectMetadata implements PreviewPlugin {
       throw new Error('Unable to determine object name from file path');
     }
 
-    const objectId = await this.getCustomObjectId(orgUtils, objectName);
+    const objectId = await this.getCustomObjectId(orgContext, objectName);
     if (!objectId) {
       this.logger.error('Custom Object not found in org', { objectName });
       throw new Error(`Custom Object '${objectName}' not found in org`);
@@ -46,12 +46,12 @@ export class CustomObjectMetadata implements PreviewPlugin {
     return previewUrl;
   }
 
-  private async getCustomObjectId(orgUtils: OrgUtils, objectName: string): Promise<string | undefined> {
+  private async getCustomObjectId(orgContext: PluginOrgContext, objectName: string): Promise<string | undefined> {
     try {
       const escapedName = objectName.replace(/'/g, "\\'");
       const query = `SELECT Id FROM CustomObject WHERE DeveloperName = '${escapedName}'`;
 
-      const result = await orgUtils.querySingleRecord<CustomObjectRecord>(query, { tooling: true });
+      const result = await orgContext.querySingleRecord<CustomObjectRecord>(query, { tooling: true });
       return result?.Id;
     } catch (error) {
       this.logger.error('Failed to query custom object', { objectName, error });

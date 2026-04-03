@@ -1,7 +1,7 @@
 /**
  * Plugin for previewing Salesforce Custom Applications
  */
-import { PluginMetadata, PreviewPlugin, Logger, OrgUtils, Record } from '@salesforce/salesforcedx-preview-core';
+import { PluginMetadata, PreviewPlugin, Logger, PluginOrgContext, Record } from '@salesforce/salesforcedx-preview-core';
 
 interface AppDefinitionRecord extends Record {
   DurableId: string;
@@ -25,7 +25,7 @@ export class CustomAppMetadata implements PreviewPlugin {
     assignPermsets: true
   };
 
-  async getMetadataUIURL(orgUtils: OrgUtils, filePath: string): Promise<string> {
+  async getMetadataUIURL(orgContext: PluginOrgContext, filePath: string): Promise<string> {
     // Extract app name from file path (e.g., MyApp.app-meta.xml -> MyApp)
     const appName = filePath?.split('/').pop()?.split('.')[0];
     if (!appName) {
@@ -33,7 +33,7 @@ export class CustomAppMetadata implements PreviewPlugin {
       throw new Error('Unable to determine app name from file path');
     }
 
-    const durableId = await this.getAppDefinitionDurableId(orgUtils, appName);
+    const durableId = await this.getAppDefinitionDurableId(orgContext, appName);
     if (!durableId) {
       this.logger.error('App not found in org', { appName });
       throw new Error(`App '${appName}' not found in org`);
@@ -44,7 +44,7 @@ export class CustomAppMetadata implements PreviewPlugin {
     return previewUrl;
   }
 
-  private async getAppDefinitionDurableId(orgUtils: OrgUtils, appName: string): Promise<string | undefined> {
+  private async getAppDefinitionDurableId(orgContext: PluginOrgContext, appName: string): Promise<string | undefined> {
     // Escape single quotes to prevent SQL injection
     const escapedAppName = appName.replace(/'/g, "\\'");
 
@@ -56,7 +56,7 @@ export class CustomAppMetadata implements PreviewPlugin {
 
     for (const query of queries) {
       try {
-        const result = await orgUtils.querySingleRecord<AppDefinitionRecord>(query, { tooling: false });
+        const result = await orgContext.querySingleRecord<AppDefinitionRecord>(query, { tooling: false });
         if (result?.DurableId) {
           return result.DurableId;
         }

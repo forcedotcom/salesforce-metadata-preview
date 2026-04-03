@@ -1,4 +1,4 @@
-import { PluginMetadata, PreviewPlugin, Logger, OrgUtils, Record } from '@salesforce/salesforcedx-preview-core';
+import { PluginMetadata, PreviewPlugin, Logger, PluginOrgContext, Record } from '@salesforce/salesforcedx-preview-core';
 import * as path from 'path';
 
 interface FlowRecord extends Record {
@@ -23,7 +23,7 @@ export class FlowMetadata implements PreviewPlugin {
     assignPermsets: false
   };
 
-  async getMetadataUIURL(orgUtils: OrgUtils, filePath: string): Promise<string> {
+  async getMetadataUIURL(orgContext: PluginOrgContext, filePath: string): Promise<string> {
     this.logger.info('Generating Flow Builder URL', { filePath });
 
     const flowApiName = path.basename(filePath, '.flow-meta.xml');
@@ -32,7 +32,7 @@ export class FlowMetadata implements PreviewPlugin {
       throw new Error('Unable to determine flow name from file path');
     }
 
-    const flowId = await this.getFlowDurableId(orgUtils, flowApiName);
+    const flowId = await this.getFlowDurableId(orgContext, flowApiName);
     if (!flowId) {
       this.logger.error('Flow not found in org', { flowApiName });
       throw new Error(`Flow '${flowApiName}' not found in org`);
@@ -43,12 +43,12 @@ export class FlowMetadata implements PreviewPlugin {
     return previewUrl;
   }
 
-  private async getFlowDurableId(orgUtils: OrgUtils, flowApiName: string): Promise<string | undefined> {
+  private async getFlowDurableId(orgContext: PluginOrgContext, flowApiName: string): Promise<string | undefined> {
     try {
       const escapedName = flowApiName.replace(/'/g, "\\'");
       const query = `SELECT DurableId FROM FlowVersionView WHERE FlowDefinitionView.ApiName = '${escapedName}' ORDER BY VersionNumber DESC LIMIT 1`;
 
-      const result = await orgUtils.querySingleRecord<FlowRecord>(query, { tooling: false });
+      const result = await orgContext.querySingleRecord<FlowRecord>(query, { tooling: false });
       return result?.DurableId;
     } catch (error) {
       this.logger.error('Failed to query flow', { flowApiName, error });

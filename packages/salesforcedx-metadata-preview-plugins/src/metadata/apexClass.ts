@@ -1,4 +1,4 @@
-import { PluginMetadata, PreviewPlugin, Logger, OrgUtils, Record } from '@salesforce/salesforcedx-preview-core';
+import { PluginMetadata, PreviewPlugin, Logger, PluginOrgContext, Record } from '@salesforce/salesforcedx-preview-core';
 import * as path from 'path';
 
 interface ApexClassRecord extends Record {
@@ -23,7 +23,7 @@ export class ApexClassMetadata implements PreviewPlugin {
     assignPermsets: false
   };
 
-  async getMetadataUIURL(orgUtils: OrgUtils, filePath: string): Promise<string> {
+  async getMetadataUIURL(orgContext: PluginOrgContext, filePath: string): Promise<string> {
     this.logger.info('Generating Apex Class Setup URL', { filePath });
 
     const className = path.basename(filePath, '.cls');
@@ -32,7 +32,7 @@ export class ApexClassMetadata implements PreviewPlugin {
       throw new Error('Unable to determine class name from file path');
     }
 
-    const classId = await this.getApexClassId(orgUtils, className);
+    const classId = await this.getApexClassId(orgContext, className);
     if (!classId) {
       this.logger.error('Apex Class not found in org', { className });
       throw new Error(`Apex Class '${className}' not found in org`);
@@ -43,12 +43,12 @@ export class ApexClassMetadata implements PreviewPlugin {
     return previewUrl;
   }
 
-  private async getApexClassId(orgUtils: OrgUtils, className: string): Promise<string | undefined> {
+  private async getApexClassId(orgContext: PluginOrgContext, className: string): Promise<string | undefined> {
     try {
       const escapedName = className.replace(/'/g, "\\'");
       const query = `SELECT Id FROM ApexClass WHERE Name = '${escapedName}'`;
 
-      const result = await orgUtils.querySingleRecord<ApexClassRecord>(query, { tooling: true });
+      const result = await orgContext.querySingleRecord<ApexClassRecord>(query, { tooling: true });
       return result?.Id;
     } catch (error) {
       this.logger.error('Failed to query apex class', { className, error });
