@@ -1,161 +1,126 @@
 # @salesforce/salesforcedx-metadata-preview-plugins
 
-Plugin implementations for previewing different Salesforce metadata types.
-
-## Overview
-
-This package contains the plugin implementations that enable preview functionality for various Salesforce metadata types. Each plugin implements the `PreviewPlugin` interface from `@salesforce/salesforcedx-preview-core`.
+Built-in metadata preview plugin implementations for Salesforce DX.
 
 ## Available Plugins
 
-### Custom Application Plugin
+This package currently exports plugins for:
 
-Provides preview functionality for Salesforce Custom Application metadata files (`.app-meta.xml`).
+- Custom Application (`**/*.app-meta.xml`)
+- Flow (`**/*.flow-meta.xml`)
+- Lightning Page / FlexiPage (`**/*.flexipage-meta.xml`)
+- Custom Object (`**/*.object-meta.xml`)
+- Apex Class (`**/*.cls`)
+- Agent / Bot (`**/*.bot-meta.xml`)
+- Permission Set (`**/*.permissionset-meta.xml`)
 
-**Features:**
+## Public API
 
-- Opens the custom application in the Salesforce org
-- Automatically assigns permission sets if configured
-- Constructs the correct URL for the application
-
-**File Patterns:**
-
-- `**/*.app-meta.xml`
+- `getAllPlugins()` - returns instantiated built-in plugins
+- Named exports for each plugin class:
+  - `CustomAppMetadata`
+  - `FlowMetadata`
+  - `FlexiPageMetadata`
+  - `CustomObjectMetadata`
+  - `ApexClassMetadata`
+  - `BotMetadata` (alias export of `AgentMetadata`)
+  - `PermissionSetMetadata`
 
 ## Usage
 
 ```typescript
 import { getAllPlugins } from '@salesforce/salesforcedx-metadata-preview-plugins';
 
-// Get all available plugins
 const plugins = getAllPlugins();
-
-// Register with a plugin manager
-for (const plugin of plugins) {
-  pluginManager.registerPlugin(plugin);
-}
+plugins.forEach(plugin => {
+  console.log(plugin.metadata.name, plugin.metadata.filePatterns);
+});
 ```
 
-## Creating a New Plugin
+## Creating A New Plugin
 
-To add support for a new metadata type:
+1. Add a new file under `src/metadata`.
+2. Implement `PreviewPlugin` from `@salesforce/salesforcedx-preview-core`.
+3. Export the plugin class from `src/index.ts`.
+4. Add an instance to `getAllPlugins()` in `src/index.ts`.
 
-1. Create a new file in `src/metadata/` (e.g., `myMetadata.ts`)
-2. Implement the `PreviewPlugin` interface
-3. Export the plugin instance in `src/index.ts`
+Plugins receive a restricted org context (`PluginOrgContext`) and should:
 
-### Example Plugin
+- query only the data needed to resolve a destination URL
+- return a relative Salesforce URL
+- throw clear errors when metadata is not found
+
+## Example Implementation
 
 ```typescript
-import { PreviewPlugin, PluginMetadata, OrgUtils, Logger, Record } from '@salesforce/salesforcedx-preview-core';
+import { Logger, PluginMetadata, PluginOrgContext, PreviewPlugin, Record } from '@salesforce/salesforcedx-preview-core';
+import * as path from 'path';
 
-interface MyMetadataRecord extends Record {
+interface DashboardRecord extends Record {
   Id: string;
-  Name: string;
 }
 
-export class MyMetadataPlugin implements PreviewPlugin {
-  private readonly logger: Logger;
-
-  constructor() {
-    this.logger = new Logger('MyMetadataPlugin');
-  }
+export class DashboardMetadata implements PreviewPlugin {
+  private readonly logger = new Logger('DashboardMetadata');
 
   readonly metadata: PluginMetadata = {
-    id: 'salesforce.myMetadata',
-    name: 'My Metadata',
+    id: 'salesforce.dashboard',
+    name: 'Dashboard',
     version: '1.0.0',
-    description: 'Preview my metadata type',
     author: 'Salesforce',
-    filePatterns: ['**/*.mytype-meta.xml'],
+    description: 'Preview dashboard in Analytics Studio',
+    filePatterns: ['**/*.dashboard-meta.xml'],
     supportsPreviewInIDE: false,
-    assignPermsets: true // Optional: assign permission sets before preview
+    assignPermsets: false
   };
 
-  async getMetadataUIURL(orgUtils: OrgUtils, filePath: string): Promise<string> {
-    this.logger.info('Generating preview URL', { filePath });
-
-    // Extract metadata name from file path
-    const metadataName = filePath?.split('/').pop()?.split('.')[0];
-    if (!metadataName) {
-      throw new Error('Unable to determine metadata name from file path');
+  async getMetadataUIURL(orgContext: PluginOrgContext, filePath: string): Promise<string> {
+    const dashboardName = path.basename(filePath, '.dashboard-meta.xml');
+    if (!dashboardName) {
+      throw new Error('Unable to determine dashboard name from file path');
     }
 
-    // Query org for metadata record (escape single quotes to prevent SQL injection)
-    const escapedName = metadataName.replace(/'/g, "\\'");
-    const query = `SELECT Id FROM MyMetadata__c WHERE Name = '${escapedName}'`;
+    const escapedName = dashboardName.replace(/'/g, "\\'");
+    const query = `SELECT Id FROM Dashboard WHERE DeveloperName = '${escapedName}'`;
+    const dashboard = await orgContext.querySingleRecord<DashboardRecord>(query, { tooling: false });
 
-    try {
-      const result = await orgUtils.querySingleRecord<MyMetadataRecord>(query, { tooling: false });
-
-      if (!result?.Id) {
-        throw new Error(`Metadata '${metadataName}' not found in org`);
-      }
-
-      // Return relative URL for preview
-      const previewUrl = `/lightning/r/MyMetadata__c/${result.Id}/view`;
-      this.logger.info('Generated preview URL', { metadataName, previewUrl });
-      return previewUrl;
-    } catch (error) {
-      this.logger.error('Failed to generate preview URL', error);
-      throw error;
+    if (!dashboard?.Id) {
+      this.logger.error('Dashboard not found in org', { dashboardName });
+      throw new Error(`Dashboard '${dashboardName}' not found in org`);
     }
+
+    return `/lightning/r/Dashboard/${dashboard.Id}/view`;
   }
 }
-
-export const myMetadataPlugin = new MyMetadataPlugin();
 ```
 
-Then add to `src/index.ts`:
+Then wire it into `src/index.ts` (required):
 
 ```typescript
-import { myMetadataPlugin } from './metadata/myMetadata';
+import { DashboardMetadata } from './metadata/dashboard';
+
+// Required: export the class from this package entrypoint
+export { DashboardMetadata } from './metadata/dashboard';
 
 export function getAllPlugins(): PreviewPlugin[] {
   return [
-    customAppPlugin,
-    myMetadataPlugin // Add your plugin here
+    // existing plugins...
+    new DashboardMetadata()
   ];
 }
 ```
 
-## Plugin Contract
-
-### PreviewPlugin Interface
-
-```typescript
-interface PreviewPlugin {
-  readonly metadata: PluginMetadata;
-  getMetadataUIURL(orgUtils: OrgUtils, filePath: string): Promise<string>;
-}
-```
-
-### Key Points
-
-1. **No UIService dependency**: Plugins should only throw errors with clear messages. The command handler will display them to users.
-2. **Use OrgUtils**: Access `orgUtils.querySingleRecord()` for SOQL queries and `orgUtils.openOrgUI()` for browser operations.
-3. **Return relative URLs**: Return paths like `/lightning/app/appId` or `/lightning/r/Object/recordId/view`.
-4. **SQL injection prevention**: Always escape user input in SOQL queries using `value.replace(/'/g, "\\'")`.
-5. **Error handling**: Throw errors with descriptive messages - they'll be caught and shown to users by the command handler.
-
-## Plugin Structure
-
-Each plugin must:
-
-1. Implement the `PreviewPlugin` interface
-2. Define metadata with unique ID and file patterns
-3. Implement `getMetadataUIURL()` to return a relative URL for the metadata preview
-4. Use `OrgUtils` for org operations (queries, opening browser)
-
-## Dependencies
-
-- `@salesforce/salesforcedx-preview-core`: Core interfaces and utilities
+Both steps are required. If the class is not exported from `src/index.ts`, consumers cannot import it directly.
 
 ## Scripts
 
-- `npm run compile` – Build the TypeScript sources
-- `npm run watch` – Rebuild on changes
-- `npm run clean` – Remove generated artifacts
+- `npm run compile` - compile TypeScript with project references
+- `npm run watch` - watch mode compilation
+- `npm run test` - run Jest tests
+- `npm run test:coverage` - run tests with coverage
+- `npm run test:watch` - run tests in watch mode
+- `npm run clean` - remove generated output and coverage
+- `npm run lint` - placeholder (`No lint configured`)
 
 ## License
 
