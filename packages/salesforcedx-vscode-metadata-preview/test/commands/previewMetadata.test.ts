@@ -200,4 +200,112 @@ describe('previewMetadata command', () => {
 
     expect(uiService.showError).toHaveBeenCalledWith('raw string failure');
   });
+
+  it('prevents multiple simultaneous executions', async () => {
+    const org = { getUsername: jest.fn().mockReturnValue('preview@example.com') };
+    (WorkspaceHelper.getActiveFilePath as jest.Mock).mockReturnValue('/tmp/MyClass.cls');
+    pluginManager.findPluginForFile.mockReturnValue(plugin);
+    (WorkspaceHelper.getProjectSourcePath as jest.Mock).mockReturnValue({
+      path: '/workspace/force-app/main/default',
+      exists: true
+    });
+
+    // Make setupPreviewOrg slow to ensure overlap
+    let resolveSetup: (value: any) => void;
+    const slowSetup = new Promise(resolve => {
+      resolveSetup = resolve;
+    });
+    setupPreviewOrgMock.mockReturnValue(slowSetup);
+    plugin.getMetadataUIURL.mockResolvedValue('/lightning/setup/path');
+
+    const handler = getHandler();
+
+    // Start first execution
+    const firstExecution = handler();
+
+    // Try to execute again while first is still running
+    await handler();
+
+    // Second call should have been blocked
+    expect(uiService.showInfo).toHaveBeenCalledWith('Preview is already in progress');
+    expect(setupPreviewOrgMock).toHaveBeenCalledTimes(1);
+
+    // Complete the first execution
+    resolveSetup!(org);
+    await firstExecution;
+
+    // Verify first execution completed successfully
+    expect(openOrgUIMock).toHaveBeenCalledWith('/lightning/setup/path');
+  });
+
+  it('allows new execution after previous one completes successfully', async () => {
+    const org = { getUsername: jest.fn().mockReturnValue('preview@example.com') };
+    (WorkspaceHelper.getActiveFilePath as jest.Mock).mockReturnValue('/tmp/MyClass.cls');
+    pluginManager.findPluginForFile.mockReturnValue(plugin);
+    (WorkspaceHelper.getProjectSourcePath as jest.Mock).mockReturnValue({
+      path: '/workspace/force-app/main/default',
+      exists: true
+    });
+    setupPreviewOrgMock.mockResolvedValue(org);
+    plugin.getMetadataUIURL.mockResolvedValue('/lightning/setup/path');
+
+    const handler = getHandler();
+
+    // First execution
+    await handler();
+    expect(setupPreviewOrgMock).toHaveBeenCalledTimes(1);
+    expect(openOrgUIMock).toHaveBeenCalledTimes(1);
+
+    // Second execution after first completes
+    await handler();
+    expect(setupPreviewOrgMock).toHaveBeenCalledTimes(2);
+    expect(openOrgUIMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('allows new execution after previous one fails', async () => {
+    const org = { getUsername: jest.fn().mockReturnValue('preview@example.com') };
+    (WorkspaceHelper.getActiveFilePath as jest.Mock).mockReturnValue('/tmp/MyClass.cls');
+    pluginManager.findPluginForFile.mockReturnValue(plugin);
+    (WorkspaceHelper.getProjectSourcePath as jest.Mock).mockReturnValue({
+      path: '/workspace/force-app/main/default',
+      exists: true
+    });
+    setupPreviewOrgMock.mockResolvedValue(org);
+    plugin.getMetadataUIURL.mockRejectedValueOnce(new Error('First attempt failed'));
+    plugin.getMetadataUIURL.mockResolvedValueOnce('/lightning/setup/path');
+
+    const handler = getHandler();
+
+    // First execution fails
+    await handler();
+    expect(uiService.showError).toHaveBeenCalledWith('First attempt failed');
+    expect(openOrgUIMock).not.toHaveBeenCalled();
+
+    // Second execution after first fails - should succeed
+    await handler();
+    expect(openOrgUIMock).toHaveBeenCalledWith('/lightning/setup/path');
+  });
+
+  it('allows new execution after previous one exits early', async () => {
+    (WorkspaceHelper.getActiveFilePath as jest.Mock).mockReturnValueOnce(undefined);
+    (WorkspaceHelper.getActiveFilePath as jest.Mock).mockReturnValueOnce('/tmp/MyClass.cls');
+    pluginManager.findPluginForFile.mockReturnValue(plugin);
+    (WorkspaceHelper.getProjectSourcePath as jest.Mock).mockReturnValue({
+      path: '/workspace/force-app/main/default',
+      exists: true
+    });
+    const org = { getUsername: jest.fn().mockReturnValue('preview@example.com') };
+    setupPreviewOrgMock.mockResolvedValue(org);
+    plugin.getMetadataUIURL.mockResolvedValue('/lightning/setup/path');
+
+    const handler = getHandler();
+
+    // First execution exits early (no file)
+    await handler();
+    expect(uiService.showError).toHaveBeenCalledWith('No file selected for preview');
+
+    // Second execution should proceed normally
+    await handler();
+    expect(openOrgUIMock).toHaveBeenCalledWith('/lightning/setup/path');
+  });
 });

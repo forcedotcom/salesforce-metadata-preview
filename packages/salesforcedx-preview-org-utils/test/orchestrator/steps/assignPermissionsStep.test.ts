@@ -53,15 +53,15 @@ describe('AssignPermissionsStep', () => {
     disposeTestLogger();
   });
 
-  it('shouldExecute requires both org and assignPermsets', () => {
+  it('shouldExecute requires both org and assignPermsets', async () => {
     const step = new AssignPermissionsStep();
     const context = createContext();
-    expect(step.shouldExecute(context)).toBe(true);
+    expect(await step.shouldExecute(context)).toBe(true);
     context.assignPermsets = false;
-    expect(step.shouldExecute(context)).toBe(false);
+    expect(await step.shouldExecute(context)).toBe(false);
     context.assignPermsets = true;
     context.org = undefined;
-    expect(step.shouldExecute(context)).toBe(false);
+    expect(await step.shouldExecute(context)).toBe(false);
   });
 
   it('returns success no-op when no permission sets are found', async () => {
@@ -110,5 +110,46 @@ describe('AssignPermissionsStep', () => {
     expect(result.success).toBe(true);
     expect(configSet).toHaveBeenCalledWith('isPermsetAssignmentDone', true);
     expect(configWrite).toHaveBeenCalled();
+  });
+
+  it('skips execution when permission sets already assigned', async () => {
+    const configGet = jest.fn().mockReturnValue(true);
+    (PreviewOrgConfig.create as jest.Mock).mockResolvedValue({
+      get: configGet
+    } as any);
+
+    const step = new AssignPermissionsStep();
+    const context = createContext();
+
+    const shouldExecute = await step.shouldExecute(context);
+
+    expect(shouldExecute).toBe(false);
+    expect(configGet).toHaveBeenCalledWith('isPermsetAssignmentDone');
+  });
+
+  it('proceeds with assignment when isPermsetAssignmentDone is false', async () => {
+    const configGet = jest.fn().mockReturnValue(false);
+    (PreviewOrgConfig.create as jest.Mock).mockResolvedValue({
+      get: configGet
+    } as any);
+
+    const step = new AssignPermissionsStep();
+    const context = createContext();
+
+    const shouldExecute = await step.shouldExecute(context);
+
+    expect(shouldExecute).toBe(true);
+    expect(configGet).toHaveBeenCalledWith('isPermsetAssignmentDone');
+  });
+
+  it('proceeds with assignment when config read fails', async () => {
+    (PreviewOrgConfig.create as jest.Mock).mockRejectedValue(new Error('Config read error'));
+
+    const step = new AssignPermissionsStep();
+    const context = createContext();
+
+    const shouldExecute = await step.shouldExecute(context);
+
+    expect(shouldExecute).toBe(true);
   });
 });
