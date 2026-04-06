@@ -1,102 +1,77 @@
 # Salesforce Metadata Previewer
 
-VS Code extension for previewing Salesforce metadata directly in your org.
+VS Code extension for previewing Salesforce metadata in a browser-backed org flow.
 
-## Features
+## What It Does
 
-- **One-Click Preview**: Preview Salesforce metadata files directly in your org with a single click
-- **Plugin Architecture**: Extensible plugin system for supporting different metadata types
-- **Automatic Deployment**: Automatically deploys metadata to your org before preview
-- **Permission Set Assignment**: Optionally assigns permission sets during preview
+- Adds the `Preview in Org` editor title action when the active file is supported.
+- Runs `sf.metadata.preview` to orchestrate:
+  - preview org discovery/creation
+  - metadata deployment from `force-app/main/default`
+  - optional permission set assignment (plugin-driven)
+  - browser launch to the resolved metadata URL
+- Watches workspace source changes and marks preview orgs dirty to force redeploy when needed.
 
-## Supported Metadata Types
+## Supported Metadata Files
 
-- Custom Applications (`.app-meta.xml`)
+Support comes from `@salesforce/salesforcedx-metadata-preview-plugins` and currently includes:
 
-## Usage
-
-1. Open a supported Salesforce metadata file
-2. Click the "Preview in Org" button in the editor title bar
-3. The extension will:
-   - Deploy the metadata to your default org
-   - Assign necessary permission sets (if configured by the plugin)
-   - Open the preview in your browser
+- `*.app-meta.xml`
+- `*.flow-meta.xml`
+- `*.flexipage-meta.xml`
+- `*.object-meta.xml`
+- `*.cls`
+- `*.bot-meta.xml`
+- `*.permissionset-meta.xml`
 
 ## Requirements
 
-- VS Code 1.85.0 or higher
-- Salesforce CLI with authenticated org
-- Salesforce DX project structure
+- VS Code `^1.85.0`
+- Salesforce CLI with an authenticated default org
+- Salesforce DX project that contains `force-app/main/default`
 
-## Commands
+## Command
 
-- `sf.metadata.preview`: Preview the current metadata file in your org
+- `sf.metadata.preview` - preview the selected/active metadata file in org
 
 ## Development
 
-### Building
+### Build And Package
 
 ```bash
-npm run compile        # Build in development mode with source maps
-npm run compile:prod   # Build in production mode (minified)
-npm run watch          # Watch mode for development
+npm run compile
+npm run bundle:extension
+npm run package
 ```
 
-### Packaging
+### Run Tests And Lint
 
 ```bash
-npm run package        # Create VSIX package
+npm run test
+npm run test:coverage
+npm run lint
 ```
 
-The VSIX file will be created in the package directory and can be installed in VS Code.
+### Run In Extension Host
 
-### Running in Development
-
-1. Open this folder in VS Code
-2. Press `F5` to start Extension Development Host
-3. Open a Salesforce project with metadata files
-4. Open a supported metadata file and click "Preview in Org"
-
-## Architecture
-
-This extension integrates several packages:
-
-- **Core** (`@salesforce/salesforcedx-preview-core`): Shared interfaces and utilities
-- **Org Utils** (`@salesforce/salesforcedx-preview-org-utils`): Salesforce org operations
-- **Plugins** (`@salesforce/salesforcedx-metadata-preview-plugins`): Metadata preview implementations
-- **Extension**: VS Code integration layer with UI service implementation
-
-## Extension Structure
-
-```
-src/
-├── extension.ts              # Extension activation
-├── commands/
-│   └── previewMetadata.ts    # Preview command implementation
-├── framework/
-│   └── pluginManager.ts      # Plugin management
-├── ui/
-│   └── VSCodeUIService.ts    # VS Code UI service implementation
-└── watchers/
-    └── watcherHandlers.ts    # File system watcher handlers
-```
-
-## Configuration
-
-The extension automatically:
-
-- Detects the default Salesforce org
-- Uses the project's `force-app/main/default` directory for deployment
-- Assigns permission sets based on plugin configuration
+1. Open this package in VS Code.
+2. Press `F5` to launch Extension Development Host.
+3. Open a supported metadata file in a Salesforce project.
+4. Use `Preview in Org` from the editor title.
 
 ## Scripts
 
-- `npm run compile` – Build in development mode
-- `npm run compile:prod` – Build in production mode
-- `npm run watch` – Watch mode for development
-- `npm run lint` – Run ESLint
-- `npm run clean` – Remove build artifacts
-- `npm run package` – Create VSIX package
+- `npm run compile` - compile TypeScript
+- `npm run watch` - watch mode compilation
+- `npm run bundle:extension` - bundle extension entrypoint with esbuild
+- `npm run vscode:prepublish` - prepublish bundling hook
+- `npm run test` - run Jest tests
+- `npm run test:coverage` - run tests with coverage
+- `npm run test:watch` - run tests in watch mode
+- `npm run lint` - run ESLint
+- `npm run lint:fix` - auto-fix ESLint issues
+- `npm run clean` - remove build artifacts
+- `npm run package` - compile, bundle, and create VSIX
 
 ## License
 
