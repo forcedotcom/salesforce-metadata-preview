@@ -15,9 +15,30 @@ export class AssignPermissionsStep extends BaseSetupStep {
     super('AssignPermissionsStep', config);
   }
 
-  shouldExecute(context: SetupContext): boolean {
+  async shouldExecute(context: SetupContext): Promise<boolean> {
     // Only execute if we have an org and assignPermsets flag is true
-    return !!context.org && context.assignPermsets;
+    if (!context.org || !context.assignPermsets) {
+      return false;
+    }
+
+    // Check if permission sets are already assigned
+    try {
+      const config = await PreviewOrgConfig.create(PreviewOrgConfig.getOptions(context.org.getOrgId()));
+      const isPermsetAssignmentDone = config.get('isPermsetAssignmentDone');
+
+      if (isPermsetAssignmentDone === true) {
+        this.logger.info('Skipping permission set assignment - already completed for this org');
+        return false;
+      }
+    } catch (err) {
+      // If config doesn't exist or can't be read, proceed with assignment
+      this.logger.debug(
+        'Could not read permission set assignment status from config, will proceed with assignment',
+        err
+      );
+    }
+
+    return true;
   }
 
   protected async doExecute(context: SetupContext): Promise<SetupStepResult> {
