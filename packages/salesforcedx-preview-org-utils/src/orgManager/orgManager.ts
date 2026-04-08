@@ -40,7 +40,6 @@ export class OrgManager {
     }
 
     logger.info('Creating a new preview org');
-    // TODO: Call createOrg
     return await this.uiService.withProgress('Creating a new preview org...', async () => {
       const currentOrg = await Org.create();
       const previewOrg = await createOrg(currentOrg);
@@ -165,6 +164,22 @@ export class OrgManager {
 
         if (await config.exists()) {
           const sourceOrgId = config.get('sourceOrgId');
+          const expiresAt = config.get('expiresAt');
+
+          // Check if the preview org has expired
+          if (expiresAt) {
+            const expirationDate = new Date(expiresAt);
+            const now = new Date();
+
+            if (expirationDate < now) {
+              logger.debug('Preview org has expired', {
+                username: previewOrg.username,
+                expiresAt,
+                currentTime: now.toISOString()
+              });
+              continue;
+            }
+          }
 
           // Return the first preview org whose source org matches the current default org
           if (sourceOrgId === currentOrgId) {
@@ -230,7 +245,7 @@ const isAccessTokenValid = async (org: Org): Promise<boolean> => {
   try {
     await connection.refreshAuth();
     return true;
-  } catch (_) {
+  } catch {
     return false;
   }
 };

@@ -239,4 +239,92 @@ describe('OrgManager', () => {
     const manager = new OrgManager(createUiService());
     await expect(manager.getOrCreatePreviewOrg()).resolves.toBe(newlyCreated);
   });
+
+  it('returns undefined when preview org has expired', async () => {
+    const expiredDate = new Date();
+    expiredDate.setDate(expiredDate.getDate() - 1); // Yesterday
+
+    jest.spyOn(ConfigAggregator, 'clearInstance').mockResolvedValue(undefined as any);
+    jest.spyOn(StateAggregator, 'getInstance').mockResolvedValue({
+      orgs: {
+        readAll: jest.fn(async () => [{ username: 'preview@example.com', isPreview: true }])
+      }
+    } as any);
+    jest
+      .spyOn(Org, 'create')
+      .mockResolvedValueOnce({ getOrgId: jest.fn(() => '00Dsrc000000000AAA') } as any)
+      .mockResolvedValueOnce({ getOrgId: jest.fn(() => '00Dprv000000000AAA') } as any);
+    jest.spyOn(PreviewOrgConfig, 'create').mockResolvedValue({
+      exists: jest.fn(async () => true),
+      get: jest.fn((key: string) => {
+        if (key === 'sourceOrgId') return '00Dsrc000000000AAA';
+        if (key === 'expiresAt') return expiredDate.toISOString();
+        return undefined;
+      })
+    } as any);
+
+    const manager = new OrgManager(createUiService());
+    await expect(manager.getCurrentPreviewOrg()).resolves.toBeUndefined();
+  });
+
+  it('returns preview org when not expired', async () => {
+    const futureDate = new Date();
+    futureDate.setDate(futureDate.getDate() + 1); // Tomorrow
+
+    const previewOrg = {
+      getUsername: jest.fn(() => 'preview@example.com'),
+      getOrgId: jest.fn(() => '00Dprv000000000AAA')
+    } as unknown as Org;
+
+    jest.spyOn(ConfigAggregator, 'clearInstance').mockResolvedValue(undefined as any);
+    jest.spyOn(StateAggregator, 'getInstance').mockResolvedValue({
+      orgs: {
+        readAll: jest.fn(async () => [{ username: 'preview@example.com', isPreview: true }])
+      }
+    } as any);
+    jest
+      .spyOn(Org, 'create')
+      .mockResolvedValueOnce({ getOrgId: jest.fn(() => '00Dsrc000000000AAA') } as any)
+      .mockResolvedValueOnce(previewOrg);
+    jest.spyOn(PreviewOrgConfig, 'create').mockResolvedValue({
+      exists: jest.fn(async () => true),
+      get: jest.fn((key: string) => {
+        if (key === 'sourceOrgId') return '00Dsrc000000000AAA';
+        if (key === 'expiresAt') return futureDate.toISOString();
+        return undefined;
+      })
+    } as any);
+
+    const manager = new OrgManager(createUiService());
+    await expect(manager.getCurrentPreviewOrg()).resolves.toBe(previewOrg);
+  });
+
+  it('returns preview org when expiresAt is not set', async () => {
+    const previewOrg = {
+      getUsername: jest.fn(() => 'preview@example.com'),
+      getOrgId: jest.fn(() => '00Dprv000000000AAA')
+    } as unknown as Org;
+
+    jest.spyOn(ConfigAggregator, 'clearInstance').mockResolvedValue(undefined as any);
+    jest.spyOn(StateAggregator, 'getInstance').mockResolvedValue({
+      orgs: {
+        readAll: jest.fn(async () => [{ username: 'preview@example.com', isPreview: true }])
+      }
+    } as any);
+    jest
+      .spyOn(Org, 'create')
+      .mockResolvedValueOnce({ getOrgId: jest.fn(() => '00Dsrc000000000AAA') } as any)
+      .mockResolvedValueOnce(previewOrg);
+    jest.spyOn(PreviewOrgConfig, 'create').mockResolvedValue({
+      exists: jest.fn(async () => true),
+      get: jest.fn((key: string) => {
+        if (key === 'sourceOrgId') return '00Dsrc000000000AAA';
+        if (key === 'expiresAt') return undefined;
+        return undefined;
+      })
+    } as any);
+
+    const manager = new OrgManager(createUiService());
+    await expect(manager.getCurrentPreviewOrg()).resolves.toBe(previewOrg);
+  });
 });
