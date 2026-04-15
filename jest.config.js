@@ -15,6 +15,9 @@ module.exports = {
     }
   },
   moduleFileExtensions: ['ts', 'js'],
+  moduleNameMapper: {
+    '^vscode$': '<rootDir>/__mocks__/vscode.js'
+  },
   transform: {
     '^.+\\.ts$': [
       'ts-jest',
