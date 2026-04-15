@@ -1,12 +1,12 @@
-import open from 'open';
+import * as vscode from 'vscode';
 import { Org, SfdcUrl } from '@salesforce/core';
 import { UIService } from '@salesforce/salesforcedx-preview-core';
 import { OrgUtilsImpl } from '../../src/utils/orgUtilsImpl';
 
-jest.mock('open', () => jest.fn());
+jest.mock('vscode');
 
 describe('OrgUtilsImpl', () => {
-  const mockOpen = open as unknown as jest.Mock;
+  const mockExecuteCommand = vscode.commands.executeCommand as jest.Mock;
 
   const createUiService = (): UIService => ({
     showError: jest.fn(),
@@ -44,16 +44,17 @@ describe('OrgUtilsImpl', () => {
       getFrontDoorUrl: jest.fn(async () => 'https://example.my.salesforce.com/secur/frontdoor.jsp')
     } as unknown as Org;
     const uiService = createUiService();
-    mockOpen.mockResolvedValue({
-      on: jest.fn()
-    });
+    mockExecuteCommand.mockResolvedValue(undefined);
 
     const utils = new OrgUtilsImpl(uiService, org);
     await utils.openOrgUI('/lightning/setup/home');
 
     expect(org.getFrontDoorUrl).toHaveBeenCalledWith('/lightning/setup/home');
     expect(checkLightningDomain).toHaveBeenCalled();
-    expect(mockOpen).toHaveBeenCalled();
+    expect(mockExecuteCommand).toHaveBeenCalledWith(
+      'simpleBrowser.show',
+      'https://example.my.salesforce.com/secur/frontdoor.jsp'
+    );
   });
 
   it('openOrgUI wraps errors with contextual message', async () => {
