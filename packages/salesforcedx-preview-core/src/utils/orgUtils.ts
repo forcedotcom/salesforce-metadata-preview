@@ -1,5 +1,4 @@
 import { Org } from '@salesforce/core';
-import { UIService } from '../ui/UIService';
 
 /**
  * Salesforce record type with standard fields
@@ -30,12 +29,12 @@ export interface PluginOrgContext {
  * Full utility interface for org-related operations (internal use only)
  */
 export interface OrgUtils extends PluginOrgContext {
-  readonly uiService: UIService;
   readonly org: Org;
 
   /**
-   * Opens the org in a browser with optional redirect URI
+   * Gets the frontdoor URL for the org with optional redirect URI
    * @param redirectUri - Optional relative URI to redirect to after authentication
+   * @returns The frontdoor URL
    */
-  openOrgUI(redirectUri?: string): Promise<void>;
+  getFrontdoorUrl(redirectUri?: string): Promise<string>;
 }

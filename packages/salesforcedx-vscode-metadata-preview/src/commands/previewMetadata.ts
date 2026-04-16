@@ -58,10 +58,17 @@ export const previewMetadata = (pluginManager: PluginManager, uiService: UIServi
       }
 
       try {
-        const orgUtils = new OrgUtilsImpl(uiService, org);
-        const redirectUri = await plugin.getMetadataUIURL(orgUtils, filePath);
+        const orgUtils = new OrgUtilsImpl(org);
+        const redirectUri = await uiService.withProgress('Grabbing the metadata URL...', async () => {
+          return await plugin.getMetadataUIURL(orgUtils, filePath);
+        });
+
         logger.info('Opening preview in browser', { org: org.getUsername(), redirectUri });
-        await orgUtils.openOrgUI(redirectUri);
+
+        await uiService.withProgress('Opening org in browser...', async () => {
+          const frontDoorUrl = await orgUtils.getFrontdoorUrl(redirectUri);
+          await vscode.commands.executeCommand('simpleBrowser.show', frontDoorUrl);
+        });
       } catch (error) {
         const errorMessage = error instanceof Error ? error.message : String(error);
         logger.error('Failed to open preview', error);

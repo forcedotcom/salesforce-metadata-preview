@@ -29,7 +29,7 @@ describe('previewMetadata command', () => {
     showError: jest.fn(),
     showWarning: jest.fn(),
     showInfo: jest.fn(),
-    withProgress: jest.fn()
+    withProgress: jest.fn(async (_message: string, callback: () => Promise<any>) => await callback())
   };
   const orgManager = {};
   const plugin = {
@@ -41,16 +41,18 @@ describe('previewMetadata command', () => {
   };
 
   const setupPreviewOrgMock = jest.fn();
-  const openOrgUIMock = jest.fn();
+  const getFrontdoorUrlMock = jest.fn();
+  const executeCommandMock = vscode.commands.executeCommand as jest.Mock;
 
   beforeEach(() => {
     jest.clearAllMocks();
+    getFrontdoorUrlMock.mockResolvedValue('https://test.salesforce.com/secur/frontdoor.jsp');
     (vscode.commands.registerCommand as jest.Mock).mockReturnValue(mockDisposable);
     (PreviewOrchestrator as jest.Mock).mockImplementation(() => ({
       setupPreviewOrg: setupPreviewOrgMock
     }));
     (OrgUtilsImpl as jest.Mock).mockImplementation(() => ({
-      openOrgUI: openOrgUIMock
+      getFrontdoorUrl: getFrontdoorUrlMock
     }));
   });
 
@@ -162,9 +164,13 @@ describe('previewMetadata command', () => {
 
     await handler();
 
-    expect(OrgUtilsImpl).toHaveBeenCalledWith(uiService, org);
+    expect(OrgUtilsImpl).toHaveBeenCalledWith(org);
     expect(plugin.getMetadataUIURL).toHaveBeenCalledWith(expect.any(Object), '/tmp/MyClass.cls');
-    expect(openOrgUIMock).toHaveBeenCalledWith('/lightning/setup/path');
+    expect(getFrontdoorUrlMock).toHaveBeenCalledWith('/lightning/setup/path');
+    expect(executeCommandMock).toHaveBeenCalledWith(
+      'simpleBrowser.show',
+      'https://test.salesforce.com/secur/frontdoor.jsp'
+    );
   });
 
   it('shows plugin errors when metadata URL resolution fails', async () => {
@@ -235,7 +241,11 @@ describe('previewMetadata command', () => {
     await firstExecution;
 
     // Verify first execution completed successfully
-    expect(openOrgUIMock).toHaveBeenCalledWith('/lightning/setup/path');
+    expect(getFrontdoorUrlMock).toHaveBeenCalledWith('/lightning/setup/path');
+    expect(executeCommandMock).toHaveBeenCalledWith(
+      'simpleBrowser.show',
+      'https://test.salesforce.com/secur/frontdoor.jsp'
+    );
   });
 
   it('allows new execution after previous one completes successfully', async () => {
@@ -254,12 +264,12 @@ describe('previewMetadata command', () => {
     // First execution
     await handler();
     expect(setupPreviewOrgMock).toHaveBeenCalledTimes(1);
-    expect(openOrgUIMock).toHaveBeenCalledTimes(1);
+    expect(getFrontdoorUrlMock).toHaveBeenCalledTimes(1);
 
     // Second execution after first completes
     await handler();
     expect(setupPreviewOrgMock).toHaveBeenCalledTimes(2);
-    expect(openOrgUIMock).toHaveBeenCalledTimes(2);
+    expect(getFrontdoorUrlMock).toHaveBeenCalledTimes(2);
   });
 
   it('allows new execution after previous one fails', async () => {
@@ -279,11 +289,15 @@ describe('previewMetadata command', () => {
     // First execution fails
     await handler();
     expect(uiService.showError).toHaveBeenCalledWith('First attempt failed');
-    expect(openOrgUIMock).not.toHaveBeenCalled();
+    expect(getFrontdoorUrlMock).not.toHaveBeenCalled();
 
     // Second execution after first fails - should succeed
     await handler();
-    expect(openOrgUIMock).toHaveBeenCalledWith('/lightning/setup/path');
+    expect(getFrontdoorUrlMock).toHaveBeenCalledWith('/lightning/setup/path');
+    expect(executeCommandMock).toHaveBeenCalledWith(
+      'simpleBrowser.show',
+      'https://test.salesforce.com/secur/frontdoor.jsp'
+    );
   });
 
   it('allows new execution after previous one exits early', async () => {
@@ -306,6 +320,10 @@ describe('previewMetadata command', () => {
 
     // Second execution should proceed normally
     await handler();
-    expect(openOrgUIMock).toHaveBeenCalledWith('/lightning/setup/path');
+    expect(getFrontdoorUrlMock).toHaveBeenCalledWith('/lightning/setup/path');
+    expect(executeCommandMock).toHaveBeenCalledWith(
+      'simpleBrowser.show',
+      'https://test.salesforce.com/secur/frontdoor.jsp'
+    );
   });
 });

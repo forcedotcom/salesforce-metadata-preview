@@ -1,6 +1,6 @@
 import { PreviewPlugin, Logger, UIService } from '@salesforce/salesforcedx-preview-core';
-import { minimatch } from 'minimatch';
 import { getAllPlugins } from '@salesforce/salesforcedx-metadata-preview-plugins';
+import { matchPattern } from '../utils/pathMatcher';
 
 export class PluginManager {
   private readonly plugins: Map<string, PreviewPlugin> = new Map();
@@ -50,7 +50,7 @@ export class PluginManager {
   findPluginForFile(filePath: string): PreviewPlugin | undefined {
     for (const plugin of this.plugins.values()) {
       for (const pattern of plugin.metadata.filePatterns) {
-        if (minimatch(filePath, pattern)) {
+        if (matchPattern(filePath, pattern)) {
           return plugin;
         }
       }

@@ -18,14 +18,9 @@ describe('CustomObjectMetadata', () => {
     plugin = new CustomObjectMetadata();
     mockOrgUtils = {
       org: {} as Org,
-      uiService: {
-        showError: jest.fn(),
-        showWarning: jest.fn(),
-        showInfo: jest.fn(),
-        withProgress: jest.fn()
-      },
+
       querySingleRecord: jest.fn(),
-      openOrgUI: jest.fn()
+      getFrontdoorUrl: jest.fn()
     };
   });
 
