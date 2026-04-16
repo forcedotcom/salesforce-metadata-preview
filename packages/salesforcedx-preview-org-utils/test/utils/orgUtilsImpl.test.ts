@@ -1,22 +1,7 @@
-import * as vscode from 'vscode';
 import { Org, SfdcUrl } from '@salesforce/core';
-import { UIService } from '@salesforce/salesforcedx-preview-core';
 import { OrgUtilsImpl } from '../../src/utils/orgUtilsImpl';
 
-jest.mock('vscode');
-
 describe('OrgUtilsImpl', () => {
-  const mockExecuteCommand = vscode.commands.executeCommand as jest.Mock;
-
-  const createUiService = (): UIService => ({
-    showError: jest.fn(),
-    showWarning: jest.fn(),
-    showInfo: jest.fn(),
-    withProgress: jest.fn(
-      async <T>(_title: string, cb: () => Promise<T>): Promise<T> => cb()
-    ) as unknown as UIService['withProgress']
-  });
-
   it('querySingleRecord forwards tooling flag', async () => {
     const singleRecordQuery = jest.fn(async () => ({ Id: '001xx0000000001AAA' }));
     const org = {
@@ -25,7 +10,7 @@ describe('OrgUtilsImpl', () => {
       }))
     } as unknown as Org;
 
-    const utils = new OrgUtilsImpl(createUiService(), org);
+    const utils = new OrgUtilsImpl(org);
 
     await utils.querySingleRecord("SELECT Id FROM Account WHERE Name = 'Test'", { tooling: true });
     await utils.querySingleRecord("SELECT Id FROM Account WHERE Name = 'Test'", { tooling: false });
@@ -36,35 +21,30 @@ describe('OrgUtilsImpl', () => {
     expect(singleRecordQuery).toHaveBeenNthCalledWith(2, "SELECT Id FROM Account WHERE Name = 'Test'", {});
   });
 
-  it('openOrgUI opens frontdoor url and checks lightning domain', async () => {
+  it('getFrontdoorUrl gets frontdoor url and checks lightning domain', async () => {
     const checkLightningDomain = jest
       .spyOn(SfdcUrl.prototype, 'checkLightningDomain')
       .mockResolvedValue(undefined as any);
     const org = {
       getFrontDoorUrl: jest.fn(async () => 'https://example.my.salesforce.com/secur/frontdoor.jsp')
     } as unknown as Org;
-    const uiService = createUiService();
-    mockExecuteCommand.mockResolvedValue(undefined);
 
-    const utils = new OrgUtilsImpl(uiService, org);
-    await utils.openOrgUI('/lightning/setup/home');
+    const utils = new OrgUtilsImpl(org);
+    const url = await utils.getFrontdoorUrl('/lightning/setup/home');
 
     expect(org.getFrontDoorUrl).toHaveBeenCalledWith('/lightning/setup/home');
     expect(checkLightningDomain).toHaveBeenCalled();
-    expect(mockExecuteCommand).toHaveBeenCalledWith(
-      'simpleBrowser.show',
-      'https://example.my.salesforce.com/secur/frontdoor.jsp'
-    );
+    expect(url).toBe('https://example.my.salesforce.com/secur/frontdoor.jsp');
   });
 
-  it('openOrgUI wraps errors with contextual message', async () => {
+  it('getFrontdoorUrl wraps errors with contextual message', async () => {
     const org = {
       getFrontDoorUrl: jest.fn(async () => {
         throw new Error('frontdoor failure');
       })
     } as unknown as Org;
-    const utils = new OrgUtilsImpl(createUiService(), org);
+    const utils = new OrgUtilsImpl(org);
 
-    await expect(utils.openOrgUI()).rejects.toThrow('Failed to open org in browser: frontdoor failure');
+    await expect(utils.getFrontdoorUrl()).rejects.toThrow('Failed to get frontdoor URL: frontdoor failure');
   });
 });

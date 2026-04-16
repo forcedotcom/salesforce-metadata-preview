@@ -111,9 +111,8 @@ describe('orgUtils', () => {
 
       orgUtils = {
         org: mockOrg,
-        uiService: mockUIService,
         querySingleRecord: jest.fn(),
-        openOrgUI: jest.fn()
+        getFrontdoorUrl: jest.fn()
       };
     });
 
@@ -127,19 +126,6 @@ describe('orgUtils', () => {
         expect(orgUtils.org).toBe(mockOrg);
         // TypeScript enforces readonly at compile time
         // orgUtils.org = {} as Org; // This would be a compile error
-      });
-    });
-
-    describe('uiService property', () => {
-      it('should provide access to UIService instance', () => {
-        expect(orgUtils.uiService).toBe(mockUIService);
-        expect(orgUtils.uiService).toBeDefined();
-      });
-
-      it('should be readonly', () => {
-        expect(orgUtils.uiService).toBe(mockUIService);
-        // TypeScript enforces readonly at compile time
-        // orgUtils.uiService = {} as UIService; // This would be a compile error
       });
     });
 
@@ -213,47 +199,55 @@ describe('orgUtils', () => {
       });
     });
 
-    describe('openOrgUI', () => {
-      it('should open org UI without redirect URI', async () => {
-        orgUtils.openOrgUI = jest.fn().mockResolvedValue(undefined);
+    describe('getFrontdoorUrl', () => {
+      it('should get frontdoor URL without redirect URI', async () => {
+        orgUtils.getFrontdoorUrl = jest.fn().mockResolvedValue('https://test.salesforce.com/secur/frontdoor.jsp');
 
-        await orgUtils.openOrgUI();
+        const url = await orgUtils.getFrontdoorUrl();
 
-        expect(orgUtils.openOrgUI).toHaveBeenCalledWith();
-        expect(orgUtils.openOrgUI).toHaveBeenCalledTimes(1);
+        expect(orgUtils.getFrontdoorUrl).toHaveBeenCalledWith();
+        expect(orgUtils.getFrontdoorUrl).toHaveBeenCalledTimes(1);
+        expect(url).toBe('https://test.salesforce.com/secur/frontdoor.jsp');
       });
 
-      it('should open org UI with redirect URI', async () => {
-        orgUtils.openOrgUI = jest.fn().mockResolvedValue(undefined);
+      it('should get frontdoor URL with redirect URI', async () => {
+        orgUtils.getFrontdoorUrl = jest
+          .fn()
+          .mockResolvedValue(
+            'https://test.salesforce.com/secur/frontdoor.jsp?retURL=/lightning/setup/ObjectManager/home'
+          );
 
-        await orgUtils.openOrgUI('/lightning/setup/ObjectManager/home');
+        const url = await orgUtils.getFrontdoorUrl('/lightning/setup/ObjectManager/home');
 
-        expect(orgUtils.openOrgUI).toHaveBeenCalledWith('/lightning/setup/ObjectManager/home');
+        expect(orgUtils.getFrontdoorUrl).toHaveBeenCalledWith('/lightning/setup/ObjectManager/home');
+        expect(url).toContain('frontdoor.jsp');
       });
 
-      it('should handle errors when opening org UI', async () => {
-        orgUtils.openOrgUI = jest.fn().mockRejectedValue(new Error('Failed to open org'));
+      it('should handle errors when getting frontdoor URL', async () => {
+        orgUtils.getFrontdoorUrl = jest.fn().mockRejectedValue(new Error('Failed to get frontdoor URL'));
 
-        await expect(orgUtils.openOrgUI('/lightning/setup/Home/home')).rejects.toThrow('Failed to open org');
+        await expect(orgUtils.getFrontdoorUrl('/lightning/setup/Home/home')).rejects.toThrow(
+          'Failed to get frontdoor URL'
+        );
       });
 
       it('should support various redirect URI formats', async () => {
-        orgUtils.openOrgUI = jest.fn().mockResolvedValue(undefined);
+        orgUtils.getFrontdoorUrl = jest.fn().mockResolvedValue('https://test.salesforce.com/secur/frontdoor.jsp');
 
-        await orgUtils.openOrgUI('/lightning/setup/ObjectManager/Account/Details/view');
-        await orgUtils.openOrgUI('/setup/ui/recordtypeselect.jsp?ent=Account');
-        await orgUtils.openOrgUI('/one/one.app#/sObject/Account/view');
+        await orgUtils.getFrontdoorUrl('/lightning/setup/ObjectManager/Account/Details/view');
+        await orgUtils.getFrontdoorUrl('/setup/ui/recordtypeselect.jsp?ent=Account');
+        await orgUtils.getFrontdoorUrl('/one/one.app#/sObject/Account/view');
 
-        expect(orgUtils.openOrgUI).toHaveBeenCalledTimes(3);
+        expect(orgUtils.getFrontdoorUrl).toHaveBeenCalledTimes(3);
       });
 
       it('should handle encoded URIs', async () => {
-        orgUtils.openOrgUI = jest.fn().mockResolvedValue(undefined);
+        orgUtils.getFrontdoorUrl = jest.fn().mockResolvedValue('https://test.salesforce.com/secur/frontdoor.jsp');
 
         const encodedUri = '/lightning/setup/PermSets/page?address=%2F0PS000000000001%3Fs%3DPermissionSetDetail';
-        await orgUtils.openOrgUI(encodedUri);
+        await orgUtils.getFrontdoorUrl(encodedUri);
 
-        expect(orgUtils.openOrgUI).toHaveBeenCalledWith(encodedUri);
+        expect(orgUtils.getFrontdoorUrl).toHaveBeenCalledWith(encodedUri);
       });
     });
   });
@@ -291,7 +285,6 @@ describe('orgUtils', () => {
 
       const orgUtils: OrgUtils = {
         org: mockOrg,
-        uiService: mockUIService,
         querySingleRecord: async <T extends Record>(query: string, options: { tooling?: boolean }): Promise<T> => {
           const connection = mockOrg.getConnection();
           const result = options.tooling ? await connection.tooling.query(query) : await connection.query(query);
@@ -302,7 +295,7 @@ describe('orgUtils', () => {
 
           return result.records[0] as T;
         },
-        openOrgUI: jest.fn()
+        getFrontdoorUrl: jest.fn()
       };
 
       const result = await orgUtils.querySingleRecord('SELECT Id, Name FROM Account LIMIT 1', { tooling: false });
@@ -320,7 +313,6 @@ describe('orgUtils', () => {
 
       const orgUtils: OrgUtils = {
         org: mockOrg,
-        uiService: mockUIService,
         querySingleRecord: async <T extends Record>(query: string, options: { tooling?: boolean }): Promise<T> => {
           const connection = mockOrg.getConnection();
           const result = options.tooling ? await connection.tooling.query(query) : await connection.query(query);
@@ -331,7 +323,7 @@ describe('orgUtils', () => {
 
           return result.records[0] as T;
         },
-        openOrgUI: jest.fn()
+        getFrontdoorUrl: jest.fn()
       };
 
       const result = await orgUtils.querySingleRecord(
@@ -352,7 +344,6 @@ describe('orgUtils', () => {
 
       const orgUtils: OrgUtils = {
         org: mockOrg,
-        uiService: mockUIService,
         querySingleRecord: async <T extends Record>(query: string, options: { tooling?: boolean }): Promise<T> => {
           const connection = mockOrg.getConnection();
           const result = options.tooling ? await connection.tooling.query(query) : await connection.query(query);
@@ -363,7 +354,7 @@ describe('orgUtils', () => {
 
           return result.records[0] as T;
         },
-        openOrgUI: jest.fn()
+        getFrontdoorUrl: jest.fn()
       };
 
       await expect(orgUtils.querySingleRecord('SELECT Id FROM NonExistent__c', { tooling: false })).rejects.toThrow(
@@ -380,7 +371,6 @@ describe('orgUtils', () => {
 
       const orgUtils: OrgUtils = {
         org: mockOrg,
-        uiService: mockUIService,
         querySingleRecord: async <T extends Record>(query: string, options: { tooling?: boolean }): Promise<T> => {
           return await mockUIService.withProgress('Querying Salesforce...', async () => {
             const connection = mockOrg.getConnection();
@@ -389,7 +379,7 @@ describe('orgUtils', () => {
             return result.records[0] as T;
           });
         },
-        openOrgUI: jest.fn()
+        getFrontdoorUrl: jest.fn()
       };
 
       await orgUtils.querySingleRecord('SELECT Id FROM Account LIMIT 1', { tooling: false });
@@ -400,7 +390,6 @@ describe('orgUtils', () => {
     it('should use uiService to show errors', async () => {
       const orgUtils: OrgUtils = {
         org: mockOrg,
-        uiService: mockUIService,
         querySingleRecord: async <T extends Record>(query: string, options: { tooling?: boolean }): Promise<T> => {
           try {
             const connection = mockOrg.getConnection();
@@ -412,7 +401,7 @@ describe('orgUtils', () => {
             throw error;
           }
         },
-        openOrgUI: jest.fn()
+        getFrontdoorUrl: jest.fn()
       };
 
       const mockConnection = mockOrg.getConnection();
@@ -436,7 +425,6 @@ describe('orgUtils', () => {
 
       const orgUtils: OrgUtils = {
         org: {} as Org,
-        uiService: {} as UIService,
         querySingleRecord: async <T extends Record>(_query: string, _options: { tooling?: boolean }): Promise<T> => {
           return {
             Id: '001xx000003DGb2AAG',
@@ -444,7 +432,7 @@ describe('orgUtils', () => {
             Industry: 'Technology'
           } as unknown as T;
         },
-        openOrgUI: jest.fn()
+        getFrontdoorUrl: jest.fn()
       };
 
       const result = await orgUtils.querySingleRecord<AccountRecord>('SELECT Id, Name, Industry FROM Account LIMIT 1', {
