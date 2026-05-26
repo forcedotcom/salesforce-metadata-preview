@@ -84,6 +84,34 @@ describe('previewMetadata command', () => {
     expect(result).toBe(mockDisposable);
   });
 
+  it('shows error when no default source org is configured', async () => {
+    sourceOrgResolver.getDefaultSourceOrg.mockResolvedValue(undefined);
+    const handler = getHandler();
+
+    await handler();
+
+    expect(uiService.showError).toHaveBeenCalledWith('No default org set. Run "sf org login" or set a default org.');
+  });
+
+  it('shows error when source org cannot be loaded', async () => {
+    orgCreateMock.mockRejectedValue(new Error('auth failed'));
+    const handler = getHandler();
+
+    await handler();
+
+    expect(uiService.showError).toHaveBeenCalledWith('Failed to load source org. Check logs for details.');
+  });
+
+  it('shows error when active file is outside the workspace', async () => {
+    (vscode.workspace as any).workspaceFolders = [{ uri: { fsPath: '/tmp' } }];
+    (WorkspaceHelper.getActiveFilePath as jest.Mock).mockReturnValue('/other/MyClass.cls');
+    const handler = getHandler();
+
+    await handler();
+
+    expect(uiService.showError).toHaveBeenCalledWith('Cannot preview files outside the workspace');
+  });
+
   it('shows error when no active file is available', async () => {
     (WorkspaceHelper.getActiveFilePath as jest.Mock).mockReturnValue(undefined);
     const handler = getHandler();

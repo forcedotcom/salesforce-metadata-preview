@@ -74,4 +74,22 @@ describe('registerWatcherEvents', () => {
     await expect(handlers.create({ fsPath: '/tmp/created.cls' })).resolves.toBeUndefined();
     await expect(handlers.delete({ fsPath: '/tmp/deleted.cls' })).resolves.toBeUndefined();
   });
+
+  it('handles non-Error rejections from org manager', async () => {
+    const { watcher, handlers } = createWatcher();
+    const orgManager = {
+      markPreviewOrgDirty: jest.fn().mockRejectedValue('plain string failure'),
+      deleteAllPreviewOrgs: jest.fn().mockRejectedValue('plain string failure')
+    };
+    const logger = createLogger();
+
+    registerWatcherEvents(watcher as any, orgManager as any, logger as any);
+
+    await handlers.change({ fsPath: '/tmp/changed.cls' });
+    await handlers.create({ fsPath: '/tmp/created.cls' });
+    await handlers.delete({ fsPath: '/tmp/deleted.cls' });
+
+    expect(logger.error).toHaveBeenCalledWith('Failed to mark preview org as dirty', undefined);
+    expect(logger.error).toHaveBeenCalledWith('Failed to delete preview orgs', undefined);
+  });
 });
