@@ -1,5 +1,5 @@
 import * as vscode from 'vscode';
-import { UIService } from '@salesforce/salesforcedx-preview-core';
+import { UIService } from '@salesforce/metadata-preview-core';
 
 /**
  * VS Code implementation of UIService

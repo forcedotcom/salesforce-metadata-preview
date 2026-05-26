@@ -1,9 +1,7 @@
 {
   "files": [],
   "references": [
-    { "path": "./packages/salesforcedx-preview-org-utils" },
-    { "path": "./packages/salesforcedx-preview-core" },
-    { "path": "./packages/salesforcedx-metadata-preview-plugins" },
+    { "path": "./packages/metadata-preview-core" },
     { "path": "./packages/salesforcedx-vscode-metadata-preview" }
   ]
 }

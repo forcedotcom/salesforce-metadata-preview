@@ -1,13 +1,22 @@
 import { registerWatcherEvents } from '../../src/watchers/watcherHandlers';
 
-jest.mock('@salesforce/salesforcedx-preview-core', () => ({
-  Logger: class {
+jest.mock('../../src/platform/VSCodeLogger', () => ({
+  VSCodeLogger: class {
     info = jest.fn();
+    warn = jest.fn();
     error = jest.fn();
+    debug = jest.fn();
   }
 }));
 
 describe('registerWatcherEvents', () => {
+  const createLogger = () => ({
+    info: jest.fn(),
+    warn: jest.fn(),
+    error: jest.fn(),
+    debug: jest.fn()
+  });
+
   const createWatcher = () => {
     const handlers: Record<string, (uri: { fsPath: string }) => Promise<void>> = {};
 
@@ -30,30 +39,26 @@ describe('registerWatcherEvents', () => {
   it('marks preview org dirty on change and create events', async () => {
     const { watcher, handlers } = createWatcher();
     const orgManager = {
-      markPreviewOrgDirty: jest.fn().mockResolvedValue(undefined),
-      deleteAllPreviewOrgs: jest.fn().mockResolvedValue(undefined)
+      markPreviewOrgDirty: jest.fn().mockResolvedValue(undefined)
     };
 
-    registerWatcherEvents(watcher as any, orgManager as any);
+    registerWatcherEvents(watcher as any, orgManager as any, createLogger() as any);
     await handlers.change({ fsPath: '/tmp/changed.cls' });
     await handlers.create({ fsPath: '/tmp/created.cls' });
 
     expect(orgManager.markPreviewOrgDirty).toHaveBeenCalledTimes(2);
-    expect(orgManager.deleteAllPreviewOrgs).not.toHaveBeenCalled();
   });
 
-  it('deletes preview orgs on delete events', async () => {
+  it('deletes all preview orgs on delete events', async () => {
     const { watcher, handlers } = createWatcher();
     const orgManager = {
-      markPreviewOrgDirty: jest.fn().mockResolvedValue(undefined),
       deleteAllPreviewOrgs: jest.fn().mockResolvedValue(undefined)
     };
 
-    registerWatcherEvents(watcher as any, orgManager as any);
+    registerWatcherEvents(watcher as any, orgManager as any, createLogger() as any);
     await handlers.delete({ fsPath: '/tmp/deleted.cls' });
 
     expect(orgManager.deleteAllPreviewOrgs).toHaveBeenCalledTimes(1);
-    expect(orgManager.markPreviewOrgDirty).not.toHaveBeenCalled();
   });
 
   it('swallows org manager errors to keep watcher handlers resilient', async () => {
@@ -63,7 +68,7 @@ describe('registerWatcherEvents', () => {
       deleteAllPreviewOrgs: jest.fn().mockRejectedValue(new Error('delete failed'))
     };
 
-    registerWatcherEvents(watcher as any, orgManager as any);
+    registerWatcherEvents(watcher as any, orgManager as any, createLogger() as any);
 
     await expect(handlers.change({ fsPath: '/tmp/changed.cls' })).resolves.toBeUndefined();
     await expect(handlers.create({ fsPath: '/tmp/created.cls' })).resolves.toBeUndefined();

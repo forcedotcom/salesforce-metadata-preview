@@ -1,25 +1,20 @@
 import * as vscode from 'vscode';
-import { previewMetadata } from './commands/previewMetadata';
-import { Logger } from '@salesforce/salesforcedx-preview-core';
-import { PluginManager } from './framework/pluginManager';
-import { VSCodeUIService } from './ui/VSCodeUIService';
+import { previewMetadata, clearExecutingPreviews } from './commands/previewMetadata';
+import { PluginManager, OrgManager, PreviewOrgLoader } from '@salesforce/metadata-preview-core';
+import { VSCodePlatformContext, VSCodeLogger } from './platform';
 import { registerWatcherEvents } from './watchers/watcherHandlers';
 import { DEFAULT_PROJECT_SOURCE } from './constants/constants';
-import { OrgManager } from '@salesforce/salesforcedx-preview-org-utils';
+
+let platformContext: VSCodePlatformContext | undefined;
 
 export function activate(context: vscode.ExtensionContext) {
-  // Initialize shared output channel
-  const outputChannel = vscode.window.createOutputChannel('Metadata Preview');
-  Logger.initializeOutputChannel(outputChannel);
+  // Create platform context (provides all platform services)
+  platformContext = new VSCodePlatformContext(context);
 
-  const logger = new Logger('Extension');
-  logger.info('Activating Salesforce Metadata Previewer extension');
-
-  // Create UI service
-  const uiService = new VSCodeUIService();
-
-  // Create plugin manager (automatically loads all plugins)
-  const pluginManager = new PluginManager(uiService);
+  // Create plugin manager using the platform logger
+  const logger = platformContext.logger;
+  const pluginManager = new PluginManager(logger);
+  pluginManager.loadPlugins();
 
   logger.info(`Loaded ${pluginManager.getPlugins().length} plugin(s)`);
 
@@ -42,8 +37,8 @@ export function activate(context: vscode.ExtensionContext) {
 
   const workspaceFolder = vscode.workspace.workspaceFolders?.[0];
 
-  // Create an instance of org manager
-  const orgManager = new OrgManager(uiService);
+  // Create an instance of org manager using platform services
+  const orgManager = new OrgManager(platformContext, new PreviewOrgLoader());
 
   if (workspaceFolder) {
     // This watches everything inside ${DEFAULT_PROJECT_SOURCE} recursively
@@ -52,18 +47,25 @@ export function activate(context: vscode.ExtensionContext) {
     // Create the watcher using the pattern
     const watcher = vscode.workspace.createFileSystemWatcher(pattern);
 
-    registerWatcherEvents(watcher, orgManager);
+    registerWatcherEvents(watcher, orgManager, logger);
 
     context.subscriptions.push(watcher);
   }
 
-  // Register command with pluginManager, uiService, and orgManager
-  const previewMetadataCmd = previewMetadata(pluginManager, uiService, orgManager);
+  // Register command with pluginManager, platform context, and orgManager
+  const previewMetadataCmd = previewMetadata(pluginManager, platformContext, orgManager);
   context.subscriptions.push(previewMetadataCmd);
 
   logger.info('Extension activation complete');
 }
 
 export function deactivate() {
-  Logger.disposeOutputChannel();
+  // Clear executing previews map
+  clearExecutingPreviews();
+
+  // Dispose platform context
+  if (platformContext) {
+    platformContext.dispose();
+    platformContext = undefined;
+  }
 }

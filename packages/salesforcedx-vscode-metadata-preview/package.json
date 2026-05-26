@@ -5,13 +5,18 @@
   "version": "0.0.1",
   "publisher": "salesforce",
   "private": true,
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/forcedotcom/salesforce-metadata-preview.git",
+    "directory": "packages/salesforcedx-vscode-metadata-preview"
+  },
   "engines": {
     "vscode": "^1.85.0"
   },
   "categories": [
     "Other"
   ],
-  "main": "./out/extension.js",
+  "main": "./dist/extension.js",
   "activationEvents": [
     "onStartupFinished"
   ],
@@ -49,16 +54,14 @@
     "package": "npm run compile && npm run bundle:extension && node package-vsix.js"
   },
   "dependencies": {
-    "@salesforce/salesforcedx-metadata-preview-plugins": "file:../salesforcedx-metadata-preview-plugins",
-    "@salesforce/salesforcedx-preview-core": "file:../salesforcedx-preview-core",
-    "@salesforce/salesforcedx-preview-org-utils": "file:../salesforcedx-preview-org-utils"
+    "@salesforce/metadata-preview-core": "file:../metadata-preview-core"
   },
   "devDependencies": {
     "@types/node": ">=18.0.0",
     "@types/vscode": "^1.85.0",
     "@typescript-eslint/eslint-plugin": "^8.0.0",
     "@typescript-eslint/parser": "^8.0.0",
-    "@vscode/vsce": "^3.2.1",
+    "@vscode/vsce": "^3.9.1",
     "esbuild": "^0.25.10",
     "eslint": "^9.0.0",
     "shx": "^0.3.4",

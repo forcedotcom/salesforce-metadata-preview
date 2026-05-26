@@ -1,59 +1,40 @@
-import { PluginManager } from '../../src/framework/pluginManager';
-import { getAllPlugins } from '@salesforce/salesforcedx-metadata-preview-plugins';
+import { PluginManager } from '@salesforce/metadata-preview-core';
+import { ILogger } from '@salesforce/metadata-preview-core';
 
-jest.mock('@salesforce/salesforcedx-preview-core', () => ({
-  Logger: class {
-    info = jest.fn();
-    debug = jest.fn();
-    warn = jest.fn();
-    error = jest.fn();
-  }
+jest.mock('@salesforce/metadata-preview-core', () => ({
+  PluginManager: jest.requireActual('@salesforce/metadata-preview-core').PluginManager
 }));
 
-jest.mock('@salesforce/salesforcedx-metadata-preview-plugins', () => ({
-  getAllPlugins: jest.fn()
+// Mock the internal plugins module that PluginManager uses
+jest.mock('@salesforce/metadata-preview-core/src/plugins', () => ({
+  getAllPlugins: jest.fn().mockReturnValue([])
 }));
+
+const mockLogger: ILogger = {
+  debug: jest.fn(),
+  info: jest.fn(),
+  warn: jest.fn(),
+  error: jest.fn()
+};
+
+const createPlugin = (id: string, patterns: string[]) =>
+  ({
+    metadata: { id, name: id, version: '1.0.0', author: 'Test', filePatterns: patterns },
+    getMetadataUIURL: jest.fn()
+  }) as any;
 
 describe('PluginManager', () => {
-  const mockUIService = {
-    showError: jest.fn(),
-    showWarning: jest.fn(),
-    showInfo: jest.fn(),
-    withProgress: jest.fn()
-  };
-
-  const createPlugin = (id: string, patterns: string[]) =>
-    ({
-      metadata: {
-        id,
-        name: id,
-        filePatterns: patterns
-      },
-      getMetadataUIURL: jest.fn()
-    }) as any;
-
   beforeEach(() => {
     jest.clearAllMocks();
   });
 
-  it('loads plugins automatically in constructor', () => {
-    const plugins = [
-      createPlugin('salesforce.apex', ['**/*.cls']),
-      createPlugin('salesforce.flow', ['**/*.flow-meta.xml'])
-    ];
-    (getAllPlugins as jest.Mock).mockReturnValue(plugins);
-
-    const manager = new PluginManager(mockUIService as any);
-
-    expect(getAllPlugins).toHaveBeenCalledTimes(1);
-    expect(manager.getPlugins()).toEqual(plugins);
-    expect(manager.getPlugin('salesforce.apex')).toBe(plugins[0]);
-    expect(manager.getPlugin('salesforce.flow')).toBe(plugins[1]);
+  it('starts with no plugins before loadPlugins', () => {
+    const manager = new PluginManager(mockLogger);
+    expect(manager.getPlugins()).toEqual([]);
   });
 
   it('registers a single plugin', () => {
-    (getAllPlugins as jest.Mock).mockReturnValue([]);
-    const manager = new PluginManager(mockUIService as any);
+    const manager = new PluginManager(mockLogger);
     const plugin = createPlugin('salesforce.permissionset', ['**/*.permissionset-meta.xml']);
 
     manager.registerPlugin(plugin);
@@ -63,8 +44,7 @@ describe('PluginManager', () => {
   });
 
   it('registers multiple plugins', () => {
-    (getAllPlugins as jest.Mock).mockReturnValue([]);
-    const manager = new PluginManager(mockUIService as any);
+    const manager = new PluginManager(mockLogger);
     const pluginA = createPlugin('a', ['**/*.a']);
     const pluginB = createPlugin('b', ['**/*.b']);
 
@@ -74,8 +54,7 @@ describe('PluginManager', () => {
   });
 
   it('returns the first matching plugin for file path', () => {
-    (getAllPlugins as jest.Mock).mockReturnValue([]);
-    const manager = new PluginManager(mockUIService as any);
+    const manager = new PluginManager(mockLogger);
     const apexPlugin = createPlugin('salesforce.apex', ['**/*.cls']);
     const genericPlugin = createPlugin('salesforce.generic', ['**/*']);
     manager.registerPlugins([apexPlugin, genericPlugin]);
@@ -86,8 +65,7 @@ describe('PluginManager', () => {
   });
 
   it('returns undefined when no plugin pattern matches', () => {
-    (getAllPlugins as jest.Mock).mockReturnValue([]);
-    const manager = new PluginManager(mockUIService as any);
+    const manager = new PluginManager(mockLogger);
     manager.registerPlugin(createPlugin('salesforce.flow', ['**/*.flow-meta.xml']));
 
     const match = manager.findPluginForFile('/force-app/main/default/classes/MyClass.cls');

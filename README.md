@@ -1,23 +1,29 @@
 ## Salesforce Metadata Previewer
 
-A VS Code extension for previewing Salesforce metadata files with a plugin-based architecture.
+A VS Code extension for previewing Salesforce metadata files with a plugin-based, host-agnostic architecture.
 
 ### Features
 
 - **Preview Salesforce Metadata**: Right-click on supported metadata files (e.g., `.app-meta.xml`) and select "Preview in Org" to open them in your preview org
 - **Plugin-based Architecture**: Extensible system for adding support for different metadata types
-- **IDE-agnostic Core**: Plugin implementations are decoupled from VS Code, making them reusable across different IDEs
+- **Host-agnostic Core**: Runtime and plugins are decoupled from VS Code; the same core can run in App Studio or another IDE via a thin host adapter
 - **Smart Execution Prevention**: Prevents multiple simultaneous preview operations with user-friendly feedback
 - **Intelligent Caching**: Automatically skips redundant deployments and permission set assignments for faster previews
 
 ### Architecture
 
-This project uses a monorepo structure with the following packages:
+This monorepo uses a two-package layout:
 
-- **`salesforcedx-preview-core`**: Core framework with SDK interfaces (`PreviewPlugin`, `PluginMetadata`), `Logger`, `UIService`, and shared types
-- **`salesforcedx-preview-org-utils`**: Utilities for Salesforce org authentication and management
-- **`salesforcedx-metadata-preview-plugins`**: Plugin implementations for different metadata types (e.g., Custom Applications)
-- **`salesforcedx-vscode-metadata-preview`**: VS Code extension that integrates the core framework with VS Code-specific implementations
+- **`@salesforce/metadata-preview-core`** ([packages/metadata-preview-core/](packages/metadata-preview-core/)) — host-agnostic core
+  - `src/sdk/` — contracts only (plugin contracts, platform abstractions, UI service, shared types)
+  - `src/runtime/` — orchestrator, plugin manager, org manager
+  - `src/plugins/` — built-in metadata plugins
+- **`salesforcedx-vscode-metadata-preview`** ([packages/salesforcedx-vscode-metadata-preview/](packages/salesforcedx-vscode-metadata-preview/)) — VS Code host adapter
+  - `src/platform/` — VS Code implementations of SDK interfaces
+  - `src/commands/` — extension command wiring
+  - `src/watchers/` — file-system watchers
+
+See [docs/DESIGN_ONE_PAGER.md](docs/DESIGN_ONE_PAGER.md) for the full design rationale.
 
 ### Development
 
@@ -65,31 +71,25 @@ The extension will:
 - Automatically create or reuse a preview org
 - Deploy your metadata (only if not already deployed)
 - Assign required permission sets (only if not already assigned)
-- Open the metadata in your browser
+- Open the metadata in the VS Code embedded browser
 
-**Note**: Multiple clicks are automatically prevented - if a preview is already in progress, subsequent clicks will show an info message.
+**Note**: Multiple clicks are automatically prevented — if a preview is already in progress, subsequent clicks will show an info message.
 
 ### Creating a New Plugin
 
-To add support for a new metadata type:
+Plugins are framework-owned and live in [packages/metadata-preview-core/src/plugins/metadata/](packages/metadata-preview-core/src/plugins/metadata/). To add support for a new metadata type:
 
-1. Create a new class in `packages/salesforcedx-metadata-preview-plugins/src/metadata/` that implements `PreviewPlugin`
-2. Implement the `initialize()` and `openPreview()` methods
-3. Define the `metadata` property with file patterns and plugin information
-4. Add the plugin instance to the `getAllPlugins()` function in `packages/salesforcedx-metadata-preview-plugins/src/index.ts`
+1. Create a new class in `packages/metadata-preview-core/src/plugins/metadata/` that implements `PreviewPlugin`
+2. Define the `metadata` property with file patterns and capability flags
+3. Implement `getMetadataUIURL()` to compute a relative URL — the runtime composes the frontdoor URL
+4. Register the plugin in `packages/metadata-preview-core/src/plugins/index.ts`
 
 Example:
 
 ```typescript
-import { PreviewPlugin, PluginMetadata, PluginOrgContext, Logger } from '@salesforce/salesforcedx-preview-core';
+import { PreviewPlugin, PluginMetadata, PluginOrgContext } from '@salesforce/metadata-preview-core';
 
 export class MyMetadata implements PreviewPlugin {
-  private readonly logger: Logger;
-
-  constructor() {
-    this.logger = new Logger('MyMetadata');
-  }
-
   readonly metadata: PluginMetadata = {
     id: 'salesforce.myMetadata',
     name: 'My Metadata Type',
@@ -97,18 +97,12 @@ export class MyMetadata implements PreviewPlugin {
     description: 'Preview my metadata type',
     author: 'Salesforce',
     filePatterns: ['**/*.mytype-meta.xml'],
-    supportsPreviewInIDE: false,
     assignPermsets: false // Set to true if this metadata type requires permission sets
   };
 
   async getMetadataUIURL(orgContext: PluginOrgContext, filePath: string): Promise<string> {
-    this.logger.info('Generating preview URL', { filePath });
-
-    // Use orgContext.querySingle() to fetch record data if needed
-    // const record = await orgContext.querySingle('SELECT Id FROM MyMetadata__c WHERE Name = ?', { tooling: false });
-
-    // Implementation here - return relative URL path
-    // The org URL will be automatically prepended
+    // Use orgContext.querySingleRecord(...) to fetch record data if needed
+    // Return a relative URL path; the runtime composes the frontdoor URL
     return '/lightning/r/MyMetadata__c/recordId/view';
   }
 }
@@ -116,10 +110,10 @@ export class MyMetadata implements PreviewPlugin {
 
 ### How the Preview Orchestrator Works
 
-The extension uses an orchestrator pattern with multiple setup steps:
+The runtime executes a registered pipeline of setup steps; the default pipeline is:
 
-1. **GetOrCreateOrgStep**: Finds an existing preview org or creates a new one
-2. **DeployMetadataStep**: Deploys project metadata to the org (cached - skips if already deployed)
-3. **AssignPermissionsStep**: Assigns permission sets if required by the plugin (cached - skips if already assigned)
+1. **GetOrCreateOrgStep** — finds an existing preview org or creates a new one
+2. **DeployMetadataStep** — deploys project metadata (cached — skips if already deployed)
+3. **AssignPermissionsStep** — assigns permission sets when the plugin requires it (cached — skips if already assigned)
 
-Each step stores completion status in `~/.sfdx/<orgId>.preview.json` to avoid redundant operations on subsequent previews.
+Each step records completion state in `~/.sfdx/<orgId>.preview.json` to avoid redundant work on subsequent previews. Local file changes flip the org's `isDirty` flag and force a redeploy on the next preview.

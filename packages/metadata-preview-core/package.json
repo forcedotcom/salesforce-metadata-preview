@@ -1,0 +1,27 @@
+{
+  "name": "@salesforce/metadata-preview-core",
+  "displayName": "Salesforce Metadata Preview Core",
+  "version": "0.0.1",
+  "description": "Core libraries for Salesforce metadata preview functionality including plugins, framework, and org utilities.",
+  "license": "BSD-3-Clause",
+  "private": true,
+  "main": "index.js",
+  "types": "out/index.d.ts",
+  "scripts": {
+    "compile": "tsc --build",
+    "watch": "tsc -watch -p ./",
+    "clean": "shx rm -rf out && shx rm -rf coverage && shx rm -rf tsconfig.tsbuildinfo && shx rm -rf packages",
+    "test": "jest",
+    "test:coverage": "jest --coverage",
+    "test:watch": "jest --watch",
+    "lint": "echo \"No lint configured\""
+  },
+  "dependencies": {
+    "@salesforce/core": "^8.24.0",
+    "@salesforce/source-deploy-retrieve": "^12.31.0"
+  },
+  "devDependencies": {
+    "shx": "^0.3.4",
+    "typescript": "^5.6.0"
+  }
+}

@@ -9,12 +9,22 @@ VS Code extension for previewing Salesforce metadata in a browser-backed org flo
   - preview org discovery/creation
   - metadata deployment from `force-app/main/default`
   - optional permission set assignment (plugin-driven)
-  - browser launch to the resolved metadata URL
+  - launch to the resolved metadata URL in the VS Code embedded browser
 - Watches workspace source changes and marks preview orgs dirty to force redeploy when needed.
+
+## Architecture
+
+This extension is the VS Code host adapter for `@salesforce/metadata-preview-core`. Its job is small: implement the SDK's platform interfaces, wire them into a `VSCodePlatformContext`, then start the runtime.
+
+- [src/platform/](src/platform/) — VS Code implementations of SDK interfaces (`VSCodeFileSystem`, `VSCodeLogger`, `VSCodePreviewOrgStore`, `VSCodeSourceOrgResolver`, `VSCodePlatformContext`)
+- [src/commands/](src/commands/) — `sf.metadata.preview` command wiring
+- [src/watchers/](src/watchers/) — file-system watchers that mark preview orgs dirty on local change
+
+See [../../docs/DESIGN_ONE_PAGER.md](../../docs/DESIGN_ONE_PAGER.md) for the full design.
 
 ## Supported Metadata Files
 
-Support comes from `@salesforce/salesforcedx-metadata-preview-plugins` and currently includes:
+Support comes from the built-in plugins in `@salesforce/metadata-preview-core` and currently includes:
 
 - `*.app-meta.xml`
 - `*.flow-meta.xml`
