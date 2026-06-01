@@ -1,0 +1,88 @@
+import { BaseSetupStep } from '../../base/baseSetupStep';
+import { SetupContext, SetupStepResult } from '../../contracts/setupContext';
+import { AssignPermissionsConfig } from '../../contracts/setupStepConfig';
+import { assignPermset } from './assignPermset';
+
+/**
+ * Setup step that assigns permission sets to the preview org user.
+ *
+ * Phase 4c: replaces `scanPermissionSets(context.projectSourcePath)` with
+ * `context.projectFiles.listPermissionSets()`, and reads/writes pipeline
+ * flags through `context.record` + `context.storage` (no PreviewOrgConfig).
+ */
+export class AssignPermissionsStep extends BaseSetupStep {
+  readonly name = 'assignPermissions';
+
+  constructor(config?: AssignPermissionsConfig) {
+    super('AssignPermissionsStep', config);
+  }
+
+  async shouldExecute(context: SetupContext): Promise<boolean> {
+    if (!context.connection || !context.record || !context.assignPermsets) {
+      return false;
+    }
+
+    if (context.record.isPermsetAssignmentDone === true) {
+      this.log(context).info('Skipping permission set assignment - already completed for this org');
+      return false;
+    }
+
+    return true;
+  }
+
+  protected async doExecute(context: SetupContext): Promise<SetupStepResult> {
+    const log = this.log(context);
+
+    const validationError = this.requireConnection(context);
+    if (validationError) return validationError;
+
+    const config = this.mergeConfig<AssignPermissionsConfig>({}, context);
+
+    log.info('Listing permission sets', { config });
+
+    let permsetFiles = await context.projectFiles.listPermissionSets();
+
+    // Apply filtering based on config
+    if (config.allowedPermsets && config.allowedPermsets.length > 0) {
+      permsetFiles = permsetFiles.filter(ps => config.allowedPermsets!.includes(ps));
+      log.debug('Filtered by allowed list', { permsetFiles });
+    }
+
+    if (config.excludedPermsets && config.excludedPermsets.length > 0) {
+      permsetFiles = permsetFiles.filter(ps => !config.excludedPermsets!.includes(ps));
+      log.debug('Filtered by excluded list', { permsetFiles });
+    }
+
+    if (permsetFiles.length === 0) {
+      log.debug('No permission sets found to assign');
+      return this.createSuccessResult('No permission sets to assign', { permsetCount: 0 });
+    }
+
+    log.info('Assigning permission sets', { permsets: permsetFiles });
+
+    await context.uiService.withProgress(`Assigning permission sets: ${permsetFiles.join(', ')}...`, async () =>
+      assignPermset(context.connection!, permsetFiles, context.logger)
+    );
+
+    log.info('Permission sets assigned successfully');
+    return this.createSuccessResult(`Assigned ${permsetFiles.length} permission set(s)`, { permsets: permsetFiles });
+  }
+
+  /**
+   * Update the persisted record after a successful permission set assignment.
+   */
+  protected async afterExecute(context: SetupContext, result: SetupStepResult): Promise<void> {
+    if (!result.success || !context.record) {
+      return;
+    }
+
+    try {
+      const updated = { ...context.record, isPermsetAssignmentDone: true };
+      await context.storage.save(updated);
+      context.record = updated;
+      this.log(context).debug('Updated permission set assignment status in storage');
+    } catch (err) {
+      this.log(context).warn('Failed to update permission set assignment status in storage', err);
+    }
+  }
+}

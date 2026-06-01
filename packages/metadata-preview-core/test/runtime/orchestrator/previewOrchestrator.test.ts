@@ -1,0 +1,180 @@
+import { Connection } from '@salesforce/core';
+import { IUIService } from '../../../src/sdk/uiService';
+import { IPreviewStorage, PreviewOrgRecord } from '../../../src/sdk/previewStorage';
+import { IProjectFiles } from '../../../src/sdk/projectFiles';
+import { PreviewOrchestrator } from '../../../src/runtime/orchestrator/previewOrchestrator';
+import { OrgManager } from '../../../src/runtime/orgManager/orgManager';
+import { SetupStepStrategy } from '../../../src/runtime/orchestrator/contracts/setupStep';
+import { SetupContext, SetupStepResult } from '../../../src/runtime/orchestrator/contracts/setupContext';
+import { ILogger } from '../../../src/sdk/logger';
+import { createStubLogger } from '../../helpers/loggerTestUtils';
+
+const createUiService = (): IUIService => ({
+  showError: jest.fn(),
+  showWarning: jest.fn(),
+  showInfo: jest.fn(),
+  withProgress: jest.fn(
+    async <T>(_title: string, callback: () => Promise<T>): Promise<T> => callback()
+  ) as unknown as IUIService['withProgress']
+});
+
+const createStorage = (): IPreviewStorage => ({
+  list: jest.fn(async () => []),
+  get: jest.fn(async () => undefined),
+  save: jest.fn(async () => undefined),
+  delete: jest.fn(async () => undefined)
+});
+
+const createProjectFiles = (): IProjectFiles => ({
+  getSourcePaths: jest.fn(async () => ({ fsPaths: ['/tmp/project'] })),
+  listPermissionSets: jest.fn(async () => [])
+});
+
+const createStep = (
+  name: string
+): SetupStepStrategy & {
+  executeMock: jest.Mock<Promise<SetupStepResult>, [SetupContext]>;
+  shouldExecuteMock: jest.Mock<boolean | Promise<boolean>, [SetupContext]>;
+} => {
+  const shouldExecuteMock = jest.fn<boolean | Promise<boolean>, [SetupContext]>(() => true);
+  const executeMock = jest.fn<Promise<SetupStepResult>, [SetupContext]>(async () => ({
+    success: true,
+    message: `${name}-ok`
+  }));
+
+  return {
+    name,
+    shouldExecute: shouldExecuteMock,
+    execute: executeMock,
+    shouldExecuteMock,
+    executeMock
+  };
+};
+
+describe('PreviewOrchestrator', () => {
+  let logger: ILogger;
+
+  beforeEach(() => {
+    logger = createStubLogger();
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  it('registers default setup steps', () => {
+    const orchestrator = new PreviewOrchestrator(
+      { storage: createStorage() } as unknown as OrgManager,
+      createProjectFiles(),
+      createUiService(),
+      logger
+    );
+    const names = orchestrator
+      .getStepRegistry()
+      .getSteps()
+      .map(step => step.name);
+    expect(names).toEqual(['getOrCreateOrg', 'deployMetadata', 'assignPermissions']);
+  });
+
+  it('executes registered steps in order and returns handle from context', async () => {
+    const connection = {} as unknown as Connection;
+    const record = { orgId: 'orgX', username: 'u', accessToken: 't', instanceUrl: 'i' } as PreviewOrgRecord;
+    const orchestrator = new PreviewOrchestrator(
+      { storage: createStorage() } as unknown as OrgManager,
+      createProjectFiles(),
+      createUiService(),
+      logger
+    );
+    const registry = orchestrator.getStepRegistry();
+    registry.clear();
+
+    const s1 = createStep('one');
+    s1.executeMock.mockImplementation(async context => {
+      context.connection = connection;
+      context.record = record;
+      return { success: true };
+    });
+    const s2 = createStep('two');
+    registry.register(s1);
+    registry.register(s2);
+
+    const result = await orchestrator.setupPreviewOrg(true, {
+      deployMetadata: { timeout: 1234 }
+    });
+
+    expect(result?.connection).toBe(connection);
+    expect(result?.record).toBe(record);
+    expect(s1.shouldExecuteMock).toHaveBeenCalled();
+    expect(s2.shouldExecuteMock).toHaveBeenCalled();
+    expect(s1.executeMock).toHaveBeenCalledTimes(1);
+    expect(s2.executeMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('skips steps when shouldExecute is false', async () => {
+    const orchestrator = new PreviewOrchestrator(
+      { storage: createStorage() } as unknown as OrgManager,
+      createProjectFiles(),
+      createUiService(),
+      logger
+    );
+    const registry = orchestrator.getStepRegistry();
+    registry.clear();
+
+    const skipped = createStep('skip');
+    skipped.shouldExecuteMock.mockResolvedValue(false);
+    const executed = createStep('run');
+    executed.executeMock.mockImplementation(async context => {
+      context.connection = {} as Connection;
+      context.record = { orgId: 'x' } as PreviewOrgRecord;
+      return { success: true };
+    });
+
+    registry.register(skipped);
+    registry.register(executed);
+
+    await orchestrator.setupPreviewOrg();
+
+    expect(skipped.executeMock).not.toHaveBeenCalled();
+    expect(executed.executeMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('stops executing when a step fails', async () => {
+    const orchestrator = new PreviewOrchestrator(
+      { storage: createStorage() } as unknown as OrgManager,
+      createProjectFiles(),
+      createUiService(),
+      logger
+    );
+    const registry = orchestrator.getStepRegistry();
+    registry.clear();
+
+    const s1 = createStep('one');
+    s1.executeMock.mockResolvedValue({ success: false, message: 'failed' });
+    const s2 = createStep('two');
+    registry.register(s1);
+    registry.register(s2);
+
+    const result = await orchestrator.setupPreviewOrg();
+
+    expect(result).toBeUndefined();
+    expect(s1.executeMock).toHaveBeenCalledTimes(1);
+    expect(s2.executeMock).not.toHaveBeenCalled();
+  });
+
+  it('returns undefined when steps complete without setting connection or record', async () => {
+    const orchestrator = new PreviewOrchestrator(
+      { storage: createStorage() } as unknown as OrgManager,
+      createProjectFiles(),
+      createUiService(),
+      logger
+    );
+    const registry = orchestrator.getStepRegistry();
+    registry.clear();
+
+    const noOp = createStep('noop');
+    registry.register(noOp);
+
+    const result = await orchestrator.setupPreviewOrg();
+    expect(result).toBeUndefined();
+  });
+});

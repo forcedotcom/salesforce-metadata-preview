@@ -14,7 +14,7 @@ VS Code extension for previewing Salesforce metadata in a browser-backed org flo
 
 ## Supported Metadata Files
 
-Support comes from `@salesforce/salesforcedx-metadata-preview-plugins` and currently includes:
+Support comes from `@salesforce/metadata-preview-core` and currently includes:
 
 - `*.app-meta.xml`
 - `*.flow-meta.xml`

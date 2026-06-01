@@ -1,119 +1,226 @@
 import * as vscode from 'vscode';
 import { activate, deactivate } from '../src/extension';
-import { previewMetadata } from '../src/commands/previewMetadata';
-import { registerWatcherEvents } from '../src/watchers/watcherHandlers';
-import { PluginManager } from '../src/framework/pluginManager';
-import { OrgManager } from '@salesforce/salesforcedx-preview-org-utils';
-import { Logger } from '@salesforce/salesforcedx-preview-core';
+import { PreviewEngine } from '@salesforce/metadata-preview-core';
 
-const pluginManagerGetPluginsMock = jest.fn();
-const pluginManagerFindPluginForFileMock = jest.fn();
-const previewMetadataMock = previewMetadata as jest.Mock;
-const registerWatcherEventsMock = registerWatcherEvents as jest.Mock;
+const previewMock = jest.fn();
+const findPluginMock = jest.fn();
+const markDirtyMock = jest.fn();
+const deleteAllMock = jest.fn();
 
-jest.mock('../src/commands/previewMetadata', () => ({
-  previewMetadata: jest.fn()
-}));
-
-jest.mock('../src/watchers/watcherHandlers', () => ({
-  registerWatcherEvents: jest.fn()
-}));
-
-jest.mock('../src/ui/VSCodeUIService', () => ({
-  VSCodeUIService: jest.fn().mockImplementation(() => ({
-    showError: jest.fn(),
-    showWarning: jest.fn(),
-    showInfo: jest.fn(),
-    withProgress: jest.fn()
+jest.mock('@salesforce/metadata-preview-core', () => ({
+  PreviewEngine: jest.fn().mockImplementation(() => ({
+    preview: previewMock,
+    findPlugin: findPluginMock,
+    markDirty: markDirtyMock,
+    deleteAll: deleteAllMock
   }))
 }));
 
-jest.mock('../src/framework/pluginManager', () => ({
-  PluginManager: jest.fn().mockImplementation(() => ({
-    getPlugins: pluginManagerGetPluginsMock,
-    findPluginForFile: pluginManagerFindPluginForFileMock
-  }))
+// Stub @salesforce/core so `Org.create()` (called inside getSourceConnection)
+// doesn't try to hit the filesystem during activate.
+jest.mock('@salesforce/core', () => ({
+  Org: { create: jest.fn(async () => ({ getConnection: () => ({}) })) }
 }));
 
-jest.mock('@salesforce/salesforcedx-preview-core', () => ({
-  Logger: class {
-    static initializeOutputChannel = jest.fn();
-    static disposeOutputChannel = jest.fn();
-    info = jest.fn();
-    warn = jest.fn();
-    error = jest.fn();
-  }
+// Stub adapter constructors — their `new` calls inside activate() must not
+// trigger ConfigFile filesystem I/O during tests.
+jest.mock('../src/adapters/vscodePreviewStorage', () => ({
+  VSCodePreviewStorage: jest.fn().mockImplementation(() => ({}))
+}));
+jest.mock('../src/adapters/vscodeProjectFiles', () => ({
+  VSCodeProjectFiles: jest.fn().mockImplementation(() => ({}))
+}));
+jest.mock('../src/adapters/vscodeLogger', () => ({
+  VSCodeLogger: jest.fn().mockImplementation(() => ({}))
+}));
+jest.mock('../src/adapters/vscodeUIService', () => ({
+  VSCodeUIService: jest.fn().mockImplementation(() => ({}))
 }));
 
-jest.mock('@salesforce/salesforcedx-preview-org-utils', () => ({
-  OrgManager: jest.fn()
-}));
+const createContext = () =>
+  ({
+    subscriptions: []
+  }) as any;
 
 describe('extension', () => {
-  const createContext = () =>
-    ({
-      subscriptions: []
-    }) as any;
-
   beforeEach(() => {
     jest.clearAllMocks();
-    pluginManagerGetPluginsMock.mockReturnValue([{ metadata: { name: 'Apex Class' } }]);
-    pluginManagerFindPluginForFileMock.mockReturnValue({ metadata: { name: 'Apex Class' } });
+    findPluginMock.mockReturnValue(undefined);
+    previewMock.mockResolvedValue({ status: 'no-plugin' });
+    markDirtyMock.mockResolvedValue(undefined);
+    deleteAllMock.mockResolvedValue(undefined);
     (vscode.commands.executeCommand as jest.Mock).mockResolvedValue(undefined);
-    (vscode.window.onDidChangeActiveTextEditor as jest.Mock).mockImplementation(
-      (_handler: (editor: unknown) => void) => ({ dispose: jest.fn() })
+    (vscode.window.onDidChangeActiveTextEditor as jest.Mock).mockImplementation(() => ({
+      dispose: jest.fn()
+    }));
+  });
+
+  it('creates an output channel and constructs PreviewEngine on activate', () => {
+    const channel = { appendLine: jest.fn(), show: jest.fn(), dispose: jest.fn() };
+    (vscode.window.createOutputChannel as jest.Mock).mockReturnValue(channel);
+    (vscode.workspace as any).workspaceFolders = undefined;
+    (vscode.window as any).activeTextEditor = undefined;
+
+    const ctx = createContext();
+    activate(ctx);
+
+    expect(vscode.window.createOutputChannel).toHaveBeenCalledWith('Metadata Preview');
+    expect(PreviewEngine).toHaveBeenCalledTimes(1);
+  });
+
+  it('updates the editor-button context key to true when a plugin matches the active file', () => {
+    const channel = { appendLine: jest.fn(), show: jest.fn(), dispose: jest.fn() };
+    (vscode.window.createOutputChannel as jest.Mock).mockReturnValue(channel);
+    (vscode.workspace as any).workspaceFolders = undefined;
+    (vscode.window as any).activeTextEditor = {
+      document: { uri: { fsPath: '/workspace/x.cls' } }
+    };
+    findPluginMock.mockReturnValue({ metadata: { id: 'apex' } });
+
+    activate(createContext());
+
+    expect(vscode.commands.executeCommand).toHaveBeenCalledWith('setContext', 'sf.metadata.previewSupported', true);
+  });
+
+  it('sets context key to false when there is no active editor', () => {
+    const channel = { appendLine: jest.fn(), show: jest.fn(), dispose: jest.fn() };
+    (vscode.window.createOutputChannel as jest.Mock).mockReturnValue(channel);
+    (vscode.workspace as any).workspaceFolders = undefined;
+    (vscode.window as any).activeTextEditor = undefined;
+
+    activate(createContext());
+
+    expect(vscode.commands.executeCommand).toHaveBeenCalledWith('setContext', 'sf.metadata.previewSupported', false);
+  });
+
+  it('registers a workspace file watcher when a workspace folder is open', () => {
+    const channel = { appendLine: jest.fn(), show: jest.fn(), dispose: jest.fn() };
+    const watcher = { onDidChange: jest.fn(), onDidCreate: jest.fn(), onDidDelete: jest.fn(), dispose: jest.fn() };
+    (vscode.window.createOutputChannel as jest.Mock).mockReturnValue(channel);
+    (vscode.workspace.createFileSystemWatcher as jest.Mock).mockReturnValue(watcher);
+    (vscode.workspace as any).workspaceFolders = [{ uri: { fsPath: '/workspace' } }];
+
+    activate(createContext());
+
+    expect(vscode.workspace.createFileSystemWatcher).toHaveBeenCalled();
+    expect(watcher.onDidChange).toHaveBeenCalled();
+    expect(watcher.onDidCreate).toHaveBeenCalled();
+    expect(watcher.onDidDelete).toHaveBeenCalled();
+  });
+
+  it('skips the watcher when no workspace folder is open', () => {
+    const channel = { appendLine: jest.fn(), show: jest.fn(), dispose: jest.fn() };
+    (vscode.window.createOutputChannel as jest.Mock).mockReturnValue(channel);
+    (vscode.workspace as any).workspaceFolders = undefined;
+
+    activate(createContext());
+
+    expect(vscode.workspace.createFileSystemWatcher).not.toHaveBeenCalled();
+  });
+
+  it('disposes the output channel on deactivate', () => {
+    const channel = { appendLine: jest.fn(), show: jest.fn(), dispose: jest.fn() };
+    (vscode.window.createOutputChannel as jest.Mock).mockReturnValue(channel);
+    (vscode.workspace as any).workspaceFolders = undefined;
+
+    activate(createContext());
+    deactivate();
+
+    expect(channel.dispose).toHaveBeenCalledTimes(1);
+  });
+
+  it('preview command opens simpleBrowser when engine returns a frontdoor URL', async () => {
+    const channel = { appendLine: jest.fn(), show: jest.fn(), dispose: jest.fn() };
+    (vscode.window.createOutputChannel as jest.Mock).mockReturnValue(channel);
+    (vscode.workspace as any).workspaceFolders = undefined;
+    (vscode.window as any).activeTextEditor = {
+      document: { uri: { fsPath: '/workspace/x.cls' } }
+    };
+
+    let registered: ((uri?: vscode.Uri) => Promise<void>) | undefined;
+    (vscode.commands.registerCommand as jest.Mock).mockImplementation((_: string, handler: any) => {
+      registered = handler;
+      return { dispose: jest.fn() };
+    });
+
+    previewMock.mockResolvedValue({
+      status: 'ok',
+      frontdoorUrl: 'https://x.salesforce.com/secur/frontdoor.jsp'
+    });
+
+    activate(createContext());
+    await registered?.();
+
+    expect(previewMock).toHaveBeenCalledWith({ filePath: '/workspace/x.cls' });
+    expect(vscode.commands.executeCommand).toHaveBeenCalledWith(
+      'simpleBrowser.show',
+      'https://x.salesforce.com/secur/frontdoor.jsp'
     );
   });
 
-  it('activates extension and wires command, context updates, and watchers', () => {
-    const outputChannel = { appendLine: jest.fn(), show: jest.fn(), dispose: jest.fn() };
-    const watcher = { dispose: jest.fn() };
-    const commandDisposable = { dispose: jest.fn() };
-    const workspaceFolder = { uri: { fsPath: '/workspace/root' } };
-    const activeEditor = {
-      document: { uri: { fsPath: '/workspace/root/force-app/main/default/classes/MyClass.cls' } }
+  it('preview command does not open simpleBrowser when engine returns no-plugin', async () => {
+    const channel = { appendLine: jest.fn(), show: jest.fn(), dispose: jest.fn() };
+    (vscode.window.createOutputChannel as jest.Mock).mockReturnValue(channel);
+    (vscode.workspace as any).workspaceFolders = undefined;
+    (vscode.window as any).activeTextEditor = {
+      document: { uri: { fsPath: '/workspace/x.cls' } }
     };
-    (vscode.window.createOutputChannel as jest.Mock).mockReturnValue(outputChannel);
-    (vscode.workspace.createFileSystemWatcher as jest.Mock).mockReturnValue(watcher);
-    (vscode.workspace as any).workspaceFolders = [workspaceFolder];
-    (vscode.window as any).activeTextEditor = activeEditor;
-    previewMetadataMock.mockReturnValue(commandDisposable);
-    (OrgManager as jest.Mock).mockImplementation(() => ({ markPreviewOrgDirty: jest.fn() }));
 
-    const context = createContext();
-    activate(context);
+    let registered: ((uri?: vscode.Uri) => Promise<void>) | undefined;
+    (vscode.commands.registerCommand as jest.Mock).mockImplementation((_: string, handler: any) => {
+      registered = handler;
+      return { dispose: jest.fn() };
+    });
 
-    expect(vscode.window.createOutputChannel).toHaveBeenCalledWith('Metadata Preview');
-    expect((Logger as any).initializeOutputChannel).toHaveBeenCalledWith(outputChannel);
-    expect(PluginManager).toHaveBeenCalledTimes(1);
-    expect(vscode.commands.executeCommand).toHaveBeenCalledWith('setContext', 'sf.metadata.previewSupported', true);
-    expect(vscode.workspace.createFileSystemWatcher).toHaveBeenCalledTimes(1);
-    expect(registerWatcherEventsMock).toHaveBeenCalledWith(watcher, expect.any(Object));
-    expect(previewMetadataMock).toHaveBeenCalledWith(expect.any(Object), expect.any(Object), expect.any(Object));
-    expect(context.subscriptions).toHaveLength(3);
-    expect(context.subscriptions).toContain(watcher);
-    expect(context.subscriptions).toContain(commandDisposable);
+    previewMock.mockResolvedValue({ status: 'no-plugin' });
+
+    activate(createContext());
+    await registered?.();
+
+    expect(previewMock).toHaveBeenCalledWith({ filePath: '/workspace/x.cls' });
+    // simpleBrowser.show must NOT be called for non-ok results.
+    expect(vscode.commands.executeCommand).not.toHaveBeenCalledWith('simpleBrowser.show', expect.anything());
   });
 
-  it('sets preview context to false and skips watcher without workspace folder', () => {
-    const outputChannel = { appendLine: jest.fn(), show: jest.fn(), dispose: jest.fn() };
-    const commandDisposable = { dispose: jest.fn() };
-    (vscode.window.createOutputChannel as jest.Mock).mockReturnValue(outputChannel);
+  it('preview command does not open simpleBrowser when engine returns failed', async () => {
+    const channel = { appendLine: jest.fn(), show: jest.fn(), dispose: jest.fn() };
+    (vscode.window.createOutputChannel as jest.Mock).mockReturnValue(channel);
+    (vscode.workspace as any).workspaceFolders = undefined;
+    (vscode.window as any).activeTextEditor = {
+      document: { uri: { fsPath: '/workspace/x.cls' } }
+    };
+
+    let registered: ((uri?: vscode.Uri) => Promise<void>) | undefined;
+    (vscode.commands.registerCommand as jest.Mock).mockImplementation((_: string, handler: any) => {
+      registered = handler;
+      return { dispose: jest.fn() };
+    });
+
+    previewMock.mockResolvedValue({ status: 'failed', reason: 'org-setup-failed' });
+
+    activate(createContext());
+    await registered?.();
+
+    expect(previewMock).toHaveBeenCalledWith({ filePath: '/workspace/x.cls' });
+    expect(vscode.commands.executeCommand).not.toHaveBeenCalledWith('simpleBrowser.show', expect.anything());
+  });
+
+  it('preview command shows error when no file is selected', async () => {
+    const channel = { appendLine: jest.fn(), show: jest.fn(), dispose: jest.fn() };
+    (vscode.window.createOutputChannel as jest.Mock).mockReturnValue(channel);
     (vscode.workspace as any).workspaceFolders = undefined;
     (vscode.window as any).activeTextEditor = undefined;
-    previewMetadataMock.mockReturnValue(commandDisposable);
-    (OrgManager as jest.Mock).mockImplementation(() => ({ markPreviewOrgDirty: jest.fn() }));
 
-    const context = createContext();
-    activate(context);
+    let registered: ((uri?: vscode.Uri) => Promise<void>) | undefined;
+    (vscode.commands.registerCommand as jest.Mock).mockImplementation((_: string, handler: any) => {
+      registered = handler;
+      return { dispose: jest.fn() };
+    });
 
-    expect(vscode.commands.executeCommand).toHaveBeenCalledWith('setContext', 'sf.metadata.previewSupported', false);
-    expect(vscode.workspace.createFileSystemWatcher).not.toHaveBeenCalled();
-    expect(registerWatcherEventsMock).not.toHaveBeenCalled();
-  });
+    activate(createContext());
+    await registered?.();
 
-  it('disposes the logger output channel on deactivate', () => {
-    deactivate();
-    expect((Logger as any).disposeOutputChannel).toHaveBeenCalledTimes(1);
+    expect(previewMock).not.toHaveBeenCalled();
+    expect(vscode.window.showErrorMessage).toHaveBeenCalledWith('No file selected for preview');
   });
 });

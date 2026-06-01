@@ -1,0 +1,156 @@
+import { Connection } from '@salesforce/core';
+import { IUIService } from '../../../../src/sdk/uiService';
+import { IPreviewStorage, PreviewOrgRecord } from '../../../../src/sdk/previewStorage';
+import { IProjectFiles } from '../../../../src/sdk/projectFiles';
+import { AssignPermissionsStep } from '../../../../src/runtime/orchestrator/steps/assignPermissions/assignPermissionsStep';
+import { SetupContext } from '../../../../src/runtime/orchestrator/contracts/setupContext';
+import { assignPermset } from '../../../../src/runtime/orchestrator/steps/assignPermissions/assignPermset';
+import { createStubLogger } from '../../../helpers/loggerTestUtils';
+
+jest.mock('../../../../src/runtime/orchestrator/steps/assignPermissions/assignPermset', () => ({
+  assignPermset: jest.fn()
+}));
+
+describe('AssignPermissionsStep', () => {
+  const mockAssignPermset = assignPermset as jest.MockedFunction<typeof assignPermset>;
+
+  const createUiService = (): IUIService => ({
+    showError: jest.fn(),
+    showWarning: jest.fn(),
+    showInfo: jest.fn(),
+    withProgress: jest.fn(
+      async <T>(_title: string, cb: () => Promise<T>): Promise<T> => cb()
+    ) as unknown as IUIService['withProgress']
+  });
+
+  const createStorage = (): IPreviewStorage & { saveMock: jest.Mock } => {
+    const saveMock = jest.fn(async () => undefined);
+    return {
+      list: jest.fn(async () => []),
+      get: jest.fn(async () => undefined),
+      save: saveMock,
+      delete: jest.fn(async () => undefined),
+      saveMock
+    };
+  };
+
+  const createProjectFiles = (permsets: string[] = []): IProjectFiles & { listPermissionSetsMock: jest.Mock } => {
+    const listPermissionSetsMock = jest.fn(async () => permsets);
+    return {
+      getSourcePaths: jest.fn(async () => ({ fsPaths: ['/tmp/project'] })),
+      listPermissionSets: listPermissionSetsMock,
+      listPermissionSetsMock
+    };
+  };
+
+  const baseRecord = (overrides: Partial<PreviewOrgRecord> = {}): PreviewOrgRecord => ({
+    orgId: '00Dxx0000000001AAA',
+    username: 'preview@example.com',
+    accessToken: 'token',
+    instanceUrl: 'https://example.my.salesforce.com',
+    ...overrides
+  });
+
+  const createContext = (
+    permsets: string[] = [],
+    recordOverrides: Partial<PreviewOrgRecord> = {}
+  ): SetupContext & {
+    storage: ReturnType<typeof createStorage>;
+    projectFiles: ReturnType<typeof createProjectFiles>;
+  } => ({
+    assignPermsets: true,
+    uiService: createUiService(),
+    logger: createStubLogger(),
+    storage: createStorage(),
+    projectFiles: createProjectFiles(permsets),
+    results: new Map(),
+    connection: {} as Connection,
+    record: baseRecord(recordOverrides)
+  });
+
+  beforeEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  it('shouldExecute requires connection, record, and assignPermsets', async () => {
+    const step = new AssignPermissionsStep();
+    const context = createContext();
+    expect(await step.shouldExecute(context)).toBe(true);
+    context.assignPermsets = false;
+    expect(await step.shouldExecute(context)).toBe(false);
+    context.assignPermsets = true;
+    context.connection = undefined;
+    expect(await step.shouldExecute(context)).toBe(false);
+    context.connection = {} as Connection;
+    context.record = undefined;
+    expect(await step.shouldExecute(context)).toBe(false);
+  });
+
+  it('returns success no-op when no permission sets are found', async () => {
+    const step = new AssignPermissionsStep();
+    const context = createContext([]);
+
+    const result = await step.execute(context);
+
+    expect(result.success).toBe(true);
+    expect(result.message).toBe('No permission sets to assign');
+    expect(mockAssignPermset).not.toHaveBeenCalled();
+  });
+
+  it('filters by allowlist and denylist before assignment', async () => {
+    const step = new AssignPermissionsStep();
+    const context = createContext(['Admin', 'Viewer', 'Other']);
+    context.stepConfigs = {
+      assignPermissions: {
+        allowedPermsets: ['Admin', 'Viewer'],
+        excludedPermsets: ['Viewer']
+      }
+    } as any;
+
+    const result = await step.execute(context);
+
+    expect(result.success).toBe(true);
+    expect(mockAssignPermset).toHaveBeenCalledWith(context.connection, ['Admin'], context.logger);
+  });
+
+  it('persists isPermsetAssignmentDone via storage on success', async () => {
+    const step = new AssignPermissionsStep();
+    const context = createContext(['Admin']);
+
+    const result = await step.execute(context);
+
+    expect(result.success).toBe(true);
+    expect(context.storage.saveMock).toHaveBeenCalledWith(
+      expect.objectContaining({ orgId: '00Dxx0000000001AAA', isPermsetAssignmentDone: true })
+    );
+    expect(context.record?.isPermsetAssignmentDone).toBe(true);
+  });
+
+  it('skips execution when permission sets already assigned', async () => {
+    const step = new AssignPermissionsStep();
+    const context = createContext([], { isPermsetAssignmentDone: true });
+
+    const shouldExecute = await step.shouldExecute(context);
+
+    expect(shouldExecute).toBe(false);
+  });
+
+  it('proceeds with assignment when isPermsetAssignmentDone is false/undefined', async () => {
+    const step = new AssignPermissionsStep();
+    const context = createContext(['Admin'], { isPermsetAssignmentDone: false });
+
+    const shouldExecute = await step.shouldExecute(context);
+
+    expect(shouldExecute).toBe(true);
+  });
+
+  it('reads permission set names from projectFiles.listPermissionSets', async () => {
+    const step = new AssignPermissionsStep();
+    const context = createContext(['One', 'Two']);
+
+    await step.execute(context);
+
+    expect(context.projectFiles.listPermissionSetsMock).toHaveBeenCalled();
+    expect(mockAssignPermset).toHaveBeenCalledWith(context.connection, ['One', 'Two'], context.logger);
+  });
+});

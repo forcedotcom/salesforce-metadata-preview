@@ -49,9 +49,8 @@
     "package": "npm run compile && npm run bundle:extension && node package-vsix.js"
   },
   "dependencies": {
-    "@salesforce/salesforcedx-metadata-preview-plugins": "file:../salesforcedx-metadata-preview-plugins",
-    "@salesforce/salesforcedx-preview-core": "file:../salesforcedx-preview-core",
-    "@salesforce/salesforcedx-preview-org-utils": "file:../salesforcedx-preview-org-utils"
+    "@salesforce/core": "^8.26.0",
+    "@salesforce/metadata-preview-core": "file:../metadata-preview-core"
   },
   "devDependencies": {
     "@types/node": ">=18.0.0",
