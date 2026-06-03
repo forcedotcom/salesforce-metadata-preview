@@ -57,3 +57,29 @@ export function convertTo18CharId(id: string): string {
 
   return id + suffix;
 }
+
+/**
+ * Converts an 18-character Salesforce ID to its 15-character form by dropping
+ * the 3-character case-insensitive checksum suffix. A 15-character ID is
+ * returned unchanged.
+ *
+ * The `PreviewOrgInfo` Tooling API requires the 15-character form for its
+ * `SourceOrg` and `User` fields; the 18-character form is rejected with a
+ * misleading `FIELD_INTEGRITY_EXCEPTION: "Cannot create a preview org for a
+ * different organization or user"`.
+ *
+ * @param id - Salesforce ID (15 or 18 characters)
+ * @returns 15-character Salesforce ID
+ * @throws Error if ID is not 15 or 18 characters
+ */
+export function convertTo15CharId(id: string): string {
+  if (id.length === 15) {
+    return id;
+  }
+
+  if (id.length !== 18) {
+    throw new Error(`Invalid Salesforce ID length: ${id.length}. Expected 15 or 18 characters.`);
+  }
+
+  return id.substring(0, 15);
+}

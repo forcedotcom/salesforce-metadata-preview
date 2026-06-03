@@ -6,6 +6,7 @@ import { Global, ConfigFile } from '@salesforce/core';
 export type PreviewOrgFields = {
   orgId: string;
   username: string;
+  recordId?: string;
   loginUrl?: string;
   userId?: string;
 

@@ -5,6 +5,7 @@ import { IProjectFiles } from '../../../../src/sdk/projectFiles';
 import { GetOrCreateOrgStep } from '../../../../src/runtime/orchestrator/steps/getOrCreateOrg/getOrCreateOrgStep';
 import { SetupContext } from '../../../../src/runtime/orchestrator/contracts/setupContext';
 import { OrgManager } from '../../../../src/runtime/orgManager/orgManager';
+import { PreviewOrgTemporarilyUnavailableError, PreviewOrgIneligibleError } from '../../../../src/sdk/previewOrgErrors';
 import { createStubLogger } from '../../../helpers/loggerTestUtils';
 
 const createUiService = (): IUIService => ({
@@ -83,5 +84,80 @@ describe('GetOrCreateOrgStep', () => {
     expect(result.success).toBe(false);
     expect(result.message).toBe('No org selected for preview');
     expect(context.uiService.showError).toHaveBeenCalledWith('No org selected for preview');
+  });
+
+  describe('retry behavior', () => {
+    beforeEach(() => {
+      jest.useFakeTimers();
+    });
+    afterEach(() => {
+      jest.useRealTimers();
+      jest.restoreAllMocks();
+    });
+
+    it('retries once on TEMPORARILY_UNAVAILABLE then succeeds (skipping the 60s delay)', async () => {
+      const connection = {} as Connection;
+      const record = {
+        orgId: 'orgX',
+        username: 'u',
+        recordId: 'r',
+        accessToken: 't',
+        instanceUrl: 'i'
+      } as PreviewOrgRecord;
+      const getOrCreatePreviewOrg = jest
+        .fn()
+        .mockRejectedValueOnce(new PreviewOrgTemporarilyUnavailableError('busy'))
+        .mockResolvedValueOnce({ connection, record });
+      const orgManager = { getOrCreatePreviewOrg } as unknown as OrgManager;
+      const step = new GetOrCreateOrgStep(orgManager);
+      const context = createContext();
+
+      const execution = step.execute(context);
+      await jest.runAllTimersAsync();
+      const result = await execution;
+
+      expect(result.success).toBe(true);
+      expect(getOrCreatePreviewOrg).toHaveBeenCalledTimes(2);
+      expect(context.connection).toBe(connection);
+    });
+
+    it('does NOT retry on ineligible error — fails after one attempt with a clean UI message', async () => {
+      const serverMsg = 'Preview functionality is only available for Hyperforce sandboxes';
+      const getOrCreatePreviewOrg = jest.fn().mockRejectedValue(new PreviewOrgIneligibleError(serverMsg));
+      const orgManager = { getOrCreatePreviewOrg } as unknown as OrgManager;
+      const step = new GetOrCreateOrgStep(orgManager);
+      const context = createContext();
+
+      const execution = step.execute(context);
+      await jest.runAllTimersAsync();
+      const result = await execution;
+
+      expect(result.success).toBe(false);
+      // Only ONE attempt — ineligibility is non-retryable.
+      expect(getOrCreatePreviewOrg).toHaveBeenCalledTimes(1);
+      // The server message is surfaced verbatim (via the base handler), no JSON dump.
+      expect((context.uiService.showError as jest.Mock).mock.calls[0][0]).toContain(serverMsg);
+    });
+
+    it('fails after maxRetries+1 attempts when persistently unavailable, with a friendly message', async () => {
+      const getOrCreatePreviewOrg = jest
+        .fn()
+        .mockRejectedValue(new PreviewOrgTemporarilyUnavailableError('still busy'));
+      const orgManager = { getOrCreatePreviewOrg } as unknown as OrgManager;
+      const step = new GetOrCreateOrgStep(orgManager);
+      const context = createContext();
+
+      const execution = step.execute(context);
+      await jest.runAllTimersAsync();
+      const result = await execution;
+
+      expect(result.success).toBe(false);
+      // maxRetries=1 → 1 initial + 1 retry = 2 attempts.
+      expect(getOrCreatePreviewOrg).toHaveBeenCalledTimes(2);
+      // Friendlier phrasing replaces the raw transient message.
+      expect((context.uiService.showError as jest.Mock).mock.calls[0][0]).toContain(
+        'Preview is temporarily unavailable, please try again in a few minutes'
+      );
+    });
   });
 });

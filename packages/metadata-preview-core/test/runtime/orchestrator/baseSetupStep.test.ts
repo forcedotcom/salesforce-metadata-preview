@@ -11,6 +11,8 @@ class TestStep extends BaseSetupStep {
   doExecuteMock = jest.fn<Promise<SetupStepResult>, [SetupContext]>();
   beforeExecuteMock = jest.fn<Promise<void>, [SetupContext]>();
   afterExecuteMock = jest.fn<Promise<void>, [SetupContext, SetupStepResult]>();
+  /** Test hook to control retryability; mirrors a subclass override. */
+  isRetryableMock = jest.fn<boolean, [unknown]>(() => false);
 
   constructor(config?: BaseStepConfig) {
     super('TestStep', config);
@@ -18,6 +20,10 @@ class TestStep extends BaseSetupStep {
 
   shouldExecute(): boolean {
     return true;
+  }
+
+  protected isRetryable(error: unknown): boolean {
+    return this.isRetryableMock(error);
   }
 
   protected async doExecute(context: SetupContext): Promise<SetupStepResult> {
@@ -111,8 +117,9 @@ describe('BaseSetupStep', () => {
     expect(step.afterExecuteMock).toHaveBeenCalledWith(context, { success: true, message: 'ok' });
   });
 
-  it('retries according to maxRetries', async () => {
+  it('retries according to maxRetries when the error is retryable', async () => {
     const step = new TestStep({ maxRetries: 2, timeout: 0 });
+    step.isRetryableMock.mockReturnValue(true);
     const context = createContext();
     const error = new Error('transient');
 
@@ -127,6 +134,75 @@ describe('BaseSetupStep', () => {
 
     expect(result.success).toBe(true);
     expect(step.doExecuteMock).toHaveBeenCalledTimes(3);
+  });
+
+  it('throws the retryable error after exhausting maxRetries', async () => {
+    const step = new TestStep({ maxRetries: 1, timeout: 0 });
+    step.isRetryableMock.mockReturnValue(true);
+    const context = createContext();
+    const error = new Error('still transient');
+    step.doExecuteMock.mockRejectedValue(error);
+
+    const execution = step.execute(context);
+    await jest.runAllTimersAsync();
+    const result = await execution;
+
+    // maxRetries=1 → 1 initial attempt + 1 retry = 2 calls, then fail.
+    expect(result.success).toBe(false);
+    expect(step.doExecuteMock).toHaveBeenCalledTimes(2);
+    expect(result.message).toBe('still transient');
+  });
+
+  it('fails fast on a non-retryable error without consuming retry attempts', async () => {
+    const step = new TestStep({ maxRetries: 3, timeout: 0 });
+    step.isRetryableMock.mockReturnValue(false);
+    const context = createContext();
+    const error = new Error('eligibility');
+    step.doExecuteMock.mockRejectedValue(error);
+
+    const execution = step.execute(context);
+    await jest.runAllTimersAsync();
+    const result = await execution;
+
+    // Non-retryable → only the initial attempt runs even though maxRetries=3.
+    expect(result.success).toBe(false);
+    expect(step.doExecuteMock).toHaveBeenCalledTimes(1);
+    expect(result.message).toBe('eligibility');
+  });
+
+  it('default isRetryable is false so a plain failure does not retry', async () => {
+    // TestStep.isRetryableMock defaults to false (mirrors BaseSetupStep default).
+    const step = new TestStep({ maxRetries: 2, timeout: 0 });
+    const context = createContext();
+    step.doExecuteMock.mockRejectedValue(new Error('boom'));
+
+    const execution = step.execute(context);
+    await jest.runAllTimersAsync();
+    const result = await execution;
+
+    expect(result.success).toBe(false);
+    expect(step.doExecuteMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('uses retryDelayMs as the backoff base, capped by maxRetryDelayMs', async () => {
+    const setTimeoutSpy = jest.spyOn(global, 'setTimeout');
+    const step = new TestStep({ maxRetries: 2, timeout: 0, retryDelayMs: 60000, maxRetryDelayMs: 60000 });
+    step.isRetryableMock.mockReturnValue(true);
+    const context = createContext();
+    step.doExecuteMock
+      .mockRejectedValueOnce(new Error('t'))
+      .mockRejectedValueOnce(new Error('t'))
+      .mockResolvedValue({ success: true, message: 'ok' });
+
+    const execution = step.execute(context);
+    await jest.runAllTimersAsync();
+    await execution;
+
+    // attempt 1 delay = 60000 * 2^0 = 60000; attempt 2 delay = 60000 * 2^1 = 120000 capped to 60000.
+    const delays = setTimeoutSpy.mock.calls.map(c => c[1]);
+    expect(delays).toContain(60000);
+    // No delay should exceed the configured cap.
+    expect(delays.every(d => (d ?? 0) <= 60000)).toBe(true);
   });
 
   it('returns failure result on unhandled error and shows UI error', async () => {

@@ -42,6 +42,7 @@ describe('DeployMetadataStep', () => {
   const baseRecord = (overrides: Partial<PreviewOrgRecord> = {}): PreviewOrgRecord => ({
     orgId: '00Dxx0000000001AAA',
     username: 'preview@example.com',
+    recordId: 'a00xx0000000001AAA',
     accessToken: 'token',
     instanceUrl: 'https://example.my.salesforce.com',
     ...overrides

@@ -28,6 +28,7 @@ describe('VSCodePreviewStorage', () => {
       exists: jest.fn(async () => true),
       get: jest.fn((key: string) => {
         const map: Record<string, any> = {
+          recordId: 'a00xx0000000001AAA',
           loginUrl: 'https://example.my.salesforce.com',
           userId: '005xx000',
           sourceOrgId: '00Dsrc000000000AAA',
@@ -46,12 +47,39 @@ describe('VSCodePreviewStorage', () => {
     expect(result[0]).toMatchObject({
       orgId: '00Dprv000000000AAA',
       username: 'preview@example.com',
+      recordId: 'a00xx0000000001AAA',
       accessToken: 'token-123',
       instanceUrl: 'https://example.my.salesforce.com',
       sourceOrgId: '00Dsrc000000000AAA',
       isDeploymentDone: true,
       isPermsetAssignmentDone: false
     });
+  });
+
+  it('list() skips legacy preview orgs whose PreviewOrgConfig lacks a recordId', async () => {
+    jest.spyOn(ConfigAggregator, 'clearInstance').mockResolvedValue(undefined as any);
+    jest.spyOn(StateAggregator, 'getInstance').mockResolvedValue({
+      orgs: {
+        readAll: jest.fn(async () => [{ username: 'preview@example.com', isPreview: true }])
+      }
+    } as any);
+    jest.spyOn(AuthInfo, 'create').mockResolvedValue({
+      getFields: jest.fn(() => ({
+        orgId: '00Dprv000000000AAA',
+        accessToken: 'token-123',
+        instanceUrl: 'https://example.my.salesforce.com'
+      }))
+    } as any);
+    jest.spyOn(PreviewOrgConfig, 'create').mockResolvedValue({
+      exists: jest.fn(async () => true),
+      // Legacy on-disk record predates `recordId` — get('recordId') is undefined.
+      get: jest.fn(() => undefined)
+    } as any);
+
+    const storage = new VSCodePreviewStorage();
+    const result = await storage.list();
+
+    expect(result).toEqual([]);
   });
 
   it('list() skips preview orgs whose AuthInfo lacks an orgId', async () => {
@@ -118,6 +146,7 @@ describe('VSCodePreviewStorage', () => {
     await storage.save({
       orgId: '00Dprv000000000AAA',
       username: 'preview@example.com',
+      recordId: 'a00xx0000000001AAA',
       accessToken: 'tok',
       instanceUrl: 'https://example.my.salesforce.com',
       loginUrl: 'https://example.my.salesforce.com',
@@ -130,9 +159,76 @@ describe('VSCodePreviewStorage', () => {
     expect(orgsUpdate).toHaveBeenCalledWith('preview@example.com', expect.objectContaining({ isPreview: true }));
     expect(orgsWrite).toHaveBeenCalledWith('preview@example.com');
     expect(configSet).toHaveBeenCalledWith('orgId', '00Dprv000000000AAA');
+    expect(configSet).toHaveBeenCalledWith('recordId', 'a00xx0000000001AAA');
     expect(configSet).toHaveBeenCalledWith('sourceOrgId', '00Dsrc000000000AAA');
     expect(configSet).toHaveBeenCalledWith('isDeploymentDone', false);
     expect(configWrite).toHaveBeenCalled();
+  });
+
+  it('save() recovers from AuthInfoOverwriteError by loading existing auth and saving the fresh token', async () => {
+    // Every save after the first hits an existing auth file, so
+    // AuthInfo.create({ accessTokenOptions }) throws AuthInfoOverwriteError.
+    // save() must recover (load by username + save the fresh token) rather than
+    // letting the throw bubble — otherwise markPreviewOrgDirty / afterExecute
+    // silently fail and isDeploymentDone is never updated.
+    const overwriteErr = Object.assign(new Error('overwrite'), { name: 'AuthInfoOverwriteError' });
+    const authSave = jest.fn(async () => undefined);
+    const authCreate = jest
+      .spyOn(AuthInfo, 'create')
+      .mockRejectedValueOnce(overwriteErr)
+      .mockResolvedValueOnce({ save: authSave } as any);
+
+    jest.spyOn(StateAggregator, 'getInstance').mockResolvedValue({
+      orgs: { update: jest.fn(), write: jest.fn(async () => undefined) }
+    } as any);
+    jest.spyOn(PreviewOrgConfig, 'create').mockResolvedValue({
+      set: jest.fn(),
+      write: jest.fn(async () => undefined)
+    } as any);
+
+    const storage = new VSCodePreviewStorage();
+    await expect(
+      storage.save({
+        orgId: '00Dprv000000000AAA',
+        username: 'preview@example.com',
+        recordId: 'a00xx0000000001AAA',
+        accessToken: 'fresh-tok',
+        instanceUrl: 'https://example.my.salesforce.com',
+        sourceOrgId: '00Dsrc000000000AAA',
+        isDeploymentDone: false
+      })
+    ).resolves.toBeUndefined();
+
+    // First attempt used the fresh-token path; recovery loaded by username and
+    // wrote the fresh token through to the existing auth record.
+    expect(authCreate).toHaveBeenNthCalledWith(
+      1,
+      expect.objectContaining({
+        accessTokenOptions: expect.objectContaining({ accessToken: 'fresh-tok' })
+      })
+    );
+    expect(authCreate).toHaveBeenNthCalledWith(2, { username: 'preview@example.com' });
+    expect(authSave).toHaveBeenCalledWith(
+      expect.objectContaining({
+        accessToken: 'fresh-tok',
+        instanceUrl: 'https://example.my.salesforce.com'
+      })
+    );
+  });
+
+  it('save() rethrows non-overwrite AuthInfo errors', async () => {
+    jest.spyOn(AuthInfo, 'create').mockRejectedValue(new Error('disk full'));
+
+    const storage = new VSCodePreviewStorage();
+    await expect(
+      storage.save({
+        orgId: '00Dprv000000000AAA',
+        username: 'preview@example.com',
+        recordId: 'a00xx0000000001AAA',
+        accessToken: 'tok',
+        instanceUrl: 'https://example.my.salesforce.com'
+      })
+    ).rejects.toThrow('disk full');
   });
 
   it('delete() removes auth and unlinks the per-org config', async () => {
@@ -153,7 +249,7 @@ describe('VSCodePreviewStorage', () => {
     const unlinkMock = jest.fn(async () => undefined);
     jest.spyOn(PreviewOrgConfig, 'create').mockResolvedValue({
       exists: jest.fn(async () => true),
-      get: jest.fn(() => undefined),
+      get: jest.fn((key: string) => (key === 'recordId' ? 'a00xx0000000001AAA' : undefined)),
       unlink: unlinkMock
     } as any);
 
@@ -195,11 +291,12 @@ describe('VSCodePreviewStorage', () => {
     } as any);
     jest.spyOn(PreviewOrgConfig, 'create').mockResolvedValue({
       exists: jest.fn(async () => true),
-      get: jest.fn(() => undefined)
+      get: jest.fn((key: string) => (key === 'recordId' ? 'a00xx0000000001AAA' : undefined))
     } as any);
 
     const storage = new VSCodePreviewStorage();
     const record = await storage.get('00Dprv000000000AAA');
     expect(record?.orgId).toBe('00Dprv000000000AAA');
+    expect(record?.recordId).toBe('a00xx0000000001AAA');
   });
 });

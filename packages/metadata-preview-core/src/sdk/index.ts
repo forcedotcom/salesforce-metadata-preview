@@ -11,6 +11,7 @@ export * from './pluginMetadata';
 export * from './previewPlugin';
 export * from './orgContext';
 export * from './salesforceError';
+export * from './previewOrgErrors';
 export * from './logger';
 export * from './uiService';
 export * from './previewStorage';

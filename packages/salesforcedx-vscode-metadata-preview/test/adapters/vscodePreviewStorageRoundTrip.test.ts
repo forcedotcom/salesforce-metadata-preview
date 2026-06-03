@@ -29,6 +29,7 @@ describe('VSCodePreviewStorage round-trip', () => {
   type ConfigFile = {
     orgId: string;
     username?: string;
+    recordId?: string;
     loginUrl?: string;
     userId?: string;
     sourceOrgId?: string;
@@ -148,6 +149,7 @@ describe('VSCodePreviewStorage round-trip', () => {
   const fullRecord = (overrides: Partial<PreviewOrgRecord> = {}): PreviewOrgRecord => ({
     orgId: '00Dprv000000001AAA',
     username: 'preview@example.com',
+    recordId: 'a00xx0000000001AAA',
     accessToken: 'access-token-abc',
     instanceUrl: 'https://example.my.salesforce.com',
     loginUrl: 'https://login.salesforce.com',
@@ -183,6 +185,7 @@ describe('VSCodePreviewStorage round-trip', () => {
     expect(list[0]).toMatchObject({
       orgId: record.orgId,
       username: record.username,
+      recordId: record.recordId,
       accessToken: record.accessToken,
       instanceUrl: record.instanceUrl,
       loginUrl: record.loginUrl,
@@ -208,6 +211,7 @@ describe('VSCodePreviewStorage round-trip', () => {
     expect(got).toMatchObject({
       orgId: record.orgId,
       username: record.username,
+      recordId: record.recordId,
       accessToken: record.accessToken,
       instanceUrl: record.instanceUrl,
       loginUrl: record.loginUrl,
@@ -282,6 +286,7 @@ describe('VSCodePreviewStorage round-trip', () => {
     const minimal: PreviewOrgRecord = {
       orgId: '00Dmin000000001AAA',
       username: 'minimal@example.com',
+      recordId: 'a00min00000001AAA',
       accessToken: 'tok',
       instanceUrl: 'https://min.my.salesforce.com'
     };
@@ -293,6 +298,7 @@ describe('VSCodePreviewStorage round-trip', () => {
     expect(got).toMatchObject({
       orgId: minimal.orgId,
       username: minimal.username,
+      recordId: minimal.recordId,
       accessToken: minimal.accessToken,
       instanceUrl: minimal.instanceUrl
     });
@@ -302,5 +308,23 @@ describe('VSCodePreviewStorage round-trip', () => {
     expect(got?.sourceOrgId).toBeUndefined();
     expect(got?.isDeploymentDone).toBeUndefined();
     expect(got?.isPermsetAssignmentDone).toBeUndefined();
+  });
+
+  it('skips a legacy record whose config file has no recordId (so it gets recreated)', async () => {
+    const storage = new VSCodePreviewStorage();
+    const record = fullRecord({ orgId: '00Dlegacy0000001AAA', username: 'legacy@example.com' });
+
+    // Write through save() normally so auth + tag + config land...
+    await storage.save(record);
+    seedAuthOrgId(record);
+
+    // ...then strip recordId from the on-disk config to simulate a record
+    // persisted before refresh-on-fetch shipped.
+    const config = configFiles.get(record.orgId);
+    if (config) delete config.recordId;
+
+    // list() and get() must skip it (treated as absent) so the org is recreated.
+    expect(await storage.list()).toHaveLength(0);
+    expect(await storage.get(record.orgId)).toBeUndefined();
   });
 });

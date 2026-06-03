@@ -42,15 +42,33 @@ export class VSCodePreviewStorage implements IPreviewStorage {
   }
 
   async save(record: PreviewOrgRecord): Promise<void> {
-    // 1. Persist credentials via AuthInfo.
-    const auth = await AuthInfo.create({
-      username: record.username,
-      accessTokenOptions: {
-        accessToken: record.accessToken,
-        instanceUrl: record.instanceUrl
+    // 1. Persist credentials via AuthInfo. `AuthInfo.create({ accessTokenOptions })`
+    //    throws AuthInfoOverwriteError when an auth file for the username already
+    //    exists on disk — which is the case for every save after the first
+    //    (e.g. markPreviewOrgDirty on a file edit, or afterExecute persisting
+    //    isDeploymentDone). Recover by loading the existing auth and updating it
+    //    in place with the supplied token, so the freshest token wins and the
+    //    update still succeeds instead of being swallowed as a warning.
+    try {
+      const auth = await AuthInfo.create({
+        username: record.username,
+        accessTokenOptions: {
+          accessToken: record.accessToken,
+          instanceUrl: record.instanceUrl
+        }
+      });
+      await auth.save();
+    } catch (error) {
+      if (error instanceof Error && error.name === 'AuthInfoOverwriteError') {
+        const auth = await AuthInfo.create({ username: record.username });
+        await auth.save({
+          accessToken: record.accessToken,
+          instanceUrl: record.instanceUrl
+        });
+      } else {
+        throw error;
       }
-    });
-    await auth.save();
+    }
 
     // 2. Tag the auth as a preview org so list() can discover it later.
     const stateAgg = await StateAggregator.getInstance();
@@ -63,6 +81,7 @@ export class VSCodePreviewStorage implements IPreviewStorage {
     const config = await PreviewOrgConfig.create(PreviewOrgConfig.getOptions(record.orgId));
     config.set('orgId', record.orgId);
     config.set('username', record.username);
+    config.set('recordId', record.recordId);
     if (record.loginUrl !== undefined) config.set('loginUrl', record.loginUrl);
     if (record.userId !== undefined) config.set('userId', record.userId);
     if (record.sourceOrgId !== undefined) config.set('sourceOrgId', record.sourceOrgId);
@@ -112,9 +131,16 @@ export class VSCodePreviewStorage implements IPreviewStorage {
     const instanceUrl = fields.instanceUrl;
     if (!accessToken || !instanceUrl) return undefined;
 
+    // `recordId` is required for refresh-on-fetch (retrieve(recordId)). Legacy
+    // records written before this field existed lack it — skip them so they are
+    // recreated cleanly rather than driving a retrieve(undefined) call.
+    const recordId = config.get('recordId');
+    if (!recordId) return undefined;
+
     return {
       orgId,
       username,
+      recordId,
       accessToken,
       instanceUrl,
       loginUrl: config.get('loginUrl'),

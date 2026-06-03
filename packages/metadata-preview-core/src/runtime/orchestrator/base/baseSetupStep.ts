@@ -66,33 +66,52 @@ export abstract class BaseSetupStep implements SetupStepStrategy {
   }
 
   /**
-   * Execute with retry logic
+   * Whether a given error should trigger a retry. Defaults to `false` so steps
+   * that don't opt in (e.g. DeployMetadata, AssignPermissions) keep their
+   * fail-fast behavior even when `maxRetries > 0`. Subclasses override this to
+   * retry only the transient errors they understand.
+   */
+  protected isRetryable(_error: unknown): boolean {
+    return false;
+  }
+
+  /**
+   * Execute with retry logic. A retry only happens when attempts remain AND
+   * {@link isRetryable} returns true for the error; otherwise the error is
+   * rethrown immediately (so non-retryable failures fail fast). The backoff
+   * sleep runs here — outside {@link executeWithTimeout} — so it does NOT
+   * consume the per-attempt timeout budget.
    */
   private async executeWithRetry(context: SetupContext): Promise<SetupStepResult> {
     const log = this.log(context);
     const maxRetries = this.config.maxRetries || 0;
-    let lastError: unknown;
+    const baseDelayMs = this.config.retryDelayMs ?? 1000;
+    const maxDelayMs = this.config.maxRetryDelayMs ?? 10000;
 
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
       if (attempt > 0) {
         log.info(`Retry attempt ${attempt}/${maxRetries} for step: ${this.name}`);
-        // Exponential backoff: 1s, 2s, 4s, 8s...
-        const delayMs = Math.min(1000 * Math.pow(2, attempt - 1), 10000);
+        // Exponential backoff from the configured base delay, capped.
+        const delayMs = Math.min(baseDelayMs * Math.pow(2, attempt - 1), maxDelayMs);
         await new Promise(resolve => setTimeout(resolve, delayMs));
       }
 
       try {
         return await this.executeWithTimeout(context);
       } catch (error) {
-        lastError = error;
-        if (attempt < maxRetries) {
-          log.warn(`Step '${this.name}' failed, will retry`, { attempt, error });
+        // Fail fast unless attempts remain AND the error is retryable. This
+        // makes eligibility/precondition errors surface immediately even when
+        // `maxRetries > 0`.
+        if (attempt < maxRetries && this.isRetryable(error)) {
+          log.warn(`Step '${this.name}' failed with a retryable error, will retry`, { attempt, error });
+          continue;
         }
+        throw error;
       }
     }
 
-    // All retries exhausted
-    throw lastError;
+    // Unreachable: the loop either returns a result or throws above.
+    throw new Error(`Step '${this.name}' exhausted retries without a result`);
   }
 
   /**

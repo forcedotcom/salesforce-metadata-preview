@@ -2,7 +2,15 @@ import { Connection, PollingClient, StatusResult } from '@salesforce/core';
 import { Duration } from '@salesforce/kit';
 import { ILogger } from '../../sdk/logger';
 import { IPreviewStorage, PreviewOrgRecord } from '../../sdk/previewStorage';
-import { convertTo18CharId } from '../utils/utils';
+import { isSalesforceError } from '../../sdk/salesforceError';
+import {
+  PreviewOrgIneligibleError,
+  PreviewOrgTemporarilyUnavailableError,
+  PreviewOrgCreationFailedError,
+  PREVIEW_TEMPORARILY_UNAVAILABLE_CODE,
+  PREVIEW_TEMPORARILY_UNAVAILABLE_MESSAGE
+} from '../../sdk/previewOrgErrors';
+import { convertTo15CharId, convertTo18CharId } from '../utils/utils';
 
 type PreviewOrgInfoRecord = {
   Id: string;
@@ -14,6 +22,8 @@ type PreviewOrgInfoRecord = {
   Status: 'IN_PROGRESS' | 'CREATED' | 'FAILED' | 'EXPIRED';
   AccessToken: string | null;
   ExpirationDate: string | null;
+  ErrorCode: string | null;
+  ErrorMessage: string | null;
 };
 
 /**
@@ -34,26 +44,67 @@ export const createOrg = async (
   const logger = rootLogger.child('CreateOrg');
   logger.info('Creating new preview org');
 
-  // Step 1: Get source org details via the connection
-  const sourceOrgId = sourceConnection.getAuthInfoFields().orgId;
-  if (!sourceOrgId) {
-    throw new Error('Source connection is missing orgId');
-  }
+  // Step 1: Resolve the source org/user from the connection's identity.
+  //
+  // `identity()` returns the server-validated (organization_id, user_id) pair
+  // for the access token — i.e. the org the request is actually authenticated to.
   const identity = await sourceConnection.identity();
+  const sourceOrgId = identity.organization_id;
   const userId = identity.user_id;
 
-  if (!userId) {
-    throw new Error('User ID not found in current org');
+  if (!sourceOrgId || !userId) {
+    throw new Error('Source connection identity is missing organization_id or user_id');
   }
 
-  logger.debug('Source org details', { sourceOrgId, userId });
+  // Local grouping key for storage + reuse matching. OrgManager filters cached
+  // preview-org records by `getAuthInfoFields().orgId` (a network-free read), so
+  // we persist that same value as the record's sourceOrgId to keep the reuse
+  // path consistent. It normally equals `identity.organization_id`; if the
+  // cached auth is stale it may differ, but as an internal grouping key that is
+  // harmless — the store and the filter both use the same cached value.
+  const storedSourceOrgId = sourceConnection.getAuthInfoFields().orgId ?? sourceOrgId;
 
-  // Step 2: Create PreviewOrgInfo record
+  logger.debug('Source org details', { sourceOrgId, storedSourceOrgId, userId });
+
+  // Step 2: Create PreviewOrgInfo record.
+  //
+  // A rejected `create()` (HTTP 400 eligibility/precondition failure, or
+  // today's `FIELD_INTEGRITY_EXCEPTION`) surfaces as a jsforce `HttpApiError`,
+  // which `isSalesforceError` already matches. We translate it into a typed,
+  // non-retryable `PreviewOrgIneligibleError` carrying the server message
+  // verbatim — we NEVER `JSON.stringify` the raw error (that produced the
+  // cryptic dump the user saw).
   logger.info('Creating PreviewOrgInfo record');
-  const createResult = await sourceConnection.tooling.sobject('PreviewOrgInfo').create({
-    SourceOrg: sourceOrgId,
-    User: userId
-  });
+  // The PreviewOrgInfo API requires the 15-character form for both SourceOrg and
+  // User. The 18-character form is rejected with a misleading
+  // FIELD_INTEGRITY_EXCEPTION: "Cannot create a preview org for a different
+  // organization or user". `identity()` returns 18-char IDs, so convert both.
+  const sourceOrg15 = convertTo15CharId(sourceOrgId);
+  const user15 = convertTo15CharId(userId);
+  let createResult;
+  try {
+    createResult = await sourceConnection.tooling.sobject('PreviewOrgInfo').create({
+      SourceOrg: sourceOrg15,
+      User: user15
+    });
+  } catch (error) {
+    if (isSalesforceError(error)) {
+      const sfError = error as Error & {
+        errorCode?: string;
+        fields?: string[];
+        data?: { message?: string; fields?: string[] };
+      };
+      throw new PreviewOrgIneligibleError(
+        sfError.message ?? sfError.data?.message ?? 'Preview org creation was rejected',
+        {
+          errorCode: sfError.errorCode,
+          fields: sfError.fields ?? sfError.data?.fields,
+          cause: error
+        }
+      );
+    }
+    throw error;
+  }
 
   if (!createResult.success || !createResult.id) {
     throw new Error(`Failed to create PreviewOrgInfo: ${JSON.stringify(createResult.errors)}`);
@@ -77,11 +128,26 @@ export const createOrg = async (
       }
 
       if (status === 'FAILED') {
-        throw new Error('Preview org creation failed');
+        // Read the structured failure fields off the record. Retry is keyed
+        // strictly off `ErrorCode === TEMPORARILY_UNAVAILABLE`, never off the
+        // (drift-prone) message wording. Everything else fails fast; the legacy
+        // fallback string is preserved for FAILED-without-code.
+        const errorCode = (record as any).ErrorCode as string | null;
+        const errorMessage = (record as any).ErrorMessage as string | null;
+
+        if (errorCode === PREVIEW_TEMPORARILY_UNAVAILABLE_CODE) {
+          throw new PreviewOrgTemporarilyUnavailableError(errorMessage ?? PREVIEW_TEMPORARILY_UNAVAILABLE_MESSAGE, {
+            errorCode
+          });
+        }
+
+        throw new PreviewOrgCreationFailedError(errorMessage ?? 'Preview org creation failed', {
+          errorCode: errorCode ?? undefined
+        });
       }
 
       if (status === 'EXPIRED') {
-        throw new Error('Preview org creation expired');
+        throw new PreviewOrgCreationFailedError('Preview org creation expired', { errorCode: 'EXPIRED' });
       }
 
       return { completed: false };
@@ -110,12 +176,15 @@ export const createOrg = async (
   const orgId18 = convertTo18CharId(previewOrgInfo.PreviewOrg);
   const record: PreviewOrgRecord = {
     orgId: orgId18,
+    // The PreviewOrgInfo record id (from `create()`), persisted so the reuse
+    // path can re-fetch a fresh JWT via `retrieve(recordId)` (refresh-on-fetch).
+    recordId,
     username: previewOrgInfo.Username,
     accessToken: previewOrgInfo.AccessToken,
     instanceUrl: previewOrgInfo.LoginUrl,
     loginUrl: previewOrgInfo.LoginUrl,
     userId: previewOrgInfo.User,
-    sourceOrgId,
+    sourceOrgId: storedSourceOrgId,
     createdAt: new Date().toISOString(),
     expiresAt: previewOrgInfo.ExpirationDate ?? undefined
   };

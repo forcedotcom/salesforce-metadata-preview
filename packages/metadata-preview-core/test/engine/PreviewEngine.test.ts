@@ -166,6 +166,7 @@ describe('PreviewEngine', () => {
     const record: PreviewOrgRecord = {
       orgId: 'org',
       username: 'u',
+      recordId: 'rec',
       accessToken: 't',
       instanceUrl: 'i'
     };
@@ -203,6 +204,7 @@ describe('PreviewEngine', () => {
     const record: PreviewOrgRecord = {
       orgId: 'org',
       username: 'u',
+      recordId: 'rec',
       accessToken: 't',
       instanceUrl: 'i'
     };
@@ -236,6 +238,7 @@ describe('PreviewEngine', () => {
     const record: PreviewOrgRecord = {
       orgId: 'org',
       username: 'u',
+      recordId: 'rec',
       accessToken: 't',
       instanceUrl: 'i'
     };

@@ -27,6 +27,7 @@ describe('@salesforce/metadata-preview-core public surface', () => {
     const record: PreviewOrgRecord = {
       orgId: '00DXX0000000000',
       username: 'preview@example.com',
+      recordId: 'a00XX0000000000',
       accessToken: 'TOKEN',
       instanceUrl: 'https://example.my.salesforce.com'
     };
@@ -53,6 +54,7 @@ describe('@salesforce/metadata-preview-core public surface', () => {
     await storage.save({
       orgId: '00DXX0000000001',
       username: 'a@b.c',
+      recordId: 'a00XX0000000001',
       accessToken: 't',
       instanceUrl: 'https://i'
     });

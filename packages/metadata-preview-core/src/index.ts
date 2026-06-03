@@ -26,6 +26,20 @@ export type { SObjectRecord, PluginOrgContext } from './sdk/orgContext';
 export type { SalesforceError } from './sdk/salesforceError';
 export { isSalesforceError } from './sdk/salesforceError';
 
+// Typed preview-org error hierarchy + guards + the server-contract constants.
+export {
+  PreviewOrgError,
+  PreviewOrgIneligibleError,
+  PreviewOrgTemporarilyUnavailableError,
+  PreviewOrgCreationFailedError,
+  PreviewOrgExpiredError,
+  isPreviewOrgError,
+  isRetryablePreviewOrgError,
+  PREVIEW_TEMPORARILY_UNAVAILABLE_CODE,
+  PREVIEW_TEMPORARILY_UNAVAILABLE_MESSAGE,
+  PREVIEW_ELIGIBILITY_MESSAGES
+} from './sdk/previewOrgErrors';
+
 // Built-in plugin classes. Only the `BotMetadata` alias was exported pre-phase-3;
 // we preserve that exact name for back-compat with any downstream consumers and
 // don't expose `AgentMetadata` itself.

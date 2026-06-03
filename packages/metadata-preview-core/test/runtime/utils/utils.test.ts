@@ -1,4 +1,4 @@
-import { convertTo18CharId, formatTimeout } from '../../../src/runtime/utils/utils';
+import { convertTo15CharId, convertTo18CharId, formatTimeout } from '../../../src/runtime/utils/utils';
 
 describe('utils', () => {
   describe('formatTimeout', () => {
@@ -26,6 +26,22 @@ describe('utils', () => {
 
     it('throws for invalid id length', () => {
       expect(() => convertTo18CharId('short')).toThrow(
+        'Invalid Salesforce ID length: 5. Expected 15 or 18 characters.'
+      );
+    });
+  });
+
+  describe('convertTo15CharId', () => {
+    it('returns 15-char ids unchanged', () => {
+      expect(convertTo15CharId('001A0000009z3ZI')).toBe('001A0000009z3ZI');
+    });
+
+    it('drops the checksum suffix of an 18-char id', () => {
+      expect(convertTo15CharId('001A0000009z3ZIIAY')).toBe('001A0000009z3ZI');
+    });
+
+    it('throws for invalid id length', () => {
+      expect(() => convertTo15CharId('short')).toThrow(
         'Invalid Salesforce ID length: 5. Expected 15 or 18 characters.'
       );
     });
