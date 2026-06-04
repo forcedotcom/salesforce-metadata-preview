@@ -3,10 +3,36 @@ import { IUIService } from '../sdk/uiService';
 import { PreviewContext } from '../sdk/previewContext';
 import { PreviewPlugin } from '../sdk/previewPlugin';
 import { PreviewResult } from '../sdk/previewResult';
+import { isPreviewOrgError } from '../sdk/previewOrgErrors';
 import { OrgManager } from '../runtime/orgManager/orgManager';
 import { PreviewOrchestrator } from '../runtime/orchestrator/previewOrchestrator';
 import { PluginManager } from '../runtime/pluginManager';
 import { OrgUtilsImpl } from '../runtime/utils/orgUtilsImpl';
+
+/**
+ * Map a pipeline error into a `failed` {@link PreviewResult}. When the error is
+ * a typed {@link PreviewOrgError}, its machine-readable `code` / `retryable` /
+ * server `errorCode` are carried through so the host can route (HTTP status,
+ * retry) without parsing `reason`. For a generic error, only `reason` is set
+ * (treat as a generic failure). `fallbackReason` is used when no error object
+ * is available (e.g. a step failed without capturing a throwable).
+ */
+const toFailedResult = (
+  error: unknown,
+  fallbackReason = 'Preview failed'
+): Extract<PreviewResult, { status: 'failed' }> => {
+  if (isPreviewOrgError(error)) {
+    return {
+      status: 'failed',
+      reason: error.message,
+      code: error.code,
+      retryable: error.retryable,
+      errorCode: error.errorCode
+    };
+  }
+  const reason = error instanceof Error ? error.message : error !== undefined ? String(error) : fallbackReason;
+  return { status: 'failed', reason };
+};
 
 /**
  * Default ILogger that forwards to `console.*`. Used when the host doesn't
@@ -105,13 +131,16 @@ export class PreviewEngine {
     }
 
     try {
-      const handle = await this.orchestrator.setupPreviewOrg(plugin.metadata.assignPermsets ?? false);
-      if (!handle) {
-        // The orchestrator already surfaced the failure via IUIService.
-        return { status: 'failed', reason: 'org-setup-failed' };
+      const outcome = await this.orchestrator.setupPreviewOrg(plugin.metadata.assignPermsets ?? false);
+      if (!outcome.ok) {
+        // The orchestrator already surfaced the failure via IUIService. Carry
+        // the typed classification (if the failing step threw a PreviewOrgError)
+        // out to the host so it can route on code/retryable instead of parsing
+        // text; falls back to a generic sentinel when no error was captured.
+        return toFailedResult(outcome.error, 'org-setup-failed');
       }
 
-      const orgUtils = new OrgUtilsImpl(handle.connection, this.logger.child(plugin.metadata.id));
+      const orgUtils = new OrgUtilsImpl(outcome.handle.connection, this.logger.child(plugin.metadata.id));
       const relativeUrl = await this.ui.withProgress('Grabbing the metadata URL...', () =>
         plugin.getMetadataUIURL(orgUtils, filePath)
       );
@@ -120,9 +149,9 @@ export class PreviewEngine {
       );
       return { status: 'ok', frontdoorUrl };
     } catch (error) {
-      const reason = error instanceof Error ? error.message : String(error);
-      this.ui.showError(`Preview failed: ${reason}`);
-      return { status: 'failed', reason };
+      const result = toFailedResult(error);
+      this.ui.showError(`Preview failed: ${result.reason}`);
+      return result;
     }
   }
 

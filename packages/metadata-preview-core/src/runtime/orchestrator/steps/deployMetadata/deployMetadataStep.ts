@@ -57,7 +57,7 @@ export class DeployMetadataStep extends BaseSetupStep {
     const sourcePaths = await context.projectFiles.getSourcePaths();
 
     const deployResult = await context.uiService.withProgress('Deploying metadata to org...', async () =>
-      deployMetadata(context.connection!, sourcePaths, context.logger, timeout)
+      deployMetadata(context.connection!, sourcePaths, context.logger, timeout, context.record!.username)
     );
 
     const isSuccess = deployResult?.response?.success ?? false;

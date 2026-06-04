@@ -102,8 +102,9 @@ describe('PreviewOrchestrator', () => {
       deployMetadata: { timeout: 1234 }
     });
 
-    expect(result?.connection).toBe(connection);
-    expect(result?.record).toBe(record);
+    expect(result.ok).toBe(true);
+    expect(result.ok && result.handle.connection).toBe(connection);
+    expect(result.ok && result.handle.record).toBe(record);
     expect(s1.shouldExecuteMock).toHaveBeenCalled();
     expect(s2.shouldExecuteMock).toHaveBeenCalled();
     expect(s1.executeMock).toHaveBeenCalledTimes(1);
@@ -149,14 +150,18 @@ describe('PreviewOrchestrator', () => {
     registry.clear();
 
     const s1 = createStep('one');
-    s1.executeMock.mockResolvedValue({ success: false, message: 'failed' });
+    // The failing step captured the originating error (BaseSetupStep stores it
+    // on result.error); the orchestrator must thread it out for the engine.
+    const captured = new Error('eligibility rejected');
+    s1.executeMock.mockResolvedValue({ success: false, message: 'failed', error: captured });
     const s2 = createStep('two');
     registry.register(s1);
     registry.register(s2);
 
     const result = await orchestrator.setupPreviewOrg();
 
-    expect(result).toBeUndefined();
+    expect(result.ok).toBe(false);
+    expect(result.ok === false && result.error).toBe(captured);
     expect(s1.executeMock).toHaveBeenCalledTimes(1);
     expect(s2.executeMock).not.toHaveBeenCalled();
   });
@@ -175,6 +180,6 @@ describe('PreviewOrchestrator', () => {
     registry.register(noOp);
 
     const result = await orchestrator.setupPreviewOrg();
-    expect(result).toBeUndefined();
+    expect(result.ok).toBe(false);
   });
 });

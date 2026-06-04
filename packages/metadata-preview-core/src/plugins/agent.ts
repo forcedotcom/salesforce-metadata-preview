@@ -37,15 +37,9 @@ export class AgentMetadata implements PreviewPlugin {
   }
 
   private async getBotId(orgContext: PluginOrgContext, botName: string): Promise<string | undefined> {
-    try {
-      const escapedName = botName.replace(/'/g, "\\'");
-      const query = `SELECT Id FROM BotDefinition WHERE DeveloperName='${escapedName}'`;
-
-      const result = await orgContext.querySingleRecord<BotRecord>(query, { tooling: false });
-      return result?.Id;
-    } catch (error) {
-      orgContext.logger.error('Failed to query bot', { botName, error });
-      return undefined;
-    }
+    const escapedName = botName.replace(/'/g, "\\'");
+    const query = `SELECT Id FROM BotDefinition WHERE DeveloperName='${escapedName}'`;
+    const result = await orgContext.querySingleRecord<BotRecord>(query, { tooling: false });
+    return result?.Id;
   }
 }

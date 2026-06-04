@@ -49,6 +49,7 @@ describe('AssignPermissionsStep', () => {
     recordId: 'a00xx0000000001AAA',
     accessToken: 'token',
     instanceUrl: 'https://example.my.salesforce.com',
+    userId: '005xx0000000001AAA',
     ...overrides
   });
 
@@ -71,6 +72,9 @@ describe('AssignPermissionsStep', () => {
 
   beforeEach(() => {
     jest.restoreAllMocks();
+    // restoreAllMocks doesn't reset the module-level assignPermset mock's call
+    // history — clear it so cross-test call counts don't leak.
+    mockAssignPermset.mockReset();
   });
 
   it('shouldExecute requires connection, record, and assignPermsets', async () => {
@@ -111,7 +115,13 @@ describe('AssignPermissionsStep', () => {
     const result = await step.execute(context);
 
     expect(result.success).toBe(true);
-    expect(mockAssignPermset).toHaveBeenCalledWith(context.connection, ['Admin'], context.logger);
+    expect(mockAssignPermset).toHaveBeenCalledWith(
+      context.connection,
+      '005xx0000000001AAA',
+      'preview@example.com',
+      ['Admin'],
+      context.logger
+    );
   });
 
   it('persists isPermsetAssignmentDone via storage on success', async () => {
@@ -152,6 +162,23 @@ describe('AssignPermissionsStep', () => {
     await step.execute(context);
 
     expect(context.projectFiles.listPermissionSetsMock).toHaveBeenCalled();
-    expect(mockAssignPermset).toHaveBeenCalledWith(context.connection, ['One', 'Two'], context.logger);
+    expect(mockAssignPermset).toHaveBeenCalledWith(
+      context.connection,
+      '005xx0000000001AAA',
+      'preview@example.com',
+      ['One', 'Two'],
+      context.logger
+    );
+  });
+
+  it('fails clearly when the record has no userId (cannot resolve assignee)', async () => {
+    const step = new AssignPermissionsStep();
+    const context = createContext(['Admin'], { userId: undefined });
+
+    const result = await step.execute(context);
+
+    expect(result.success).toBe(false);
+    expect(result.message).toMatch(/missing userId/i);
+    expect(mockAssignPermset).not.toHaveBeenCalled();
   });
 });

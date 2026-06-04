@@ -37,15 +37,11 @@ export class FlexiPageMetadata implements PreviewPlugin {
   }
 
   private async getFlexiPageId(orgContext: PluginOrgContext, flexiPageName: string): Promise<string | undefined> {
-    try {
-      const escapedName = flexiPageName.replace(/'/g, "\\'");
-      const query = `SELECT Id FROM FlexiPage WHERE DeveloperName='${escapedName}'`;
+    const escapedName = flexiPageName.replace(/'/g, "\\'");
+    const query = `SELECT Id FROM FlexiPage WHERE DeveloperName='${escapedName}'`;
 
-      const result = await orgContext.querySingleRecord<FlexiPageRecord>(query, { tooling: true });
-      return result?.Id;
-    } catch (error) {
-      orgContext.logger.error('Failed to query flexipage', { flexiPageName, error });
-      return undefined;
-    }
+    // undefined => genuinely no such page; real query failures propagate.
+    const result = await orgContext.querySingleRecord<FlexiPageRecord>(query, { tooling: true });
+    return result?.Id;
   }
 }

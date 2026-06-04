@@ -37,15 +37,11 @@ export class FlowMetadata implements PreviewPlugin {
   }
 
   private async getFlowDurableId(orgContext: PluginOrgContext, flowApiName: string): Promise<string | undefined> {
-    try {
-      const escapedName = flowApiName.replace(/'/g, "\\'");
-      const query = `SELECT DurableId FROM FlowVersionView WHERE FlowDefinitionView.ApiName = '${escapedName}' ORDER BY VersionNumber DESC LIMIT 1`;
+    const escapedName = flowApiName.replace(/'/g, "\\'");
+    const query = `SELECT DurableId FROM FlowVersionView WHERE FlowDefinitionView.ApiName = '${escapedName}' ORDER BY VersionNumber DESC LIMIT 1`;
 
-      const result = await orgContext.querySingleRecord<FlowRecord>(query, { tooling: false });
-      return result?.DurableId;
-    } catch (error) {
-      orgContext.logger.error('Failed to query flow', { flowApiName, error });
-      return undefined;
-    }
+    // undefined => genuinely no such flow; real query failures propagate.
+    const result = await orgContext.querySingleRecord<FlowRecord>(query, { tooling: false });
+    return result?.DurableId;
   }
 }

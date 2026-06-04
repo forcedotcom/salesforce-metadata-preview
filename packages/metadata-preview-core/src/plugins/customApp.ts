@@ -38,23 +38,29 @@ export class CustomAppMetadata implements PreviewPlugin {
   }
 
   private async getAppDefinitionDurableId(orgContext: PluginOrgContext, appName: string): Promise<string | undefined> {
-    // Escape single quotes to prevent SQL injection
+    // Escape single quotes to prevent SOQL injection.
     const escapedAppName = appName.replace(/'/g, "\\'");
 
-    // Query by DeveloperName and Label separately (OR not supported in AppDefinition queries)
+    // The file basename is the app's DeveloperName, so match it EXACTLY (`=`),
+    // not `LIKE`: under LIKE, an app name's underscores act as single-char
+    // wildcards (e.g. `Sales_Console` would also match `SalesXConsole`), which
+    // can over-match — silently resolving the wrong app, or matching multiple
+    // and rejecting. `=` on the unique DeveloperName is exact and unambiguous.
+    // The Label fallback (also exact) covers the rare case where the file name
+    // is the label rather than the developer name. (OR isn't supported on
+    // AppDefinition, hence two sequential queries.)
     const queries = [
-      `SELECT DurableId FROM AppDefinition WHERE DeveloperName LIKE '${escapedAppName}'`,
-      `SELECT DurableId FROM AppDefinition WHERE Label LIKE '${escapedAppName}'`
+      `SELECT DurableId FROM AppDefinition WHERE DeveloperName = '${escapedAppName}'`,
+      `SELECT DurableId FROM AppDefinition WHERE Label = '${escapedAppName}'`
     ];
 
     for (const query of queries) {
-      try {
-        const result = await orgContext.querySingleRecord<AppDefinitionRecord>(query, { tooling: false });
-        if (result?.DurableId) {
-          return result.DurableId;
-        }
-      } catch (error) {
-        orgContext.logger.debug('Query attempt failed', { query, error });
+      // `querySingleRecord` returns undefined for a genuine no-rows match (try
+      // the next query) and REJECTS on real failures (auth/permission/network/
+      // ambiguous match) — let those propagate so we don't misreport "not found".
+      const result = await orgContext.querySingleRecord<AppDefinitionRecord>(query, { tooling: false });
+      if (result?.DurableId) {
+        return result.DurableId;
       }
     }
 

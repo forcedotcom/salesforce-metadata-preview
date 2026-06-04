@@ -29,11 +29,17 @@ export type SObjectRecord = {
  */
 export interface PluginOrgContext {
   /**
-   * Executes a SOQL query and returns a single record.
+   * Execute a SOQL query expected to match a single record.
+   *
+   * Resolves to the record, or `undefined` when the query matches NO rows (the
+   * "metadata not in the org" case — callers render a clean "not found"). Any
+   * real failure — an ambiguous multi-row match, an auth/permission error, a
+   * network error — REJECTS so callers don't misreport it as "not found".
+   *
    * @param query - SOQL query string
    * @param options - Query options (e.g., tooling API)
    */
-  querySingleRecord<T extends SObjectRecord>(query: string, options: { tooling?: boolean }): Promise<T>;
+  querySingleRecord<T extends SObjectRecord>(query: string, options: { tooling?: boolean }): Promise<T | undefined>;
 
   /**
    * Structured logger for this plugin invocation. Engine-scoped: the engine

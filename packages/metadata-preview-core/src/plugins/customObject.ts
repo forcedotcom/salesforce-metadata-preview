@@ -40,15 +40,11 @@ export class CustomObjectMetadata implements PreviewPlugin {
   }
 
   private async getCustomObjectId(orgContext: PluginOrgContext, objectName: string): Promise<string | undefined> {
-    try {
-      const escapedName = objectName.replace(/'/g, "\\'");
-      const query = `SELECT Id FROM CustomObject WHERE DeveloperName = '${escapedName}'`;
+    const escapedName = objectName.replace(/'/g, "\\'");
+    const query = `SELECT Id FROM CustomObject WHERE DeveloperName = '${escapedName}'`;
 
-      const result = await orgContext.querySingleRecord<CustomObjectRecord>(query, { tooling: true });
-      return result?.Id;
-    } catch (error) {
-      orgContext.logger.error('Failed to query custom object', { objectName, error });
-      return undefined;
-    }
+    // undefined => genuinely no such object; real query failures propagate.
+    const result = await orgContext.querySingleRecord<CustomObjectRecord>(query, { tooling: true });
+    return result?.Id;
   }
 }

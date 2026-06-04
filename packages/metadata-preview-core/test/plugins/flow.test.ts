@@ -81,12 +81,12 @@ describe('FlowMetadata', () => {
       ).rejects.toThrow("Flow 'NonExistent' not found in org");
     });
 
-    it('should throw error when query fails', async () => {
-      mockOrgUtils.querySingleRecord = jest.fn().mockRejectedValue(new Error('Query failed'));
+    it('propagates real query failures instead of misreporting them as "not found"', async () => {
+      mockOrgUtils.querySingleRecord = jest.fn().mockRejectedValue(new Error('INVALID_SESSION_ID'));
 
       await expect(
         plugin.getMetadataUIURL(mockOrgUtils, '/force-app/main/default/flows/TestFlow.flow-meta.xml')
-      ).rejects.toThrow("Flow 'TestFlow' not found in org");
+      ).rejects.toThrow('INVALID_SESSION_ID');
     });
 
     it('should throw error for invalid file path', async () => {

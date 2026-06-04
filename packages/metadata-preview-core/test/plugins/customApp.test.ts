@@ -46,7 +46,7 @@ describe('CustomAppMetadata', () => {
 
       expect(url).toBe('/lightning/app/06m000000000001AAA');
       expect(mockOrgUtils.querySingleRecord).toHaveBeenCalledWith(
-        "SELECT DurableId FROM AppDefinition WHERE DeveloperName LIKE 'MyApp'",
+        "SELECT DurableId FROM AppDefinition WHERE DeveloperName = 'MyApp'",
         {
           tooling: false
         }
@@ -66,13 +66,13 @@ describe('CustomAppMetadata', () => {
 
       expect(url).toBe('/lightning/app/06m000000000002AAA');
       expect(mockOrgUtils.querySingleRecord).toHaveBeenCalledWith(
-        "SELECT DurableId FROM AppDefinition WHERE DeveloperName LIKE 'SalesApp'",
+        "SELECT DurableId FROM AppDefinition WHERE DeveloperName = 'SalesApp'",
         {
           tooling: false
         }
       );
       expect(mockOrgUtils.querySingleRecord).toHaveBeenCalledWith(
-        "SELECT DurableId FROM AppDefinition WHERE Label LIKE 'SalesApp'",
+        "SELECT DurableId FROM AppDefinition WHERE Label = 'SalesApp'",
         {
           tooling: false
         }
@@ -89,12 +89,12 @@ describe('CustomAppMetadata', () => {
 
       expect(mockOrgUtils.querySingleRecord).toHaveBeenNthCalledWith(
         1,
-        "SELECT DurableId FROM AppDefinition WHERE DeveloperName LIKE 'TestApp'",
+        "SELECT DurableId FROM AppDefinition WHERE DeveloperName = 'TestApp'",
         { tooling: false }
       );
       expect(mockOrgUtils.querySingleRecord).toHaveBeenNthCalledWith(
         2,
-        "SELECT DurableId FROM AppDefinition WHERE Label LIKE 'TestApp'",
+        "SELECT DurableId FROM AppDefinition WHERE Label = 'TestApp'",
         { tooling: false }
       );
     });
@@ -105,7 +105,7 @@ describe('CustomAppMetadata', () => {
       await plugin.getMetadataUIURL(mockOrgUtils, "/force-app/main/default/applications/Test'App.app-meta.xml");
 
       expect(mockOrgUtils.querySingleRecord).toHaveBeenCalledWith(
-        "SELECT DurableId FROM AppDefinition WHERE DeveloperName LIKE 'Test\\'App'",
+        "SELECT DurableId FROM AppDefinition WHERE DeveloperName = 'Test\\'App'",
         {
           tooling: false
         }
@@ -128,18 +128,39 @@ describe('CustomAppMetadata', () => {
       ).rejects.toThrow("App 'NonExistent' not found in org");
     });
 
-    it('should throw error when both queries fail', async () => {
-      mockOrgUtils.querySingleRecord = jest.fn().mockRejectedValue(new Error('Query failed'));
+    it('propagates a real query failure instead of misreporting it as "not found"', async () => {
+      // A real failure on the first (DeveloperName) query must propagate as
+      // itself — NOT be swallowed and reported as "App not found". It also must
+      // NOT fall through to the Label query (that would mask the real error).
+      mockOrgUtils.querySingleRecord = jest.fn().mockRejectedValue(new Error('INVALID_SESSION_ID'));
 
       await expect(
         plugin.getMetadataUIURL(mockOrgUtils, '/force-app/main/default/applications/TestApp.app-meta.xml')
-      ).rejects.toThrow("App 'TestApp' not found in org");
+      ).rejects.toThrow('INVALID_SESSION_ID');
+      // Stops at the first query; does not mask the error by trying the Label query.
+      expect(mockOrgUtils.querySingleRecord).toHaveBeenCalledTimes(1);
     });
 
-    it('should handle query errors gracefully and continue to next query', async () => {
+    it('propagates an ambiguous Label match (MultipleRecords) rather than silently picking one', async () => {
+      // DeveloperName (unique) misses, so we try the non-unique Label query; if
+      // that matches >1 app, querySingleRecord rejects with MultipleRecords. We
+      // surface it instead of silently resolving the wrong app's DurableId.
+      const multiple = Object.assign(new Error('The query returned more than 1 record'), {
+        name: 'SingleRecordQuery_MultipleRecords'
+      });
+      mockOrgUtils.querySingleRecord = jest.fn().mockResolvedValueOnce(undefined).mockRejectedValueOnce(multiple);
+
+      await expect(
+        plugin.getMetadataUIURL(mockOrgUtils, '/force-app/main/default/applications/TestApp.app-meta.xml')
+      ).rejects.toThrow('The query returned more than 1 record');
+    });
+
+    it('falls through to the Label query when DeveloperName matches no rows (undefined)', async () => {
+      // undefined = a genuine no-rows result (NoRecords), so it's correct to try
+      // the Label query next. This is distinct from a thrown error (above).
       mockOrgUtils.querySingleRecord = jest
         .fn()
-        .mockRejectedValueOnce(new Error('First query failed'))
+        .mockResolvedValueOnce(undefined)
         .mockResolvedValueOnce({ DurableId: '06m000000000006AAA' });
 
       const url = await plugin.getMetadataUIURL(

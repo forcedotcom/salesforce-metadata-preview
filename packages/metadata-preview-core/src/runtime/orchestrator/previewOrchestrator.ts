@@ -21,6 +21,14 @@ export interface PreviewSetupHandle {
   record: PreviewOrgRecord;
 }
 
+/**
+ * Outcome of `setupPreviewOrg`: either a usable handle, or a failure that
+ * preserves the originating error so the engine can surface its typed
+ * classification (e.g. a {@link PreviewOrgError}'s code/retryable) instead of
+ * flattening every org-setup failure to one opaque sentinel.
+ */
+export type PreviewSetupOutcome = { ok: true; handle: PreviewSetupHandle } | { ok: false; error?: unknown };
+
 export class PreviewOrchestrator {
   private readonly orgManager: OrgManager;
   private readonly projectFiles: IProjectFiles;
@@ -68,12 +76,11 @@ export class PreviewOrchestrator {
    *
    * @param assignPermsets Whether to assign permission sets
    * @param stepConfigs Optional configuration for individual steps
-   * @returns A handle with the prepared connection + record, or `undefined` on failure
+   * @returns A {@link PreviewSetupOutcome}: `{ ok: true, handle }` on success,
+   *   or `{ ok: false, error }` carrying the failing step's captured error (so
+   *   the engine can surface a typed `PreviewOrgError`'s classification).
    */
-  async setupPreviewOrg(
-    assignPermsets: boolean = false,
-    stepConfigs?: StepConfigMap
-  ): Promise<PreviewSetupHandle | undefined> {
+  async setupPreviewOrg(assignPermsets: boolean = false, stepConfigs?: StepConfigMap): Promise<PreviewSetupOutcome> {
     this.logger.info('Starting preview org setup', { assignPermsets });
 
     const context: SetupContext = {
@@ -103,7 +110,10 @@ export class PreviewOrchestrator {
 
       if (!result.success) {
         this.logger.error(`Step '${step.name}' failed: ${result.message}`);
-        return undefined;
+        // Preserve the step's captured error (BaseSetupStep.handleError stores
+        // the original throw on result.error) so the engine can read a typed
+        // PreviewOrgError's code/retryable rather than a flat sentinel.
+        return { ok: false, error: result.error };
       }
 
       this.logger.info(`Step '${step.name}' completed successfully`);
@@ -111,10 +121,10 @@ export class PreviewOrchestrator {
 
     if (!context.connection || !context.record) {
       this.logger.error('Setup completed without a connection or record');
-      return undefined;
+      return { ok: false };
     }
 
     this.logger.info('Preview org setup completed successfully');
-    return { connection: context.connection, record: context.record };
+    return { ok: true, handle: { connection: context.connection, record: context.record } };
   }
 }

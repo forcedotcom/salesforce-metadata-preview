@@ -28,10 +28,29 @@ export class OrgUtilsImpl implements PluginOrgContext {
     this.logger = logger;
   }
 
-  async querySingleRecord<T extends SObjectRecord>(query: string, options: { tooling?: boolean }): Promise<T> {
-    return await this.connection.singleRecordQuery<T>(query, {
-      ...(options?.tooling ? { tooling: options.tooling } : {})
-    });
+  async querySingleRecord<T extends SObjectRecord>(
+    query: string,
+    options: { tooling?: boolean }
+  ): Promise<T | undefined> {
+    try {
+      return await this.connection.singleRecordQuery<T>(query, {
+        ...(options?.tooling ? { tooling: options.tooling } : {})
+      });
+    } catch (error) {
+      // `singleRecordQuery` throws (it never resolves `undefined`): NoRecords for
+      // zero rows, MultipleRecords for >1, plus the usual auth/permission/network
+      // SfErrors. ONLY "no rows" means "this metadata isn't in the org" — return
+      // undefined for that so callers can render a clean "not found". Every other
+      // error (a present-but-unqueryable component, an expired token, a network
+      // blip, an ambiguous match) is a REAL failure and must propagate, not be
+      // misreported as "not found". The discriminator is the SfError name
+      // (`SingleRecordQueryErrors.NoRecords`), which is not exported from
+      // `@salesforce/core`, hence the string literal.
+      if (error instanceof Error && error.name === 'SingleRecordQuery_NoRecords') {
+        return undefined;
+      }
+      throw error;
+    }
   }
 
   async getFrontdoorUrl(redirectUri?: string): Promise<string> {

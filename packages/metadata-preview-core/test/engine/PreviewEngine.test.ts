@@ -7,6 +7,7 @@ import { OrgManager } from '../../src/runtime/orgManager/orgManager';
 import { PreviewOrchestrator } from '../../src/runtime/orchestrator/previewOrchestrator';
 import { PluginManager } from '../../src/runtime/pluginManager';
 import { OrgUtilsImpl } from '../../src/runtime/utils/orgUtilsImpl';
+import { PreviewOrgTemporarilyUnavailableError } from '../../src/sdk/previewOrgErrors';
 import { createStubLogger } from '../helpers/loggerTestUtils';
 
 jest.mock('../../src/runtime/orgManager/orgManager');
@@ -135,13 +136,14 @@ describe('PreviewEngine', () => {
     expect(ui.showError).toHaveBeenCalledWith('No preview plugin handles this file');
   });
 
-  it('preview returns {status: "failed", reason: "org-setup-failed"} when orchestrator setup fails', async () => {
+  it('preview returns {status: "failed", reason: "org-setup-failed"} when org setup fails with no captured error', async () => {
     const plugin = {
       metadata: { id: 'p', assignPermsets: false },
       getMetadataUIURL: jest.fn()
     } as any;
     MockedPluginManager.prototype.findPluginForFile = jest.fn().mockReturnValue(plugin);
-    MockedOrchestrator.prototype.setupPreviewOrg = jest.fn().mockResolvedValue(undefined);
+    // ok:false with no error (e.g. setup completed without a connection/record).
+    MockedOrchestrator.prototype.setupPreviewOrg = jest.fn().mockResolvedValue({ ok: false });
 
     const engine = new PreviewEngine({
       storage: createStorage(),
@@ -152,6 +154,37 @@ describe('PreviewEngine', () => {
 
     const result = await engine.preview({ filePath: '/foo.cls' });
     expect(result).toEqual({ status: 'failed', reason: 'org-setup-failed' });
+    expect(plugin.getMetadataUIURL).not.toHaveBeenCalled();
+  });
+
+  it('preview threads a typed PreviewOrgError out of org setup so the host can route on code/retryable', async () => {
+    const plugin = {
+      metadata: { id: 'p', assignPermsets: false },
+      getMetadataUIURL: jest.fn()
+    } as any;
+    MockedPluginManager.prototype.findPluginForFile = jest.fn().mockReturnValue(plugin);
+    // A failing step captured a typed temporarily-unavailable error. The engine
+    // must surface its code/retryable, NOT flatten to 'org-setup-failed'.
+    const typed = new PreviewOrgTemporarilyUnavailableError('Preview is temporarily unavailable', {
+      errorCode: 'TEMPORARILY_UNAVAILABLE'
+    });
+    MockedOrchestrator.prototype.setupPreviewOrg = jest.fn().mockResolvedValue({ ok: false, error: typed });
+
+    const engine = new PreviewEngine({
+      storage: createStorage(),
+      projectFiles: createProjectFiles(),
+      getSourceConnection: async () => ({}) as Connection,
+      ui: createUI()
+    });
+
+    const result = await engine.preview({ filePath: '/foo.cls' });
+    expect(result).toEqual({
+      status: 'failed',
+      reason: 'Preview is temporarily unavailable',
+      code: 'PREVIEW_ORG_TEMPORARILY_UNAVAILABLE',
+      retryable: true,
+      errorCode: 'TEMPORARILY_UNAVAILABLE'
+    });
     expect(plugin.getMetadataUIURL).not.toHaveBeenCalled();
   });
 
@@ -170,7 +203,7 @@ describe('PreviewEngine', () => {
       accessToken: 't',
       instanceUrl: 'i'
     };
-    const setupSpy = jest.fn().mockResolvedValue({ connection, record });
+    const setupSpy = jest.fn().mockResolvedValue({ ok: true, handle: { connection, record } });
     MockedOrchestrator.prototype.setupPreviewOrg = setupSpy;
 
     const getFrontdoorUrl = jest.fn().mockResolvedValue('https://example.salesforce.com/secur/frontdoor.jsp');
@@ -208,7 +241,9 @@ describe('PreviewEngine', () => {
       accessToken: 't',
       instanceUrl: 'i'
     };
-    MockedOrchestrator.prototype.setupPreviewOrg = jest.fn().mockResolvedValue({ connection, record });
+    MockedOrchestrator.prototype.setupPreviewOrg = jest
+      .fn()
+      .mockResolvedValue({ ok: true, handle: { connection, record } });
 
     const ui = createUI();
     const engine = new PreviewEngine({
@@ -242,7 +277,9 @@ describe('PreviewEngine', () => {
       accessToken: 't',
       instanceUrl: 'i'
     };
-    MockedOrchestrator.prototype.setupPreviewOrg = jest.fn().mockResolvedValue({ connection, record });
+    MockedOrchestrator.prototype.setupPreviewOrg = jest
+      .fn()
+      .mockResolvedValue({ ok: true, handle: { connection, record } });
 
     const ui = createUI();
     const engine = new PreviewEngine({

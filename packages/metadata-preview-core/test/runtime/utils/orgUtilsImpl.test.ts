@@ -20,6 +20,41 @@ describe('OrgUtilsImpl', () => {
     expect(singleRecordQuery).toHaveBeenNthCalledWith(2, "SELECT Id FROM Account WHERE Name = 'Test'", {});
   });
 
+  it('querySingleRecord returns undefined ONLY for a genuine no-rows result', async () => {
+    // `singleRecordQuery` throws SingleRecordQuery_NoRecords on zero rows (it
+    // never resolves undefined). That single case means "metadata not in org".
+    const noRecords = Object.assign(new Error('No record found'), { name: 'SingleRecordQuery_NoRecords' });
+    const connection = {
+      singleRecordQuery: jest.fn(async () => {
+        throw noRecords;
+      })
+    } as unknown as Connection;
+
+    const utils = new OrgUtilsImpl(connection, createStubLogger());
+    await expect(
+      utils.querySingleRecord("SELECT Id FROM ApexClass WHERE Name = 'X'", { tooling: true })
+    ).resolves.toBeUndefined();
+  });
+
+  it('querySingleRecord PROPAGATES real failures (auth/permission/network/multiple) instead of returning undefined', async () => {
+    // Anything other than NoRecords — an expired session, a permission error, a
+    // network error, or an ambiguous MultipleRecords match — is a real failure
+    // and must reject, so callers never misreport it as "not found".
+    for (const err of [
+      Object.assign(new Error('Session expired'), { name: 'INVALID_SESSION_ID' }),
+      Object.assign(new Error('The query returned more than 1 record'), { name: 'SingleRecordQuery_MultipleRecords' }),
+      new Error('getaddrinfo ENOTFOUND')
+    ]) {
+      const connection = {
+        singleRecordQuery: jest.fn(async () => {
+          throw err;
+        })
+      } as unknown as Connection;
+      const utils = new OrgUtilsImpl(connection, createStubLogger());
+      await expect(utils.querySingleRecord('SELECT Id FROM ApexClass', { tooling: true })).rejects.toBe(err);
+    }
+  });
+
   it('getFrontdoorUrl wraps the connection in Org and validates the lightning domain', async () => {
     const checkLightningDomain = jest
       .spyOn(SfdcUrl.prototype, 'checkLightningDomain')

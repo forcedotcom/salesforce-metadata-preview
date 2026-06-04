@@ -60,8 +60,19 @@ export class AssignPermissionsStep extends BaseSetupStep {
 
     log.info('Assigning permission sets', { permsets: permsetFiles });
 
+    const userId = context.record!.userId;
+    if (!userId) {
+      // userId is captured from PreviewOrgInfo.User at create time and required
+      // to assign permission sets (the preview connection can't resolve it —
+      // see assignPermset). A record without it is a legacy/incomplete record;
+      // fail clearly rather than POST a PermissionSetAssignment with no assignee.
+      const message = 'Preview-org record is missing userId; cannot assign permission sets';
+      log.error(message);
+      return this.createFailureResult(message);
+    }
+
     await context.uiService.withProgress(`Assigning permission sets: ${permsetFiles.join(', ')}...`, async () =>
-      assignPermset(context.connection!, permsetFiles, context.logger)
+      assignPermset(context.connection!, userId, context.record!.username, permsetFiles, context.logger)
     );
 
     log.info('Permission sets assigned successfully');

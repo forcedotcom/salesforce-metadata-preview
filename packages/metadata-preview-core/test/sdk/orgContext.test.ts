@@ -158,8 +158,8 @@ describe('orgContext', () => {
           { tooling: false }
         );
 
-        expect(result.Id).toBe('001xx000003DGb2AAG');
-        expect(result.CustomField__c).toBe('Custom Value');
+        expect(result?.Id).toBe('001xx000003DGb2AAG');
+        expect(result?.CustomField__c).toBe('Custom Value');
       });
 
       it('should handle query errors', async () => {
@@ -222,7 +222,7 @@ describe('orgContext', () => {
         querySingleRecord: async <T extends SObjectRecord>(
           query: string,
           options: { tooling?: boolean }
-        ): Promise<T> => {
+        ): Promise<T | undefined> => {
           // eslint-disable-next-line @typescript-eslint/no-explicit-any
           const result: any = options.tooling
             ? await mockConnection.tooling.query(query)
@@ -239,8 +239,8 @@ describe('orgContext', () => {
 
       const result = await pluginContext.querySingleRecord('SELECT Id, Name FROM Account LIMIT 1', { tooling: false });
 
-      expect(result.Id).toBe('001xx000003DGb2AAG');
-      expect(result.Name).toBe('Test Account');
+      expect(result?.Id).toBe('001xx000003DGb2AAG');
+      expect(result?.Name).toBe('Test Account');
     });
 
     it('should implement querySingleRecord with tooling API', async () => {
@@ -253,7 +253,7 @@ describe('orgContext', () => {
         querySingleRecord: async <T extends SObjectRecord>(
           query: string,
           options: { tooling?: boolean }
-        ): Promise<T> => {
+        ): Promise<T | undefined> => {
           // eslint-disable-next-line @typescript-eslint/no-explicit-any
           const result: any = options.tooling
             ? await mockConnection.tooling.query(query)
@@ -273,8 +273,8 @@ describe('orgContext', () => {
         { tooling: true }
       );
 
-      expect(result.Id).toBe('01Ixx000000001AEAQ');
-      expect(result.DurableId).toBe('Account');
+      expect(result?.Id).toBe('01Ixx000000001AEAQ');
+      expect(result?.DurableId).toBe('Account');
     });
 
     it('should handle query returning no records', async () => {
@@ -287,7 +287,7 @@ describe('orgContext', () => {
         querySingleRecord: async <T extends SObjectRecord>(
           query: string,
           options: { tooling?: boolean }
-        ): Promise<T> => {
+        ): Promise<T | undefined> => {
           // eslint-disable-next-line @typescript-eslint/no-explicit-any
           const result: any = options.tooling
             ? await mockConnection.tooling.query(query)
@@ -317,7 +317,7 @@ describe('orgContext', () => {
         querySingleRecord: async <T extends SObjectRecord>(
           query: string,
           options: { tooling?: boolean }
-        ): Promise<T> => {
+        ): Promise<T | undefined> => {
           return await mockUIService.withProgress('Querying Salesforce...', async () => {
             // eslint-disable-next-line @typescript-eslint/no-explicit-any
             const result: any = options.tooling
@@ -340,7 +340,7 @@ describe('orgContext', () => {
         querySingleRecord: async <T extends SObjectRecord>(
           query: string,
           options: { tooling?: boolean }
-        ): Promise<T> => {
+        ): Promise<T | undefined> => {
           try {
             // eslint-disable-next-line @typescript-eslint/no-explicit-any
             const result: any = options.tooling
@@ -378,7 +378,7 @@ describe('orgContext', () => {
         querySingleRecord: async <T extends SObjectRecord>(
           _query: string,
           _options: { tooling?: boolean }
-        ): Promise<T> => {
+        ): Promise<T | undefined> => {
           return {
             Id: '001xx000003DGb2AAG',
             Name: 'Test Account',
@@ -396,9 +396,9 @@ describe('orgContext', () => {
       );
 
       // TypeScript ensures these properties exist
-      expect(result.Id).toBeDefined();
-      expect(result.Name).toBeDefined();
-      expect(result.Industry).toBeDefined();
+      expect(result?.Id).toBeDefined();
+      expect(result?.Name).toBeDefined();
+      expect(result?.Industry).toBeDefined();
     });
   });
 });

@@ -159,7 +159,7 @@ describe('PreviewPlugin', () => {
             "SELECT Id, DurableId FROM EntityDefinition WHERE QualifiedApiName = 'Account'",
             { tooling: true }
           );
-          return `/lightning/setup/ObjectManager/${record.Id}/view`;
+          return `/lightning/setup/ObjectManager/${record?.Id}/view`;
         }
       };
 
@@ -219,7 +219,7 @@ describe('PreviewPlugin', () => {
             { tooling: true }
           );
 
-          return `/lightning/setup/ObjectManager/${result.Id}/Details/view`;
+          return `/lightning/setup/ObjectManager/${result?.Id}/Details/view`;
         }
       };
 
@@ -256,7 +256,7 @@ describe('PreviewPlugin', () => {
             { tooling: false }
           );
 
-          return `/lightning/setup/PermSets/page?address=%2F${result.Id}%3Fs%3DPermissionSetDetail`;
+          return `/lightning/setup/PermSets/page?address=%2F${result?.Id}%3Fs%3DPermissionSetDetail`;
         }
       };
 
@@ -292,7 +292,7 @@ describe('PreviewPlugin', () => {
             { tooling: true }
           );
 
-          return `/lightning/setup/Flows/page?address=%2F${result.Id}`;
+          return `/lightning/setup/Flows/page?address=%2F${result?.Id}`;
         }
       };
 
@@ -363,7 +363,7 @@ describe('PreviewPlugin', () => {
             { tooling: true }
           );
 
-          return `/lightning/setup/ObjectManager/${entityResult.Id}/FieldsAndRelationships/${fieldResult.Id}/view`;
+          return `/lightning/setup/ObjectManager/${entityResult?.Id}/FieldsAndRelationships/${fieldResult?.Id}/view`;
         }
       };
 

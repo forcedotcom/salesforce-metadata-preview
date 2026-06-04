@@ -116,9 +116,13 @@ describe('OrgManager', () => {
     expect(handle?.record).toBe(record);
     expect(retrieve).toHaveBeenCalledWith('a00rec000000000AAA');
     expect(mockedCreateOrg).not.toHaveBeenCalled();
-    // The Connection is built from the freshly re-fetched token, NOT the cached one.
+    // The Connection is built from the freshly re-fetched token, NOT the cached
+    // one — and host-agnostically: the token is passed as BOTH username and
+    // accessToken so @salesforce/core authenticates in memory without writing
+    // any auth file (no AuthInfoOverwriteError path, no ~/.sfdx dependency).
     expect(authInfoSpy).toHaveBeenCalledWith(
       expect.objectContaining({
+        username: 'FRESH-token-999',
         accessTokenOptions: expect.objectContaining({
           accessToken: 'FRESH-token-999',
           instanceUrl: 'https://fresh.my.salesforce.com'
@@ -146,6 +150,7 @@ describe('OrgManager', () => {
     expect(mockedCreateOrg).not.toHaveBeenCalled();
     expect(authInfoSpy).toHaveBeenCalledWith(
       expect.objectContaining({
+        username: 'cached-token-123',
         accessTokenOptions: expect.objectContaining({
           accessToken: 'cached-token-123',
           instanceUrl: 'https://example.my.salesforce.com'
@@ -189,7 +194,41 @@ describe('OrgManager', () => {
     expect(handle?.record).toBe(newRecord);
   });
 
-  it('recovers from AuthInfoOverwriteError by loading existing auth and saving the fresh token', async () => {
+  it('buildConnection throwing on an expired token (userinfo rejection) → deletes stale record + recreates', async () => {
+    const record = baseRecord();
+    const storage = createStorage([record]);
+    // retrieve() returns a CREATED record with a stale token; @salesforce/core
+    // makes a network identity call while building the Connection from the JWT
+    // and throws AuthCodeUsernameRetrievalError for the expired token. The reuse
+    // loop must treat this as expired (recreate), NOT surface the raw auth error.
+    const { conn } = createSourceConnection('00Dsrc000000000AAA', async () => ({
+      Status: 'CREATED',
+      AccessToken: 'STALE-token',
+      LoginUrl: 'https://stale.my.salesforce.com'
+    }));
+
+    const newRecord = baseRecord({ orgId: '00Dprv999999999AAA', recordId: 'a00recNEW' });
+    mockedCreateOrg.mockResolvedValue(newRecord);
+    const authErr = Object.assign(new Error('Could not retrieve the username after successful auth code exchange'), {
+      name: 'AuthCodeUsernameRetrievalError'
+    });
+    // First AuthInfo.create (reuse candidate) throws the auth-code error; the
+    // create-path build then succeeds.
+    jest
+      .spyOn(AuthInfo, 'create')
+      .mockRejectedValueOnce(authErr)
+      .mockResolvedValue({} as any);
+    jest.spyOn(Connection, 'create').mockResolvedValue({ refreshAuth: jest.fn(async () => undefined) } as any);
+
+    const manager = new OrgManager(storage, async () => conn, createUiService(), logger);
+    const handle = await manager.getOrCreatePreviewOrg();
+
+    expect(storage.deleteMock).toHaveBeenCalledWith('00Dprv000000000AAA');
+    expect(mockedCreateOrg).toHaveBeenCalled();
+    expect(handle?.record).toBe(newRecord);
+  });
+
+  it('builds the preview Connection in memory and NEVER persists to an auth store', async () => {
     const record = baseRecord();
     const storage = createStorage([record]);
     const { conn } = createSourceConnection('00Dsrc000000000AAA', async () => ({
@@ -198,15 +237,12 @@ describe('OrgManager', () => {
       LoginUrl: 'https://fresh.my.salesforce.com'
     }));
 
-    // First AuthInfo.create({accessTokenOptions}) throws the overwrite guard
-    // (the host already persisted the auth file); the recovery path then does
-    // AuthInfo.create({username}) and updates it in place via save().
-    const overwriteErr = Object.assign(new Error('overwrite'), { name: 'AuthInfoOverwriteError' });
+    // Host-agnostic build: the runtime must not assume a writable global
+    // ~/.sfdx exists, so it authenticates from the token in memory and never
+    // calls AuthInfo.save(). A save() here would be a regression (it would
+    // write to the global auth store and race across tenants on a server host).
     const saveMock = jest.fn(async () => undefined);
-    const authInfoSpy = jest
-      .spyOn(AuthInfo, 'create')
-      .mockRejectedValueOnce(overwriteErr)
-      .mockResolvedValueOnce({ save: saveMock } as any);
+    const authInfoSpy = jest.spyOn(AuthInfo, 'create').mockResolvedValue({ save: saveMock } as any);
     jest.spyOn(Connection, 'create').mockResolvedValue({ refreshAuth: jest.fn(async () => undefined) } as any);
 
     const manager = new OrgManager(storage, async () => conn, createUiService(), logger);
@@ -214,16 +250,16 @@ describe('OrgManager', () => {
 
     expect(handle?.record).toBe(record);
     expect(mockedCreateOrg).not.toHaveBeenCalled();
-    // First call attempted the fresh-token path; second call loaded by username.
-    expect(authInfoSpy).toHaveBeenNthCalledWith(
-      1,
-      expect.objectContaining({ accessTokenOptions: expect.objectContaining({ accessToken: 'FRESH-token-999' }) })
+    // Token passed as username + accessToken (the @salesforce/core "don't
+    // persist" path); AuthInfo.create is called exactly once, with no save().
+    expect(authInfoSpy).toHaveBeenCalledTimes(1);
+    expect(authInfoSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        username: 'FRESH-token-999',
+        accessTokenOptions: expect.objectContaining({ accessToken: 'FRESH-token-999' })
+      })
     );
-    expect(authInfoSpy).toHaveBeenNthCalledWith(2, { username: 'preview@example.com' });
-    // The fresh token is written through to the existing auth record.
-    expect(saveMock).toHaveBeenCalledWith(
-      expect.objectContaining({ accessToken: 'FRESH-token-999', instanceUrl: 'https://fresh.my.salesforce.com' })
-    );
+    expect(saveMock).not.toHaveBeenCalled();
   });
 
   it('EXPIRED on retrieve → deletes the stale record and creates a fresh org', async () => {
@@ -263,6 +299,26 @@ describe('OrgManager', () => {
     expect(storage.deleteMock).toHaveBeenCalledWith('00Dprv000000000AAA');
     expect(mockedCreateOrg).toHaveBeenCalled();
     expect(handle?.record).toBe(newRecord);
+  });
+
+  it('transient transport error with a "not found" MESSAGE (no structured code) propagates — never deletes a live org', async () => {
+    const record = baseRecord();
+    const storage = createStorage([record]);
+    // Node DNS failure: the message contains "ENOTFOUND"/"not found" wording but
+    // carries NO structured errorCode/httpCode. It must NOT be misclassified as a
+    // gone org (which would destructively delete + recreate a still-live org).
+    const dnsError = new Error('getaddrinfo ENOTFOUND host not found');
+    const { conn } = createSourceConnection('00Dsrc000000000AAA', async () => {
+      throw dnsError;
+    });
+    jest.spyOn(AuthInfo, 'create').mockResolvedValue({} as any);
+    jest.spyOn(Connection, 'create').mockResolvedValue({} as any);
+
+    const manager = new OrgManager(storage, async () => conn, createUiService(), logger);
+
+    await expect(manager.getOrCreatePreviewOrg()).rejects.toBe(dnsError);
+    expect(storage.deleteMock).not.toHaveBeenCalled();
+    expect(mockedCreateOrg).not.toHaveBeenCalled();
   });
 
   it('permanent FAILED on retrieve → treated as expired → delete + recreate (no stale-token reuse)', async () => {

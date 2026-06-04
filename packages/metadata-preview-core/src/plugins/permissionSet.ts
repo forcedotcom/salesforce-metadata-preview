@@ -37,15 +37,11 @@ export class PermissionSetMetadata implements PreviewPlugin {
   }
 
   private async getPermissionSetId(orgContext: PluginOrgContext, permSetName: string): Promise<string | undefined> {
-    try {
-      const escapedName = permSetName.replace(/'/g, "\\'");
-      const query = `SELECT Id FROM PermissionSet WHERE Name = '${escapedName}'`;
+    const escapedName = permSetName.replace(/'/g, "\\'");
+    const query = `SELECT Id FROM PermissionSet WHERE Name = '${escapedName}'`;
 
-      const result = await orgContext.querySingleRecord<PermissionSetRecord>(query, { tooling: false });
-      return result?.Id;
-    } catch (error) {
-      orgContext.logger.error('Failed to query permission set', { permSetName, error });
-      return undefined;
-    }
+    // undefined => genuinely no such permission set; real query failures propagate.
+    const result = await orgContext.querySingleRecord<PermissionSetRecord>(query, { tooling: false });
+    return result?.Id;
   }
 }

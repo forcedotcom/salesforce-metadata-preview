@@ -14,10 +14,14 @@ export const deployMetadata = async (
   connection: Connection,
   sourcePaths: { fsPaths: string[] },
   rootLogger: ILogger,
-  timeout?: number
+  timeout?: number,
+  username?: string
 ) => {
   const logger = rootLogger.child('DeployMetadataService');
-  logger.debug(`Deploying metadata to org/username: ${connection.getUsername()}`);
+  // Log the human username, not `connection.getUsername()` — a preview
+  // connection is built from the access token, so getUsername() would return
+  // the opaque token (a credential we must never log).
+  logger.debug(`Deploying metadata to org/username: ${username ?? '<preview-org>'}`);
 
   const componentSet = ComponentSet.fromSource(sourcePaths.fsPaths);
   const deploy = await componentSet.deploy({

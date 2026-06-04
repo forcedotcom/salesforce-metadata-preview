@@ -150,7 +150,8 @@ describe('DeployMetadataStep', () => {
       context.connection,
       { fsPaths: ['/custom/path'] },
       context.logger,
-      expect.anything()
+      expect.anything(),
+      'preview@example.com'
     );
   });
 });

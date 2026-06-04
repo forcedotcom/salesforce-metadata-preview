@@ -37,15 +37,13 @@ export class ApexClassMetadata implements PreviewPlugin {
   }
 
   private async getApexClassId(orgContext: PluginOrgContext, className: string): Promise<string | undefined> {
-    try {
-      const escapedName = className.replace(/'/g, "\\'");
-      const query = `SELECT Id FROM ApexClass WHERE Name = '${escapedName}'`;
+    const escapedName = className.replace(/'/g, "\\'");
+    const query = `SELECT Id FROM ApexClass WHERE Name = '${escapedName}'`;
 
-      const result = await orgContext.querySingleRecord<ApexClassRecord>(query, { tooling: true });
-      return result?.Id;
-    } catch (error) {
-      orgContext.logger.error('Failed to query apex class', { className, error });
-      return undefined;
-    }
+    // `querySingleRecord` returns undefined only for a genuine no-rows result;
+    // real query failures (auth, permission, network) propagate so they aren't
+    // misreported as "not found".
+    const result = await orgContext.querySingleRecord<ApexClassRecord>(query, { tooling: true });
+    return result?.Id;
   }
 }

@@ -1,4 +1,4 @@
-import { Connection, Org, User, UserFields } from '@salesforce/core';
+import { Connection, Org, User } from '@salesforce/core';
 import { ILogger } from '../../../../sdk/logger';
 import { isSalesforceError } from '../../../../sdk/salesforceError';
 
@@ -17,37 +17,47 @@ function isDuplicatePermsetError(error: unknown): boolean {
 }
 
 /**
- * Create User and retrieve user fields from a connection.
+ * Assign permission sets to the preview-org user.
  *
- * Phase 4c: takes a `Connection` directly. `User.create({ org })` requires an
- * `Org` instance, so this is the second `Org.create({ connection })` site we
- * add — but it's still inside the runtime, which the boundary grep tolerates
- * because it's required by `User.create` API surface.
+ * `userId` is the preview user's 15/18-char Id (`PreviewOrgRecord.userId`,
+ * captured from `PreviewOrgInfo.User` at create time) — passed in rather than
+ * resolved here on purpose. The two obvious "resolve it from the connection"
+ * routes both fail on a preview connection:
+ *   - `connection.identity()` hits `/services/oauth2/...` which the scoped
+ *     preview-org token rejects (`Bad_Id` / `ERROR_HTTP_404`).
+ *   - `User.retrieve(username)` internally does `AuthInfo.create({ username })`,
+ *     re-reading the global `~/.sfdx` auth store — breaks host-agnosticism and
+ *     anyway `getUsername()` returns the opaque token here, not a username.
+ * Since the id is already known and persisted, we use it directly: no identity
+ * call, no auth-store read. `User.create({ org })` + `assignPermissionSets`
+ * only needs the org-wrapped connection (`PermissionSetAssignment.init(org)`),
+ * which works fine over the in-memory preview connection.
+ *
+ * `username` is used only for the log line.
  */
-async function createUserFromConnection(connection: Connection): Promise<{ user: User; fields: UserFields }> {
-  const username = connection.getUsername()!;
+export const assignPermset = async (
+  connection: Connection,
+  userId: string,
+  username: string,
+  permsetNames: string[],
+  rootLogger: ILogger
+) => {
+  const logger = rootLogger.child('AssignPermset');
+  logger.info(`Assigning ${permsetNames.length} permset(s) to ${username}`, { permsetNames });
+
+  if (!userId) {
+    throw new Error('Preview-org record is missing userId; cannot assign permission sets');
+  }
+
   const org = await Org.create({ connection });
   const user: User = await User.create({ org });
-  const fields: UserFields = await user.retrieve(username);
-  return { user, fields };
-}
-
-/**
- * Assign permission sets to the connection's user. Phase 4c signature: takes
- * a `Connection` instead of `Org`.
- */
-export const assignPermset = async (connection: Connection, permsetNames: string[], rootLogger: ILogger) => {
-  const logger = rootLogger.child('AssignPermset');
-  logger.info(`Assigning ${permsetNames.length} permset(s) to ${connection.getUsername()}`, { permsetNames });
-
-  const { user, fields } = await createUserFromConnection(connection);
 
   let assignedCount = 0;
   let skippedCount = 0;
 
   for (const permset of permsetNames) {
     try {
-      await user.assignPermissionSets(fields.id, [permset]);
+      await user.assignPermissionSets(userId, [permset]);
       assignedCount++;
       logger.debug(`Successfully assigned ${permset} to user`);
     } catch (error: unknown) {
