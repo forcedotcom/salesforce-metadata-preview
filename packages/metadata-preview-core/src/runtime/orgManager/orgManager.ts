@@ -18,9 +18,8 @@ interface PreviewOrgCredentials {
 }
 
 /**
- * Handle returned from `getOrCreatePreviewOrg`: a usable Connection paired
- * with the persisted PreviewOrgRecord (so callers can read pipeline state
- * like `isDeploymentDone` without re-fetching from storage).
+ * A usable preview-org Connection paired with its persisted record, so callers
+ * can read pipeline state (`isDeploymentDone`, etc.) without re-reading storage.
  */
 export interface PreviewOrgHandle {
   connection: Connection;
@@ -28,19 +27,14 @@ export interface PreviewOrgHandle {
 }
 
 /**
- * Manages a single preview org instance throughout its lifecycle.
+ * Manages a preview org's lifecycle: reuse an existing org for the source org,
+ * or create one when none is usable.
  *
- * Phase 4c: the manager no longer reaches into `~/.sfdx`. It consumes the
- * host-supplied `IPreviewStorage` for record persistence and a
- * `getSourceConnection` callback for source-org access. Its direct
- * `@salesforce/core` use is intentionally non-persisting: `buildConnection`
- * mints an in-memory `Connection` from the live access token (no auth file
- * read or write — see its JSDoc), and the reuse path uses `Connection`
- * (`sourceConnection.tooling…retrieve(...)` to re-read the `PreviewOrgInfo`
- * record, and `refreshAuth()` as a liveness probe). No `AuthInfo.save()`,
- * `Org.create`, or auth-file access happens here — credential persistence is
- * the host's `IPreviewStorage` concern, so the runtime stays host-agnostic and
- * never assumes a writable global auth store.
+ * Record persistence is the host's concern (via `IPreviewStorage`), and source-org
+ * access comes from the injected `getSourceConnection` callback. The only direct
+ * `@salesforce/core` use is `buildConnection`, which builds an in-memory
+ * `Connection` from the access token without touching any auth store — so the
+ * runtime never assumes a writable `~/.sfdx`.
  */
 export class OrgManager {
   public readonly storage: IPreviewStorage;
@@ -77,8 +71,8 @@ export class OrgManager {
     const candidates = records.filter(r => r.sourceOrgId === sourceOrgId);
 
     for (const record of candidates) {
-      // Cheap advisory pre-filter: skip obviously-dead entries before a Tooling
-      // roundtrip. The authoritative liveness check is `fetchFreshCredentials`.
+      // Cheap pre-filter to skip obviously-expired entries before a Tooling
+      // roundtrip; `fetchFreshCredentials` is the authoritative liveness check.
       if (isExpired(record)) {
         this.logger.debug('Preview org has expired', {
           username: record.username,
@@ -88,23 +82,14 @@ export class OrgManager {
       }
 
       try {
-        // Refresh-on-fetch: re-read the PreviewOrgInfo record via the source
-        // connection to obtain the preview-org token.
         const credentials = await fetchFreshCredentials(record, sourceConnection, this.logger);
 
-        // Build + liveness-probe the connection. IMPORTANT: today's Tooling API
-        // does NOT refresh the token on `retrieve()` — it returns the same token
-        // minted once at creation (hard ~2h TTL) while the org lives ~24h. So in
-        // the post-TTL window `retrieve()` hands back a CREATED record with an
-        // EXPIRED token. Two things can then reject that dead token:
-        //   1. `buildConnection` itself — `@salesforce/core` makes a network
-        //      identity (`userinfo`) call while constructing from a JWT, which
-        //      throws `AuthCodeUsernameRetrievalError` for an expired token.
-        //   2. the explicit `refreshAuth` liveness probe.
-        // Either way the org is alive but un-authable, so we treat it as expired:
-        // delete the stale record and recreate (the original behavior). When the
-        // server ships token-refresh-on-retrieve, both checks pass and this is a
-        // cheap no-op — forward-compatible.
+        // The preview-org token has a ~2h TTL while the org lives ~24h, and the
+        // Tooling API does not yet refresh the token on `retrieve()`. So a
+        // CREATED record can still hand back an expired token, which either
+        // `buildConnection` (a JWT identity call rejects it) or the `refreshAuth`
+        // probe will reject. Either way, treat it as expired and recreate rather
+        // than surfacing a raw auth error.
         let connection: Connection;
         try {
           connection = await buildConnection(credentials);
@@ -115,10 +100,6 @@ export class OrgManager {
           if (buildError instanceof PreviewOrgExpiredError) {
             throw buildError;
           }
-          // A construction failure here means the re-fetched token can't
-          // authenticate (expired / rejected by the identity endpoint). Treat
-          // it as an expired org so the catch below recreates, rather than
-          // surfacing a cryptic `@salesforce/core` auth error to the user.
           this.logger.info('Preview-org token could not authenticate; recreating', {
             username: record.username,
             reason: buildError instanceof Error ? buildError.message : String(buildError)
@@ -130,11 +111,9 @@ export class OrgManager {
         return { connection, record };
       } catch (error) {
         if (error instanceof PreviewOrgExpiredError) {
-          // The org is gone server-side. Delete the stale local record so the
-          // next pass (or the create path below) doesn't keep finding it, then
-          // try the next candidate. Tolerate a delete failure (mirrors
-          // deleteAllPreviewOrgs / markPreviewOrgDirty) so a stale-file cleanup
-          // error doesn't block recreating a working org.
+          // Drop the stale record so later passes don't keep finding it, then
+          // fall through to the next candidate / create path. A delete failure
+          // shouldn't block recreating a working org, so it's tolerated.
           this.logger.info('Preview org no longer available; deleting stale record', {
             username: record.username
           });
@@ -146,8 +125,8 @@ export class OrgManager {
           }
           continue;
         }
-        // TEMPORARILY_UNAVAILABLE (or any other typed error) must NOT trigger a
-        // recreate here — bubble it up so the step-retry layer can decide.
+        // TEMPORARILY_UNAVAILABLE (and any other typed error) bubbles up for the
+        // step-retry layer to decide — it must not trigger a recreate here.
         throw error;
       }
     }
@@ -237,34 +216,21 @@ export class OrgManager {
 }
 
 /**
- * Build a `Connection` from preview-org credentials WITHOUT touching any
- * persistent auth store.
+ * Build an in-memory `Connection` from preview-org credentials without touching
+ * any auth store, so the runtime never needs a writable `~/.sfdx` (a server host
+ * may have none, and concurrent tenants would race on shared auth files).
  *
- * The runtime is host-agnostic: it must not assume a writable global `~/.sfdx`
- * exists (a server host like App Studio's Fastify service may have none, and
- * concurrent tenants sharing one process would race on the same files). So we
- * pass the access token AS the `username`, which routes `@salesforce/core`
- * down its dedicated "use the token for auth and don't persist" branch
- * (`AuthInfo.init` → `matchesOpaqueAccessToken`): it populates accessToken /
- * instanceUrl / orgId entirely in memory, never calls `AuthInfo.save()`, and
- * never reads or writes an auth file. (Passing a real `username` alongside
- * `accessTokenOptions` is what previously forced a disk write and the
- * `AuthInfoOverwriteError` recovery dance — both gone now.)
+ * Passing the access token as the `username` routes `@salesforce/core` down its
+ * "use the token for auth and don't persist" branch (the token has the opaque
+ * `00D…!…` shape `matchesOpaqueAccessToken` keys off): fields are populated in
+ * memory, nothing is saved. Persisting credentials is the host's `IPreviewStorage`
+ * concern.
  *
- * Credential persistence, if a host wants it, is the host's `IPreviewStorage`
- * responsibility (e.g. VS Code's adapter writes `~/.sfdx`); core stays neutral.
- *
- * NOTE: a Connection built this way reports the ACCESS TOKEN from
- * `getUsername()`, not the human username. Callers needing the real username
- * (logging, permset assignment) must use `record.username`, never
- * `connection.getUsername()`.
+ * Caveat: such a Connection reports the access TOKEN from `getUsername()`, not
+ * the human username — callers that need the real username (logging, permset
+ * assignment) must use `record.username`.
  */
 const buildConnection = async (credentials: PreviewOrgCredentials): Promise<Connection> => {
-  // Pass the access token as BOTH the username and the accessToken: `@salesforce/core`
-  // keys the "don't persist" branch off the username matching its opaque-access-token
-  // shape (`00D…!…`), and a Salesforce session token has exactly that shape. With no
-  // real username supplied, the overwrite-guard (`username && authOptions` → hasFile)
-  // can't match a stored auth file, so it neither writes nor throws.
   const authInfo = await AuthInfo.create({
     username: credentials.accessToken,
     accessTokenOptions: {
@@ -276,14 +242,10 @@ const buildConnection = async (credentials: PreviewOrgCredentials): Promise<Conn
 };
 
 /**
- * Liveness probe for a preview-org Connection. `refreshAuth()` hits the org;
- * preview-org JWTs have no refresh token, so this is purely a "is the token
- * still accepted?" check — it succeeds for a live token and throws for an
- * expired/revoked one. Returns `true` if live, `false` otherwise.
- *
- * This guards the ~12-24h window where the org is alive but the once-minted
- * token has hit its hard ~12h TTL and the server does not yet refresh it on
- * `retrieve()`.
+ * Liveness probe for a preview-org Connection. Preview JWTs have no refresh
+ * token, so `refreshAuth()` is just an "is the token still accepted?" check:
+ * it resolves for a live token and throws for an expired one. Guards the window
+ * where the org is still alive but its once-minted token has hit its TTL.
  */
 const isTokenLive = async (connection: Connection): Promise<boolean> => {
   try {
@@ -295,19 +257,18 @@ const isTokenLive = async (connection: Connection): Promise<boolean> => {
 };
 
 /**
- * Refresh-on-fetch: re-read the `PreviewOrgInfo` Tooling record (via the source
- * connection) to obtain a live JWT for the preview org, instead of trusting the
- * token cached in `IPreviewStorage` (`record.accessToken`).
+ * Re-read the `PreviewOrgInfo` Tooling record (via the source connection) to get
+ * a live JWT for the preview org, rather than trusting the token cached in
+ * `IPreviewStorage`.
  *
- * - `Status === 'CREATED'` + non-null `AccessToken` → return FRESH credentials.
- * - `Status === 'EXPIRED'` / HTTP 404 / null token → throw
- *   {@link PreviewOrgExpiredError} (caller deletes the stale record + recreates).
- * - `Status === 'FAILED'` + `ErrorCode === TEMPORARILY_UNAVAILABLE` → throw
- *   {@link PreviewOrgTemporarilyUnavailableError} (caller must NOT recreate).
- * - Today's-API fallback: if `retrieve()` returns no token (the server hasn't
- *   shipped refresh-on-fetch yet), fall back to the cached
- *   `record.accessToken` / `record.instanceUrl`. When the API starts returning
- *   fresh tokens they simply supersede the cache — zero flag, forward-compatible.
+ * - `CREATED` + non-null `AccessToken` → fresh credentials.
+ * - `EXPIRED` / HTTP 404 / null token → {@link PreviewOrgExpiredError} (caller
+ *   deletes the stale record and recreates).
+ * - `FAILED` + `TEMPORARILY_UNAVAILABLE` → {@link PreviewOrgTemporarilyUnavailableError}
+ *   (caller must NOT recreate).
+ * - No token returned (the API doesn't refresh on `retrieve()` yet) → fall back
+ *   to the cached `record.accessToken`. Once the API returns fresh tokens they
+ *   supersede the cache with no code change.
  */
 const fetchFreshCredentials = async (
   record: PreviewOrgRecord,
@@ -343,10 +304,9 @@ const fetchFreshCredentials = async (
         errorCode: errorCode ?? undefined
       });
     }
-    // A permanent FAILED on a previously-CREATED record (server flipped it to a
-    // terminal failure) means the org is no longer usable. Treat it as expired
-    // so the caller deletes the stale record and recreates — never fall through
-    // to the cached-token path and hand back a Connection built on a dead org.
+    // A terminal FAILED means the org is unusable — treat it as expired (delete +
+    // recreate) rather than falling through to the cached-token path and handing
+    // back a Connection built on a dead org.
     throw new PreviewOrgExpiredError('Preview org is no longer available', {
       errorCode: errorCode ?? undefined
     });
@@ -361,10 +321,9 @@ const fetchFreshCredentials = async (
     };
   }
 
-  // Today's-API fallback: no fresh token returned. Reuse the cached credentials
-  // persisted at create time. A null token on a non-EXPIRED/non-FAILED record
-  // means the API simply isn't returning tokens yet — NOT that the org is gone.
-  logger.debug('refresh-on-fetch returned no token; falling back to cached credentials', {
+  // No fresh token on a non-EXPIRED/non-FAILED record means the API isn't
+  // returning tokens yet (not that the org is gone) — reuse the cached token.
+  logger.debug('No token returned on retrieve; falling back to cached credentials', {
     username: record.username
   });
   return {
@@ -375,15 +334,12 @@ const fetchFreshCredentials = async (
 };
 
 /**
- * True when a jsforce error indicates the record/org is genuinely gone
- * (structured 404 / NOT_FOUND only).
+ * True only when the error carries a structured 404 / NOT_FOUND code.
  *
- * Deliberately keys off the STRUCTURED `errorCode`/`httpCode`, never the message
- * text. A message-regex fallback (e.g. `/not\s*found/i`) is unsafe here: a
- * transient transport error like Node's DNS failure `getaddrinfo ENOTFOUND …`
- * or a proxy "host not found" would match it, get misclassified as a gone org,
- * and trigger a DESTRUCTIVE delete + recreate of a still-live preview org. Only
- * the structured codes reliably mean "the record/org no longer exists".
+ * Keys off the structured `errorCode`/`httpCode`, never the message text: a
+ * transient transport error (e.g. Node's `getaddrinfo ENOTFOUND`) would match a
+ * `/not found/i` regex and get misclassified as a gone org, triggering a
+ * destructive delete + recreate of a still-live preview org.
  */
 const isNotFound = (error: unknown): boolean => {
   if (!(error instanceof Error)) {

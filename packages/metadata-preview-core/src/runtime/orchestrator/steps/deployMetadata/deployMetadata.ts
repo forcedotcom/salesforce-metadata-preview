@@ -3,12 +3,8 @@ import { Connection } from '@salesforce/core';
 import { ILogger } from '../../../../sdk/logger';
 
 /**
- * Deploy a project's source paths to a connection.
- *
- * Takes a `Connection` directly. `sourcePaths` is the value returned by
- * `IProjectFiles.getSourcePaths()` — always an `{ fsPaths: string[] }` shape.
- * `rootLogger` is the engine-scoped logger; this function tags it with
- * `DeployMetadataService`.
+ * Deploy a project's `{ fsPaths }` (from `IProjectFiles.getSourcePaths()`) to
+ * the given preview-org connection. `username` is for logging only.
  */
 export const deployMetadata = async (
   connection: Connection,
@@ -18,9 +14,8 @@ export const deployMetadata = async (
   username?: string
 ) => {
   const logger = rootLogger.child('DeployMetadataService');
-  // Log the human username, not `connection.getUsername()` — a preview
-  // connection is built from the access token, so getUsername() would return
-  // the opaque token (a credential we must never log).
+  // Log the human username, never `connection.getUsername()` — on a preview
+  // connection that returns the access token, which must not be logged.
   logger.debug(`Deploying metadata to org/username: ${username ?? '<preview-org>'}`);
 
   const componentSet = ComponentSet.fromSource(sourcePaths.fsPaths);
@@ -35,7 +30,7 @@ export const deployMetadata = async (
   let timedOut = false;
   let timeoutId: NodeJS.Timeout | undefined;
 
-  // Attach a listener to check the deploy status on each poll
+  // Log deploy progress on each poll.
   const updateHandler = (response: any) => {
     if (timedOut) {
       logger.debug('Ignoring update after timeout');

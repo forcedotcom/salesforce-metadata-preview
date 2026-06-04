@@ -88,13 +88,11 @@ describe('PreviewEngine', () => {
       ui: createUI()
     };
 
-    // Construct engine A, then engine B. Pre-de-globalization, constructing B
-    // would overwrite the process-global slot and redirect A's logging.
     new PreviewEngine({ ...baseCtx, logger: loggerA });
     new PreviewEngine({ ...baseCtx, logger: loggerB });
 
-    // Each engine handed its OWN logger to the runtime; building B did not
-    // replace the logger A threaded in.
+    // Each engine hands its OWN logger to the runtime; constructing B must not
+    // affect the logger A threaded in (no shared/global logger slot).
     const orgManagerLoggers = MockedOrgManager.mock.calls.map(call => call[3]);
     expect(orgManagerLoggers).toHaveLength(2);
     expect(orgManagerLoggers[0]).toBe(loggerA);

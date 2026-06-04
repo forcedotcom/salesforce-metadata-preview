@@ -13,20 +13,16 @@
 export type PreviewOrgRecord = {
   orgId: string;
   /**
-   * The `PreviewOrgInfo` Tooling record id (from `create()`). Used by the
-   * reuse path to re-fetch a live JWT via `retrieve(recordId)`
-   * (refresh-on-fetch). Required on records written by this engine; legacy
-   * records persisted before refresh-on-fetch will lack it and are skipped by
-   * `VSCodePreviewStorage` so they get recreated cleanly.
+   * The `PreviewOrgInfo` Tooling record id. The reuse path re-fetches a live JWT
+   * via `retrieve(recordId)`. A record without it can't be reused, so
+   * `VSCodePreviewStorage` skips such records and recreates the org.
    */
   recordId: string;
   username: string;
   /**
-   * Sensitive — see record-level JSDoc; must be encrypted at rest.
-   *
-   * Advisory/legacy: with refresh-on-fetch the authoritative token comes from
-   * `retrieve(recordId)`. This cached token is only the today's-API fallback
-   * used when `retrieve()` does not yet return a fresh token.
+   * Sensitive — must be encrypted at rest. Only a fallback: the authoritative
+   * token comes from `retrieve(recordId)`; this cached value is used when the
+   * API doesn't return a fresh token.
    */
   accessToken: string;
   instanceUrl: string;

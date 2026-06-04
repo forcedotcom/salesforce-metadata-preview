@@ -1,8 +1,7 @@
 /**
- * Phase 1 smoke test. The package's public surface is type-only at this point,
- * so the test's primary value is forcing a compile of the index barrel and
- * each SDK module against the host TypeScript config. The runtime assertions
- * are intentionally trivial — type checks happen at compile time.
+ * Smoke test for the package's public surface: forces a compile of the index
+ * barrel against a host's TypeScript config and sanity-checks the few runtime
+ * exports (the rest are type-only and verified at compile time).
  */
 import {
   LogLevel,

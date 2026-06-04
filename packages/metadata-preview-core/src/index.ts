@@ -40,9 +40,8 @@ export {
   PREVIEW_ELIGIBILITY_MESSAGES
 } from './sdk/previewOrgErrors';
 
-// Built-in plugin classes. Only the `BotMetadata` alias was exported pre-phase-3;
-// we preserve that exact name for back-compat with any downstream consumers and
-// don't expose `AgentMetadata` itself.
+// Built-in plugin classes. The agent plugin is exported as `BotMetadata` (its
+// established public name); `AgentMetadata` is not exposed.
 export {
   CustomAppMetadata,
   FlowMetadata,
@@ -54,8 +53,5 @@ export {
   getAllPlugins
 } from './plugins';
 
-// The high-level facade. This is the only runtime class hosts need to construct
-// directly. Everything else (`OrgManager`, `PreviewOrchestrator`, `OrgUtilsImpl`,
-// the steps, `createOrg`, `PluginManager`) stays runtime-internal and is
-// reachable via the engine.
+// The facade — the only runtime class hosts construct directly.
 export { PreviewEngine } from './engine/PreviewEngine';

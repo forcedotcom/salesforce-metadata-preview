@@ -19,8 +19,7 @@ export interface BaseStepConfig {
   /**
    * Base delay (ms) before the first retry. The retry layer applies
    * exponential backoff from this base (`retryDelayMs * 2^(attempt-1)`), capped
-   * at {@link maxRetryDelayMs}. Defaults to 1000ms when unset, so steps that do
-   * not opt in keep their historic 1s/2s/4s… backoff.
+   * at {@link maxRetryDelayMs}. Defaults to 1000ms (a 1s/2s/4s… backoff) when unset.
    */
   retryDelayMs?: number;
 

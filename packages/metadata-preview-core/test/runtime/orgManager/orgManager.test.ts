@@ -131,7 +131,7 @@ describe('OrgManager', () => {
     );
   });
 
-  it("today's-API fallback: uses record.accessToken when retrieve() returns no token", async () => {
+  it('falls back to record.accessToken when retrieve() returns no token', async () => {
     const record = baseRecord();
     const storage = createStorage([record]);
     const { conn } = createSourceConnection('00Dsrc000000000AAA', async () => ({

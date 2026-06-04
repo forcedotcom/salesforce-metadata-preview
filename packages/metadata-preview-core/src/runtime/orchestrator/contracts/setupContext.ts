@@ -16,11 +16,9 @@ export interface SetupStepResult {
 }
 
 /**
- * Shared context passed between setup steps.
- *
- * Phase 4c: replaces `org: Org` with `connection: Connection` + `record:
- * PreviewOrgRecord`, and threads `storage` + `projectFiles` so steps don't
- * have to receive them through their own constructors.
+ * Shared context threaded through the setup steps. Carries the preview-org
+ * connection + record, the host services (storage, project files, UI, logger),
+ * and per-step config, so steps don't take their own constructor dependencies.
  */
 export interface SetupContext {
   /** The connection to the preview org being set up. Set by GetOrCreateOrgStep. */
@@ -44,7 +42,7 @@ export interface SetupContext {
   /** Project shape access (source paths to deploy, permission sets to assign). */
   projectFiles: IProjectFiles;
 
-  /** Results from previously executed steps */
+  /** Results of the steps run so far, keyed by step name. */
   results: Map<string, SetupStepResult>;
 
   /** Configuration for individual steps */

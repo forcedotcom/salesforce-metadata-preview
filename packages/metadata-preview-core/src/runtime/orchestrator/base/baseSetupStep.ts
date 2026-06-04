@@ -118,16 +118,13 @@ export abstract class BaseSetupStep implements SetupStepStrategy {
    * Execute with timeout if configured
    */
   private async executeWithTimeout(context: SetupContext): Promise<SetupStepResult> {
-    // Get timeout from step config or context
     const stepConfig = this.getStepConfig(context);
     const timeout = stepConfig?.timeout ?? this.config.timeout;
 
-    // If no timeout configured, execute normally
     if (!timeout) {
       return await this.doExecute(context);
     }
 
-    // Race the execution against a timeout
     let timer: NodeJS.Timeout | undefined;
     try {
       return await Promise.race([

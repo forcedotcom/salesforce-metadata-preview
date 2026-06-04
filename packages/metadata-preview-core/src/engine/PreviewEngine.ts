@@ -35,13 +35,9 @@ const toFailedResult = (
 };
 
 /**
- * Default ILogger that forwards to `console.*`. Used when the host doesn't
- * supply one. Kept package-private; not part of the public API.
- *
- * `child(name)` accumulates component tags and prepends them (`[a] [b] msg`)
- * so the console fallback preserves the same per-component / per-plugin
- * attribution a host logger would — the engine calls `child(...)` for every
- * runtime component and per plugin id.
+ * Default console-backed `ILogger` for when the host supplies none. `child(name)`
+ * accumulates tags and prepends them (`[a] [b] msg`) to preserve per-component /
+ * per-plugin attribution.
  */
 const createConsoleLogger = (tags: readonly string[] = []): ILogger => {
   const prefix = tags.length ? tags.map(t => `[${t}]`).join(' ') + ' ' : '';
@@ -133,10 +129,8 @@ export class PreviewEngine {
     try {
       const outcome = await this.orchestrator.setupPreviewOrg(plugin.metadata.assignPermsets ?? false);
       if (!outcome.ok) {
-        // The orchestrator already surfaced the failure via IUIService. Carry
-        // the typed classification (if the failing step threw a PreviewOrgError)
-        // out to the host so it can route on code/retryable instead of parsing
-        // text; falls back to a generic sentinel when no error was captured.
+        // Carry the typed classification out so the host can route on
+        // code/retryable; falls back to a sentinel when no error was captured.
         return toFailedResult(outcome.error, 'org-setup-failed');
       }
 

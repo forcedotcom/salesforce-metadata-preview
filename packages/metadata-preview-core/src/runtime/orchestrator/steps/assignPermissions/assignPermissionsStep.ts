@@ -4,11 +4,9 @@ import { AssignPermissionsConfig } from '../../contracts/setupStepConfig';
 import { assignPermset } from './assignPermset';
 
 /**
- * Setup step that assigns permission sets to the preview org user.
- *
- * Phase 4c: replaces `scanPermissionSets(context.projectSourcePath)` with
- * `context.projectFiles.listPermissionSets()`, and reads/writes pipeline
- * flags through `context.record` + `context.storage` (no PreviewOrgConfig).
+ * Setup step that assigns the project's permission sets to the preview-org user.
+ * Skips when `assignPermsets` is off or the record is already marked
+ * `isPermsetAssignmentDone`, and persists that flag on success.
  */
 export class AssignPermissionsStep extends BaseSetupStep {
   readonly name = 'assignPermissions';

@@ -46,39 +46,27 @@ export class PreviewOrchestrator {
     this.rootLogger = logger;
     this.logger = logger.child('PreviewOrchestrator');
     this.stepRegistry = new SetupStepRegistry(logger);
-
-    // Register default setup steps
     this.registerDefaultSteps();
   }
 
-  /**
-   * Register the default setup steps
-   */
   private registerDefaultSteps(): void {
     this.stepRegistry.register(new GetOrCreateOrgStep(this.orgManager));
     this.stepRegistry.register(new DeployMetadataStep());
     this.stepRegistry.register(new AssignPermissionsStep());
   }
 
-  /**
-   * Get the step registry for custom step management
-   */
   getStepRegistry(): SetupStepRegistry {
     return this.stepRegistry;
   }
 
   /**
-   * Setup a preview org by executing all registered setup steps.
+   * Run the registered setup steps in order, stopping at the first failure.
    *
-   * Phase 4c: takes the source `Connection` (set on context for steps that
-   * need source-org access) and `assignPermsets` flag. The project source
-   * path now flows through `context.projectFiles`.
-   *
-   * @param assignPermsets Whether to assign permission sets
-   * @param stepConfigs Optional configuration for individual steps
-   * @returns A {@link PreviewSetupOutcome}: `{ ok: true, handle }` on success,
-   *   or `{ ok: false, error }` carrying the failing step's captured error (so
-   *   the engine can surface a typed `PreviewOrgError`'s classification).
+   * @param assignPermsets Whether to assign permission sets.
+   * @param stepConfigs Optional per-step configuration.
+   * @returns `{ ok: true, handle }` on success, or `{ ok: false, error }`
+   *   carrying the failing step's captured error so the engine can surface a
+   *   typed `PreviewOrgError`'s classification.
    */
   async setupPreviewOrg(assignPermsets: boolean = false, stepConfigs?: StepConfigMap): Promise<PreviewSetupOutcome> {
     this.logger.info('Starting preview org setup', { assignPermsets });
@@ -110,8 +98,7 @@ export class PreviewOrchestrator {
 
       if (!result.success) {
         this.logger.error(`Step '${step.name}' failed: ${result.message}`);
-        // Preserve the step's captured error (BaseSetupStep.handleError stores
-        // the original throw on result.error) so the engine can read a typed
+        // Carry the captured error out so the engine can read a typed
         // PreviewOrgError's code/retryable rather than a flat sentinel.
         return { ok: false, error: result.error };
       }

@@ -48,8 +48,8 @@ describe('deployMetadata service', () => {
     expect(result.response.success).toBe(true);
     expect(pollStatus).toHaveBeenCalled();
     expect(onUpdate).toHaveBeenCalled();
-    // onFinish is intentionally no longer registered: the timeout timer is now
-    // cleared deterministically in a finally block on every path.
+    // No onFinish handler is registered — the timeout timer is cleared in a
+    // finally block on every path instead.
     expect(onFinish).not.toHaveBeenCalled();
     updateHandler?.({
       status: 'InProgress',

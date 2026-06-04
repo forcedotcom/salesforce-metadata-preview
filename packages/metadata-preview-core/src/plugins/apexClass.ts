@@ -40,9 +40,7 @@ export class ApexClassMetadata implements PreviewPlugin {
     const escapedName = className.replace(/'/g, "\\'");
     const query = `SELECT Id FROM ApexClass WHERE Name = '${escapedName}'`;
 
-    // `querySingleRecord` returns undefined only for a genuine no-rows result;
-    // real query failures (auth, permission, network) propagate so they aren't
-    // misreported as "not found".
+    // undefined => genuinely no such class; real query failures propagate.
     const result = await orgContext.querySingleRecord<ApexClassRecord>(query, { tooling: true });
     return result?.Id;
   }

@@ -42,13 +42,10 @@ export class VSCodePreviewStorage implements IPreviewStorage {
   }
 
   async save(record: PreviewOrgRecord): Promise<void> {
-    // 1. Persist credentials via AuthInfo. `AuthInfo.create({ accessTokenOptions })`
-    //    throws AuthInfoOverwriteError when an auth file for the username already
-    //    exists on disk — which is the case for every save after the first
-    //    (e.g. markPreviewOrgDirty on a file edit, or afterExecute persisting
-    //    isDeploymentDone). Recover by loading the existing auth and updating it
-    //    in place with the supplied token, so the freshest token wins and the
-    //    update still succeeds instead of being swallowed as a warning.
+    // 1. Persist credentials via AuthInfo. On every save after the first, the
+    //    auth file already exists and AuthInfo.create({ accessTokenOptions })
+    //    throws AuthInfoOverwriteError; recover by loading the existing auth and
+    //    updating the token in place so the newest token wins.
     try {
       const auth = await AuthInfo.create({
         username: record.username,
@@ -131,9 +128,8 @@ export class VSCodePreviewStorage implements IPreviewStorage {
     const instanceUrl = fields.instanceUrl;
     if (!accessToken || !instanceUrl) return undefined;
 
-    // `recordId` is required for refresh-on-fetch (retrieve(recordId)). Legacy
-    // records written before this field existed lack it — skip them so they are
-    // recreated cleanly rather than driving a retrieve(undefined) call.
+    // recordId is required for refresh-on-fetch; skip records without it so they
+    // get recreated cleanly rather than driving a retrieve(undefined) call.
     const recordId = config.get('recordId');
     if (!recordId) return undefined;
 

@@ -1,10 +1,9 @@
 /**
- * Salesforce SObject record shape returned by SOQL. Plugin authors extend
- * this with the specific columns they SELECT (e.g.,
+ * Salesforce SObject record shape returned by SOQL. Plugin authors extend this
+ * with the columns they SELECT (e.g.
  * `interface AppDefinitionRecord extends SObjectRecord { DurableId: string }`).
- *
- * Renamed from `Record` to avoid shadowing TypeScript's global utility type
- * `Record<K, V>` in plugin authors' files.
+ * Named `SObjectRecord` (not `Record`) so it doesn't shadow TypeScript's global
+ * `Record<K, V>` in plugin code.
  */
 import { ILogger } from './logger';
 

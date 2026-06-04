@@ -2,9 +2,7 @@ import { Connection, Org, User } from '@salesforce/core';
 import { ILogger } from '../../../../sdk/logger';
 import { isSalesforceError } from '../../../../sdk/salesforceError';
 
-/**
- * Check if the error is a duplicate permission set assignment error
- */
+/** True when the assignment failed only because the permset is already assigned. */
 function isDuplicatePermsetError(error: unknown): boolean {
   if (!isSalesforceError(error)) {
     return false;
@@ -19,21 +17,13 @@ function isDuplicatePermsetError(error: unknown): boolean {
 /**
  * Assign permission sets to the preview-org user.
  *
- * `userId` is the preview user's 15/18-char Id (`PreviewOrgRecord.userId`,
- * captured from `PreviewOrgInfo.User` at create time) — passed in rather than
- * resolved here on purpose. The two obvious "resolve it from the connection"
- * routes both fail on a preview connection:
- *   - `connection.identity()` hits `/services/oauth2/...` which the scoped
- *     preview-org token rejects (`Bad_Id` / `ERROR_HTTP_404`).
- *   - `User.retrieve(username)` internally does `AuthInfo.create({ username })`,
- *     re-reading the global `~/.sfdx` auth store — breaks host-agnosticism and
- *     anyway `getUsername()` returns the opaque token here, not a username.
- * Since the id is already known and persisted, we use it directly: no identity
- * call, no auth-store read. `User.create({ org })` + `assignPermissionSets`
- * only needs the org-wrapped connection (`PermissionSetAssignment.init(org)`),
- * which works fine over the in-memory preview connection.
- *
- * `username` is used only for the log line.
+ * `userId` is passed in (from `PreviewOrgRecord.userId`) rather than resolved
+ * from the connection because the obvious routes both fail on a preview
+ * connection: `connection.identity()` is rejected by the scoped token, and
+ * `User.retrieve(username)` re-reads the global `~/.sfdx` store (and the
+ * connection's `getUsername()` is the opaque token, not a username). The
+ * assignment itself (`User.assignPermissionSets`) works fine over the in-memory
+ * connection. `username` is used only for logging.
  */
 export const assignPermset = async (
   connection: Connection,

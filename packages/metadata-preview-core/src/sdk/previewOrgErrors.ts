@@ -36,9 +36,8 @@ export abstract class PreviewOrgError extends Error {
 }
 
 /**
- * `create()` was rejected outright (HTTP 400 eligibility/precondition failure,
- * or today's `FIELD_INTEGRITY_EXCEPTION`). Never retryable — a fresh create
- * with the same identity would fail identically.
+ * `create()` was rejected outright (an eligibility/precondition failure). Never
+ * retryable — a fresh create with the same identity would fail identically.
  */
 export class PreviewOrgIneligibleError extends PreviewOrgError {
   readonly code = 'PREVIEW_ORG_INELIGIBLE';

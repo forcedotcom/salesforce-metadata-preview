@@ -92,8 +92,8 @@ export function activate(context: vscode.ExtensionContext): void {
 }
 
 export function deactivate(): void {
-  // The engine holds its logger as instance state (no process-global slot), so
-  // disposing the engine/output channel is all that's needed at teardown.
+  // Disposing the output channel is all that's needed — the engine holds no
+  // global state of its own.
   outputChannel?.dispose();
   outputChannel = undefined;
 }
