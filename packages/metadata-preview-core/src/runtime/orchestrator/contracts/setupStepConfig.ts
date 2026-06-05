@@ -56,10 +56,7 @@ export interface AssignPermissionsConfig extends BaseStepConfig {
   excludedPermsets?: string[];
 }
 
-/**
- * Configuration for get or create org step
- */
-// eslint-disable-next-line @typescript-eslint/no-empty-interface
+/** Configuration for the get-or-create-org step. */
 export interface GetOrCreateOrgConfig extends BaseStepConfig {}
 
 /**

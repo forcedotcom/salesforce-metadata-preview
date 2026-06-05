@@ -193,7 +193,6 @@ describe('orgContext', () => {
 
   describe('real-world implementation examples', () => {
     let mockUIService: IUIService;
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
     let mockConnection: any;
 
     beforeEach(() => {
@@ -223,7 +222,6 @@ describe('orgContext', () => {
           query: string,
           options: { tooling?: boolean }
         ): Promise<T | undefined> => {
-          // eslint-disable-next-line @typescript-eslint/no-explicit-any
           const result: any = options.tooling
             ? await mockConnection.tooling.query(query)
             : await mockConnection.query(query);
@@ -254,7 +252,6 @@ describe('orgContext', () => {
           query: string,
           options: { tooling?: boolean }
         ): Promise<T | undefined> => {
-          // eslint-disable-next-line @typescript-eslint/no-explicit-any
           const result: any = options.tooling
             ? await mockConnection.tooling.query(query)
             : await mockConnection.query(query);
@@ -288,7 +285,6 @@ describe('orgContext', () => {
           query: string,
           options: { tooling?: boolean }
         ): Promise<T | undefined> => {
-          // eslint-disable-next-line @typescript-eslint/no-explicit-any
           const result: any = options.tooling
             ? await mockConnection.tooling.query(query)
             : await mockConnection.query(query);
@@ -319,7 +315,6 @@ describe('orgContext', () => {
           options: { tooling?: boolean }
         ): Promise<T | undefined> => {
           return await mockUIService.withProgress('Querying Salesforce...', async () => {
-            // eslint-disable-next-line @typescript-eslint/no-explicit-any
             const result: any = options.tooling
               ? await mockConnection.tooling.query(query)
               : await mockConnection.query(query);
@@ -342,7 +337,6 @@ describe('orgContext', () => {
           options: { tooling?: boolean }
         ): Promise<T | undefined> => {
           try {
-            // eslint-disable-next-line @typescript-eslint/no-explicit-any
             const result: any = options.tooling
               ? await mockConnection.tooling.query(query)
               : await mockConnection.query(query);

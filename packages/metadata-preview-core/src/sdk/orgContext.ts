@@ -8,13 +8,11 @@
 import { ILogger } from './logger';
 
 export type SObjectRecord = {
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
   [field: string]: any;
   Id?: string;
   attributes?: {
     type: string;
     url: string;
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
     [prop: string]: any;
   };
 };

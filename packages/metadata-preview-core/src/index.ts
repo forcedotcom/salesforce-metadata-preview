@@ -23,6 +23,7 @@ export type { Connection } from '@salesforce/core';
 export type { PluginMetadata } from './sdk/pluginMetadata';
 export type { PreviewPlugin } from './sdk/previewPlugin';
 export type { SObjectRecord, PluginOrgContext } from './sdk/orgContext';
+export { escapeSoql } from './sdk/soql';
 export type { SalesforceError } from './sdk/salesforceError';
 export { isSalesforceError } from './sdk/salesforceError';
 

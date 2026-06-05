@@ -1,4 +1,4 @@
-import { PluginMetadata, PreviewPlugin, PluginOrgContext, SObjectRecord } from '../sdk';
+import { PluginMetadata, PreviewPlugin, PluginOrgContext, SObjectRecord, escapeSoql } from '../sdk';
 import * as path from 'path';
 
 interface FlexiPageRecord extends SObjectRecord {
@@ -37,7 +37,7 @@ export class FlexiPageMetadata implements PreviewPlugin {
   }
 
   private async getFlexiPageId(orgContext: PluginOrgContext, flexiPageName: string): Promise<string | undefined> {
-    const escapedName = flexiPageName.replace(/'/g, "\\'");
+    const escapedName = escapeSoql(flexiPageName);
     const query = `SELECT Id FROM FlexiPage WHERE DeveloperName='${escapedName}'`;
 
     // undefined => genuinely no such page; real query failures propagate.

@@ -112,6 +112,28 @@ describe('CustomAppMetadata', () => {
       );
     });
 
+    it('strips the .app-meta.xml suffix via path.basename (consistent with the other plugins)', async () => {
+      mockOrgUtils.querySingleRecord = jest.fn().mockResolvedValueOnce({ DurableId: '06m00000000000WAAY' });
+
+      await plugin.getMetadataUIURL(mockOrgUtils, '/force-app/main/default/applications/MyApp.app-meta.xml');
+
+      expect(mockOrgUtils.querySingleRecord).toHaveBeenCalledWith(
+        "SELECT DurableId FROM AppDefinition WHERE DeveloperName = 'MyApp'",
+        { tooling: false }
+      );
+    });
+
+    it('escapes a backslash in the app name so it cannot break out of the SOQL literal', async () => {
+      mockOrgUtils.querySingleRecord = jest.fn().mockResolvedValueOnce({ DurableId: '06m00000000000BAAY' });
+
+      await plugin.getMetadataUIURL(mockOrgUtils, "/force-app/main/default/applications/Bad\\'App.app-meta.xml");
+
+      expect(mockOrgUtils.querySingleRecord).toHaveBeenCalledWith(
+        "SELECT DurableId FROM AppDefinition WHERE DeveloperName = 'Bad\\\\\\'App'",
+        { tooling: false }
+      );
+    });
+
     it('should use standard API (not tooling) for queries', async () => {
       mockOrgUtils.querySingleRecord = jest.fn().mockResolvedValueOnce({ DurableId: '06m000000000005AAA' });
 
@@ -176,7 +198,7 @@ describe('CustomAppMetadata', () => {
       mockOrgUtils.querySingleRecord = jest.fn().mockResolvedValue(undefined);
 
       await expect(plugin.getMetadataUIURL(mockOrgUtils, '/invalid/path.txt')).rejects.toThrow(
-        "App 'path' not found in org"
+        "App 'path.txt' not found in org"
       );
     });
 

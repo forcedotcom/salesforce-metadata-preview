@@ -1,4 +1,4 @@
-import { PluginMetadata, PreviewPlugin, PluginOrgContext, SObjectRecord } from '../sdk';
+import { PluginMetadata, PreviewPlugin, PluginOrgContext, SObjectRecord, escapeSoql } from '../sdk';
 import * as path from 'path';
 
 interface ApexClassRecord extends SObjectRecord {
@@ -37,7 +37,7 @@ export class ApexClassMetadata implements PreviewPlugin {
   }
 
   private async getApexClassId(orgContext: PluginOrgContext, className: string): Promise<string | undefined> {
-    const escapedName = className.replace(/'/g, "\\'");
+    const escapedName = escapeSoql(className);
     const query = `SELECT Id FROM ApexClass WHERE Name = '${escapedName}'`;
 
     // undefined => genuinely no such class; real query failures propagate.

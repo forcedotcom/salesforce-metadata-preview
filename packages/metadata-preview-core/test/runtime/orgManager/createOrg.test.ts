@@ -473,7 +473,6 @@ describe('createOrg', () => {
       get: jest.fn(async () => undefined),
       save: jest.fn(async () => {
         // Non-Error throw exercises the String(error) fallback path.
-        // eslint-disable-next-line @typescript-eslint/no-throw-literal
         throw 'weird';
       }),
       delete: jest.fn(async () => undefined)

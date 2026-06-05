@@ -1,4 +1,4 @@
-import { PluginMetadata, PreviewPlugin, PluginOrgContext, SObjectRecord } from '../sdk';
+import { PluginMetadata, PreviewPlugin, PluginOrgContext, SObjectRecord, escapeSoql } from '../sdk';
 import * as path from 'path';
 
 interface CustomObjectRecord extends SObjectRecord {
@@ -40,7 +40,7 @@ export class CustomObjectMetadata implements PreviewPlugin {
   }
 
   private async getCustomObjectId(orgContext: PluginOrgContext, objectName: string): Promise<string | undefined> {
-    const escapedName = objectName.replace(/'/g, "\\'");
+    const escapedName = escapeSoql(objectName);
     const query = `SELECT Id FROM CustomObject WHERE DeveloperName = '${escapedName}'`;
 
     // undefined => genuinely no such object; real query failures propagate.

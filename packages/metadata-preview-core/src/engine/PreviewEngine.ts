@@ -42,16 +42,11 @@ const toFailedResult = (
 const createConsoleLogger = (tags: readonly string[] = []): ILogger => {
   const prefix = tags.length ? tags.map(t => `[${t}]`).join(' ') + ' ' : '';
   return {
-    // eslint-disable-next-line no-console
     debug: (message, ...args) => console.debug(`${prefix}${message}`, ...args),
-    // eslint-disable-next-line no-console
     info: (message, ...args) => console.info(`${prefix}${message}`, ...args),
-    // eslint-disable-next-line no-console
     warn: (message, ...args) => console.warn(`${prefix}${message}`, ...args),
+    // Only forward `error` when present, so the fallback doesn't print a trailing `undefined`.
     error: (message, error, ...args) =>
-      // Only forward `error` when present, so the fallback doesn't print a
-      // trailing `undefined`.
-      // eslint-disable-next-line no-console
       error !== undefined
         ? console.error(`${prefix}${message}`, error, ...args)
         : console.error(`${prefix}${message}`, ...args),

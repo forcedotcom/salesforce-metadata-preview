@@ -148,7 +148,7 @@ describe('IUIService', () => {
         showError: jest.fn(),
         showWarning: jest.fn(),
         showInfo: jest.fn(),
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+
         withProgress: mockWithProgress as any
       };
 
@@ -237,7 +237,7 @@ describe('IUIService', () => {
         showError: jest.fn(),
         showWarning: jest.fn(),
         showInfo: jest.fn(),
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+
         withProgress: mockWithProgress as any
       };
 
@@ -259,9 +259,8 @@ describe('IUIService', () => {
         showErrorMessage: jest.fn(),
         showWarningMessage: jest.fn(),
         showInformationMessage: jest.fn(),
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+
         withProgress: jest.fn(async (_options: any, task: any) => {
-          // eslint-disable-next-line @typescript-eslint/no-explicit-any
           return await task({ report: () => {} }, {} as any);
         })
       };
@@ -279,7 +278,7 @@ describe('IUIService', () => {
         withProgress: async <T>(title: string, task: () => Promise<T>): Promise<T> => {
           return mockVSCodeWindow.withProgress(
             { location: 15, title },
-            // eslint-disable-next-line @typescript-eslint/no-explicit-any
+
             async (_progress: any, _token: any) => await task()
           );
         }

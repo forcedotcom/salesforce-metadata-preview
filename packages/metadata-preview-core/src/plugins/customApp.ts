@@ -1,7 +1,8 @@
 /**
  * Plugin for previewing Salesforce Custom Applications
  */
-import { PluginMetadata, PreviewPlugin, PluginOrgContext, SObjectRecord } from '../sdk';
+import * as path from 'path';
+import { PluginMetadata, PreviewPlugin, PluginOrgContext, SObjectRecord, escapeSoql } from '../sdk';
 
 interface AppDefinitionRecord extends SObjectRecord {
   DurableId: string;
@@ -19,8 +20,7 @@ export class CustomAppMetadata implements PreviewPlugin {
   };
 
   async getMetadataUIURL(orgContext: PluginOrgContext, filePath: string): Promise<string> {
-    // Extract app name from file path (e.g., MyApp.app-meta.xml -> MyApp)
-    const appName = filePath?.split('/').pop()?.split('.')[0];
+    const appName = path.basename(filePath, '.app-meta.xml');
     if (!appName) {
       orgContext.logger.error('Failed to extract app name from file path', { filePath });
       throw new Error('Unable to determine app name from file path');
@@ -38,7 +38,7 @@ export class CustomAppMetadata implements PreviewPlugin {
   }
 
   private async getAppDefinitionDurableId(orgContext: PluginOrgContext, appName: string): Promise<string | undefined> {
-    const escapedAppName = appName.replace(/'/g, "\\'");
+    const escapedAppName = escapeSoql(appName);
 
     // Match DeveloperName with `=`, not `LIKE`: under LIKE an app name's
     // underscores act as wildcards and can resolve the wrong app. The Label

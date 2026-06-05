@@ -29,7 +29,7 @@ describe('salesforceError', () => {
   describe('isSalesforceError', () => {
     it('should return true for an Error with errorCode', () => {
       const error = new Error('Test error');
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+
       (error as any).errorCode = 'INVALID_FIELD';
 
       expect(isSalesforceError(error)).toBe(true);
@@ -69,7 +69,7 @@ describe('salesforceError', () => {
 
     it('should return true for an Error with errorCode set to undefined', () => {
       const error = new Error('Test error');
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+
       (error as any).errorCode = undefined;
 
       expect(isSalesforceError(error)).toBe(true);
@@ -77,7 +77,7 @@ describe('salesforceError', () => {
 
     it('should return true for an Error with errorCode set to empty string', () => {
       const error = new Error('Test error');
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+
       (error as any).errorCode = '';
 
       expect(isSalesforceError(error)).toBe(true);
@@ -104,11 +104,11 @@ describe('salesforceError', () => {
 
     it('should handle errors with additional properties', () => {
       const error = new Error('Test error');
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+
       (error as any).errorCode = 'ERROR_CODE';
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+
       (error as any).statusCode = 400;
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+
       (error as any).fields = ['field1', 'field2'];
 
       expect(isSalesforceError(error)).toBe(true);
@@ -118,7 +118,7 @@ describe('salesforceError', () => {
   describe('type narrowing', () => {
     it('should allow accessing errorCode after type guard', () => {
       const error: unknown = new Error('Test');
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+
       (error as any).errorCode = 'SOME_CODE';
 
       if (isSalesforceError(error)) {
@@ -133,7 +133,7 @@ describe('salesforceError', () => {
 
     it('should not allow accessing errorCode without type guard', () => {
       const error: unknown = new Error('Test');
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+
       (error as any).errorCode = 'SOME_CODE';
 
       // This would be a TypeScript compile error without type guard
@@ -150,11 +150,11 @@ describe('salesforceError', () => {
     it('should handle Salesforce API error response', () => {
       // Simulating a typical Salesforce API error
       const apiError = new Error('Invalid field');
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+
       (apiError as any).errorCode = 'INVALID_FIELD';
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+
       (apiError as any).fields = ['Email'];
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+
       (apiError as any).statusCode = 400;
 
       expect(isSalesforceError(apiError)).toBe(true);
@@ -176,7 +176,7 @@ describe('salesforceError', () => {
 
       try {
         const sfError = new Error('Salesforce error');
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+
         (sfError as any).errorCode = 'DUPLICATE_VALUE';
         throw sfError;
       } catch (e) {
@@ -190,10 +190,10 @@ describe('salesforceError', () => {
     it('should filter array of mixed errors', () => {
       const error1 = new Error('Error 1');
       const error2 = new Error('Error 2');
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+
       (error2 as any).errorCode = 'SF_ERROR';
       const error3 = new Error('Error 3');
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+
       (error3 as any).errorCode = 'ANOTHER_SF_ERROR';
 
       const errors = [error1, error2, error3];

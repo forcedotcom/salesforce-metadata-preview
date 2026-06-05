@@ -40,7 +40,7 @@
     "test": "jest",
     "test:coverage": "jest --coverage",
     "test:watch": "jest --watch",
-    "lint": "echo \"No lint configured\""
+    "lint": "eslint . --ext ts"
   },
   "dependencies": {
     "@salesforce/core": "^8.26.0",

@@ -261,7 +261,6 @@ describe('PreviewEngine', () => {
       metadata: { id: 'p', assignPermsets: false },
       // Throw a non-Error value to exercise the String(error) branch.
       getMetadataUIURL: jest.fn().mockImplementation(async () => {
-        // eslint-disable-next-line @typescript-eslint/no-throw-literal
         throw 'something weird';
       })
     } as any;

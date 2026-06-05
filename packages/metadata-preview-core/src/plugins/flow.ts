@@ -1,4 +1,4 @@
-import { PluginMetadata, PreviewPlugin, PluginOrgContext, SObjectRecord } from '../sdk';
+import { PluginMetadata, PreviewPlugin, PluginOrgContext, SObjectRecord, escapeSoql } from '../sdk';
 import * as path from 'path';
 
 interface FlowRecord extends SObjectRecord {
@@ -37,7 +37,7 @@ export class FlowMetadata implements PreviewPlugin {
   }
 
   private async getFlowDurableId(orgContext: PluginOrgContext, flowApiName: string): Promise<string | undefined> {
-    const escapedName = flowApiName.replace(/'/g, "\\'");
+    const escapedName = escapeSoql(flowApiName);
     const query = `SELECT DurableId FROM FlowVersionView WHERE FlowDefinitionView.ApiName = '${escapedName}' ORDER BY VersionNumber DESC LIMIT 1`;
 
     // undefined => genuinely no such flow; real query failures propagate.

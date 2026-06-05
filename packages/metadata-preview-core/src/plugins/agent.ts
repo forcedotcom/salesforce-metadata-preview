@@ -1,4 +1,4 @@
-import { PluginMetadata, PreviewPlugin, PluginOrgContext, SObjectRecord } from '../sdk';
+import { PluginMetadata, PreviewPlugin, PluginOrgContext, SObjectRecord, escapeSoql } from '../sdk';
 import * as path from 'path';
 
 interface BotRecord extends SObjectRecord {
@@ -37,7 +37,7 @@ export class AgentMetadata implements PreviewPlugin {
   }
 
   private async getBotId(orgContext: PluginOrgContext, botName: string): Promise<string | undefined> {
-    const escapedName = botName.replace(/'/g, "\\'");
+    const escapedName = escapeSoql(botName);
     const query = `SELECT Id FROM BotDefinition WHERE DeveloperName='${escapedName}'`;
     const result = await orgContext.querySingleRecord<BotRecord>(query, { tooling: false });
     return result?.Id;

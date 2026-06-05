@@ -10,6 +10,7 @@
 export * from './pluginMetadata';
 export * from './previewPlugin';
 export * from './orgContext';
+export * from './soql';
 export * from './salesforceError';
 export * from './previewOrgErrors';
 export * from './logger';

@@ -1,4 +1,4 @@
-import { PluginMetadata, PreviewPlugin, PluginOrgContext, SObjectRecord } from '../sdk';
+import { PluginMetadata, PreviewPlugin, PluginOrgContext, SObjectRecord, escapeSoql } from '../sdk';
 import * as path from 'path';
 
 interface PermissionSetRecord extends SObjectRecord {
@@ -37,7 +37,7 @@ export class PermissionSetMetadata implements PreviewPlugin {
   }
 
   private async getPermissionSetId(orgContext: PluginOrgContext, permSetName: string): Promise<string | undefined> {
-    const escapedName = permSetName.replace(/'/g, "\\'");
+    const escapedName = escapeSoql(permSetName);
     const query = `SELECT Id FROM PermissionSet WHERE Name = '${escapedName}'`;
 
     // undefined => genuinely no such permission set; real query failures propagate.

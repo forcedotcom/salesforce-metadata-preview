@@ -213,7 +213,6 @@ describe('PreviewPlugin', () => {
           const match = filePath.match(/\/(\w+)\.object-meta\.xml$/);
           const objectName = match ? match[1] : 'Unknown';
 
-          // eslint-disable-next-line @typescript-eslint/no-explicit-any
           const result = await orgUtils.querySingleRecord<any>(
             `SELECT Id, DurableId FROM EntityDefinition WHERE QualifiedApiName = '${objectName}'`,
             { tooling: true }
@@ -250,7 +249,6 @@ describe('PreviewPlugin', () => {
           const match = filePath.match(/\/(\w+)\.permissionset-meta\.xml$/);
           const permSetName = match ? match[1] : 'Unknown';
 
-          // eslint-disable-next-line @typescript-eslint/no-explicit-any
           const result = await orgUtils.querySingleRecord<any>(
             `SELECT Id FROM PermissionSet WHERE Name = '${permSetName}'`,
             { tooling: false }
@@ -286,7 +284,6 @@ describe('PreviewPlugin', () => {
           const match = filePath.match(/\/(\w+)\.flow-meta\.xml$/);
           const flowName = match ? match[1] : 'Unknown';
 
-          // eslint-disable-next-line @typescript-eslint/no-explicit-any
           const result = await orgUtils.querySingleRecord<any>(
             `SELECT Id, DurableId FROM FlowDefinition WHERE ApiName = '${flowName}'`,
             { tooling: true }
