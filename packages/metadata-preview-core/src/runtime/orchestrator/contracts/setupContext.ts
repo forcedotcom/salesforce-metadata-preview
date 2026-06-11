@@ -36,7 +36,7 @@ export interface SetupContext {
   /** Engine-scoped structured logger; steps tag it via `logger.child(name)`. */
   logger: ILogger;
 
-  /** Storage for preview-org records (credentials + state). */
+  /** Storage for preview-org records (per-org pipeline state; no credentials). */
   storage: IPreviewStorage;
 
   /** Project shape access (source paths to deploy, permission sets to assign). */

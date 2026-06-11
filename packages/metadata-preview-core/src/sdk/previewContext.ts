@@ -10,7 +10,7 @@ import type { IUIService } from './uiService';
  * persistence, project shape, source-org connection, optional logger / UI.
  */
 export interface PreviewContext {
-  /** Persistence for preview-org records (credentials + state combined). */
+  /** Persistence for preview-org records (per-org pipeline state; no credentials). */
   storage: IPreviewStorage;
   /** Project-shape access (source paths to deploy, permission sets to assign). */
   projectFiles: IProjectFiles;

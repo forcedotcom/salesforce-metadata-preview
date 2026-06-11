@@ -78,7 +78,7 @@ describe('PreviewOrchestrator', () => {
 
   it('executes registered steps in order and returns handle from context', async () => {
     const connection = {} as unknown as Connection;
-    const record = { orgId: 'orgX', username: 'u', accessToken: 't', instanceUrl: 'i' } as PreviewOrgRecord;
+    const record = { orgId: 'orgX', username: 'u', recordId: 'rec', instanceUrl: 'i' } as PreviewOrgRecord;
     const orchestrator = new PreviewOrchestrator(
       { storage: createStorage() } as unknown as OrgManager,
       createProjectFiles(),

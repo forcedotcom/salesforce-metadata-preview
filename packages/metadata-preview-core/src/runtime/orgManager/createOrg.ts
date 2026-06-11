@@ -29,13 +29,17 @@ type PreviewOrgInfoRecord = {
 /**
  * Create a new preview org via the Tooling API and persist the result through
  * the supplied {@link IPreviewStorage}. Reads source details from the given
- * `Connection`; credential and pipeline-state persistence is the host's concern.
+ * `Connection`; pipeline-state persistence is the host's concern.
+ *
+ * The freshly-minted access token is returned separately (never persisted) so
+ * the caller can build the first connection in memory; the saved record carries
+ * no credentials.
  */
 export const createOrg = async (
   sourceConnection: Connection,
   storage: IPreviewStorage,
   rootLogger: ILogger
-): Promise<PreviewOrgRecord> => {
+): Promise<{ record: PreviewOrgRecord; accessToken: string }> => {
   const logger = rootLogger.child('CreateOrg');
   logger.info('Creating new preview org');
 
@@ -156,7 +160,6 @@ export const createOrg = async (
     // Persisted so the reuse path can re-fetch a fresh JWT via retrieve(recordId).
     recordId,
     username: previewOrgInfo.Username,
-    accessToken: previewOrgInfo.AccessToken,
     instanceUrl: previewOrgInfo.LoginUrl,
     loginUrl: previewOrgInfo.LoginUrl,
     userId: previewOrgInfo.User,
@@ -187,5 +190,5 @@ export const createOrg = async (
   }
 
   logger.info('Preview org setup complete', { username: previewOrgInfo.Username });
-  return record;
+  return { record, accessToken: previewOrgInfo.AccessToken };
 };

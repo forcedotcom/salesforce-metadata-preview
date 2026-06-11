@@ -57,7 +57,7 @@ describe('GetOrCreateOrgStep', () => {
 
   it('sets context connection + record and returns success', async () => {
     const connection = {} as Connection;
-    const record = { orgId: 'orgX', username: 'u', accessToken: 't', instanceUrl: 'i' } as PreviewOrgRecord;
+    const record = { orgId: 'orgX', username: 'u', recordId: 'r', instanceUrl: 'i' } as PreviewOrgRecord;
     const orgManager = {
       getOrCreatePreviewOrg: jest.fn(async () => ({ connection, record }))
     } as unknown as OrgManager;
@@ -101,7 +101,6 @@ describe('GetOrCreateOrgStep', () => {
         orgId: 'orgX',
         username: 'u',
         recordId: 'r',
-        accessToken: 't',
         instanceUrl: 'i'
       } as PreviewOrgRecord;
       const getOrCreatePreviewOrg = jest

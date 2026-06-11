@@ -1,14 +1,12 @@
 /**
  * Persistence record for a single preview org. Hosts decide where this lives
- * (disk via @salesforce/core auth files for VS Code, in-memory or Redis-backed
+ * (disk via @salesforce/core config files for VS Code, in-memory or Redis-backed
  * for server hosts) but the engine only ever reads/writes through
  * {@link IPreviewStorage}.
  *
- * SECURITY: `accessToken` is sensitive credential material. Implementations
- * MUST encrypt at rest and avoid logging the value. The VS Code adapter
- * delegates to `@salesforce/core`'s AuthInfo (which encrypts on disk via
- * keychain/keytar). Server-side hosts that swap in a Redis or DB store are
- * responsible for at-rest encryption.
+ * The record carries NO credentials. The live access token is never persisted;
+ * it is re-minted in memory via `retrieve(recordId)` on each reuse. A host's
+ * `IPreviewStorage` therefore holds zero sensitive token material.
  */
 export type PreviewOrgRecord = {
   orgId: string;
@@ -19,12 +17,6 @@ export type PreviewOrgRecord = {
    */
   recordId: string;
   username: string;
-  /**
-   * Sensitive — must be encrypted at rest. Only a fallback: the authoritative
-   * token comes from `retrieve(recordId)`; this cached value is used when the
-   * API doesn't return a fresh token.
-   */
-  accessToken: string;
   instanceUrl: string;
   loginUrl?: string;
   userId?: string;
@@ -36,8 +28,8 @@ export type PreviewOrgRecord = {
 };
 
 /**
- * Host-implemented persistence boundary for preview-org records (credentials
- * plus per-org pipeline state combined). The engine performs all reads and
+ * Host-implemented persistence boundary for preview-org records (per-org
+ * pipeline state; no credentials). The engine performs all reads and
  * writes through this interface — no host-specific persistence primitives
  * (e.g. AuthInfo, StateAggregator, ConfigFile) leak into the runtime.
  */

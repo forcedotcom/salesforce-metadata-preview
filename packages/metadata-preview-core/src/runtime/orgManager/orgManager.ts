@@ -84,12 +84,12 @@ export class OrgManager {
       try {
         const credentials = await fetchFreshCredentials(record, sourceConnection, this.logger);
 
-        // The preview-org token has a ~2h TTL while the org lives ~24h, and the
-        // Tooling API does not yet refresh the token on `retrieve()`. So a
-        // CREATED record can still hand back an expired token, which either
+        // The preview-org token has a ~2h TTL while the org lives ~24h. The
+        // server-side refresh job re-mints the token into the PreviewOrgInfo
+        // record, but if `retrieve()` ever hands back an expired token,
         // `buildConnection` (a JWT identity call rejects it) or the `refreshAuth`
-        // probe will reject. Either way, treat it as expired and recreate rather
-        // than surfacing a raw auth error.
+        // probe will reject it. Either way, treat it as expired and recreate
+        // rather than surfacing a raw auth error.
         let connection: Connection;
         try {
           connection = await buildConnection(credentials);
@@ -133,10 +133,10 @@ export class OrgManager {
 
     this.logger.info('Creating a new preview org');
     return await this.uiService.withProgress('Creating a new preview org...', async () => {
-      const newRecord = await createOrg(sourceConnection, this.storage, this.logger);
+      const { record: newRecord, accessToken } = await createOrg(sourceConnection, this.storage, this.logger);
       const connection = await buildConnection({
         username: newRecord.username,
-        accessToken: newRecord.accessToken,
+        accessToken,
         instanceUrl: newRecord.instanceUrl
       });
       return { connection, record: newRecord };
@@ -180,7 +180,7 @@ export class OrgManager {
 
   /**
    * Delete every preview org belonging to the current source org.
-   * Storage is responsible for cleaning up underlying credentials and metadata.
+   * Storage is responsible for cleaning up the persisted record.
    */
   async deleteAllPreviewOrgs(): Promise<void> {
     this.logger.info('Deleting all preview orgs');
@@ -223,8 +223,8 @@ export class OrgManager {
  * Passing the access token as the `username` routes `@salesforce/core` down its
  * "use the token for auth and don't persist" branch (the token has the opaque
  * `00D…!…` shape `matchesOpaqueAccessToken` keys off): fields are populated in
- * memory, nothing is saved. Persisting credentials is the host's `IPreviewStorage`
- * concern.
+ * memory, nothing is saved. The token is never persisted — it's re-minted per
+ * reuse via `retrieve(recordId)`, so `IPreviewStorage` holds no credentials.
  *
  * Caveat: such a Connection reports the access TOKEN from `getUsername()`, not
  * the human username — callers that need the real username (logging, permset
@@ -258,17 +258,17 @@ const isTokenLive = async (connection: Connection): Promise<boolean> => {
 
 /**
  * Re-read the `PreviewOrgInfo` Tooling record (via the source connection) to get
- * a live JWT for the preview org, rather than trusting the token cached in
- * `IPreviewStorage`.
+ * a live JWT for the preview org. The record carries no token, so a live token
+ * from `retrieve(recordId)` is the only credential source.
  *
  * - `CREATED` + non-null `AccessToken` → fresh credentials.
- * - `EXPIRED` / HTTP 404 / null token → {@link PreviewOrgExpiredError} (caller
- *   deletes the stale record and recreates).
+ * - `EXPIRED` / HTTP 404 → {@link PreviewOrgExpiredError} (caller deletes the
+ *   stale record and recreates).
  * - `FAILED` + `TEMPORARILY_UNAVAILABLE` → {@link PreviewOrgTemporarilyUnavailableError}
  *   (caller must NOT recreate).
- * - No token returned (the API doesn't refresh on `retrieve()` yet) → fall back
- *   to the cached `record.accessToken`. Once the API returns fresh tokens they
- *   supersede the cache with no code change.
+ * - No live token returned → {@link PreviewOrgExpiredError}. There is no cached
+ *   fallback: without a usable token the record is unreusable, so the caller
+ *   deletes it and creates a fresh preview org.
  */
 const fetchFreshCredentials = async (
   record: PreviewOrgRecord,
@@ -305,8 +305,7 @@ const fetchFreshCredentials = async (
       });
     }
     // A terminal FAILED means the org is unusable — treat it as expired (delete +
-    // recreate) rather than falling through to the cached-token path and handing
-    // back a Connection built on a dead org.
+    // recreate) rather than handing back a Connection built on a dead org.
     throw new PreviewOrgExpiredError('Preview org is no longer available', {
       errorCode: errorCode ?? undefined
     });
@@ -321,16 +320,11 @@ const fetchFreshCredentials = async (
     };
   }
 
-  // No fresh token on a non-EXPIRED/non-FAILED record means the API isn't
-  // returning tokens yet (not that the org is gone) — reuse the cached token.
-  logger.debug('No token returned on retrieve; falling back to cached credentials', {
-    username: record.username
+  // No live token and no cached fallback — the record is unreusable, so treat it
+  // as expired and let the caller delete it and recreate the org.
+  throw new PreviewOrgExpiredError('Preview org did not return a usable token', {
+    errorCode: errorCode ?? undefined
   });
-  return {
-    username: record.username,
-    accessToken: record.accessToken,
-    instanceUrl: record.instanceUrl
-  };
 };
 
 /**

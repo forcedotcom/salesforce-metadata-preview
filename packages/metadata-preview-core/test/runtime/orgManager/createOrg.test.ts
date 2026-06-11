@@ -66,13 +66,15 @@ describe('createOrg', () => {
       // The PreviewOrgInfo record id from create() must be persisted so the
       // reuse path can re-fetch a fresh JWT via retrieve(recordId).
       recordId: 'a00xx0000000001AAA',
-      accessToken: 'token',
       instanceUrl: 'https://example.my.salesforce.com',
       sourceOrgId: '00Dsrc000000000AAA',
       userId: '005src000000000AAA',
       expiresAt: '2027-01-01T00:00:00.000Z'
     });
-    expect(result).toBe(records[0]);
+    // The token is returned for the first connection but never persisted.
+    expect(records[0]).not.toHaveProperty('accessToken');
+    expect(result.record).toBe(records[0]);
+    expect(result.accessToken).toBe('token');
   });
 
   it('throws when identity is missing user_id', async () => {

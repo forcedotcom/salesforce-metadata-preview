@@ -7,6 +7,7 @@ export type PreviewOrgFields = {
   orgId: string;
   username: string;
   recordId?: string;
+  instanceUrl?: string;
   loginUrl?: string;
   userId?: string;
 
@@ -34,8 +35,10 @@ export type PreviewOrgFields = {
  */
 export class PreviewOrgConfig extends ConfigFile<ConfigFile.Options, PreviewOrgFields> {
   /**
-   * Automatically encrypt fields matching these patterns
-   * (token, password, secret, etc.)
+   * Safety net: any field whose key matches these patterns is encrypted at rest
+   * by ConfigFile. The current schema persists no such field (no token is
+   * stored — it's re-minted via retrieve(recordId)); this guards against a
+   * future sensitive-named field being added and silently written in plaintext.
    */
   protected static encryptedKeys = [/token/i, /password/i, /secret/i];
 

@@ -27,7 +27,6 @@ describe('@salesforce/metadata-preview-core public surface', () => {
       orgId: '00DXX0000000000',
       username: 'preview@example.com',
       recordId: 'a00XX0000000000',
-      accessToken: 'TOKEN',
       instanceUrl: 'https://example.my.salesforce.com'
     };
     expect(record.orgId).toBe('00DXX0000000000');
@@ -54,7 +53,6 @@ describe('@salesforce/metadata-preview-core public surface', () => {
       orgId: '00DXX0000000001',
       username: 'a@b.c',
       recordId: 'a00XX0000000001',
-      accessToken: 't',
       instanceUrl: 'https://i'
     });
     expect((await storage.list()).length).toBe(1);

@@ -198,7 +198,6 @@ describe('PreviewEngine', () => {
       orgId: 'org',
       username: 'u',
       recordId: 'rec',
-      accessToken: 't',
       instanceUrl: 'i'
     };
     const setupSpy = jest.fn().mockResolvedValue({ ok: true, handle: { connection, record } });
@@ -236,7 +235,6 @@ describe('PreviewEngine', () => {
       orgId: 'org',
       username: 'u',
       recordId: 'rec',
-      accessToken: 't',
       instanceUrl: 'i'
     };
     MockedOrchestrator.prototype.setupPreviewOrg = jest
@@ -271,7 +269,6 @@ describe('PreviewEngine', () => {
       orgId: 'org',
       username: 'u',
       recordId: 'rec',
-      accessToken: 't',
       instanceUrl: 'i'
     };
     MockedOrchestrator.prototype.setupPreviewOrg = jest
