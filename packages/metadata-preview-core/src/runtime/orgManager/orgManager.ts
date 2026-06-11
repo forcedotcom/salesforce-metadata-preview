@@ -1,4 +1,4 @@
-import { AuthInfo, Connection } from '@salesforce/core';
+import { AuthInfo, Connection, matchesOpaqueAccessToken } from '@salesforce/core';
 import { ILogger } from '../../sdk/logger';
 import { IUIService } from '../../sdk/uiService';
 import { IPreviewStorage, PreviewOrgRecord } from '../../sdk/previewStorage';
@@ -12,6 +12,7 @@ import { createOrg } from './createOrg';
 
 /** Live credentials for a preview org, used to build a `Connection`. */
 interface PreviewOrgCredentials {
+  orgId: string;
   username: string;
   accessToken: string;
   instanceUrl: string;
@@ -33,8 +34,9 @@ export interface PreviewOrgHandle {
  * Record persistence is the host's concern (via `IPreviewStorage`), and source-org
  * access comes from the injected `getSourceConnection` callback. The only direct
  * `@salesforce/core` use is `buildConnection`, which builds an in-memory
- * `Connection` from the access token without touching any auth store — so the
- * runtime never assumes a writable `~/.sfdx`.
+ * `Connection` from the access token without touching any auth store (see its
+ * doc for the synthetic-opaque-username mechanism) — so the runtime never assumes
+ * a writable `~/.sfdx`.
  */
 export class OrgManager {
   public readonly storage: IPreviewStorage;
@@ -135,6 +137,7 @@ export class OrgManager {
     return await this.uiService.withProgress('Creating a new preview org...', async () => {
       const { record: newRecord, accessToken } = await createOrg(sourceConnection, this.storage, this.logger);
       const connection = await buildConnection({
+        orgId: newRecord.orgId,
         username: newRecord.username,
         accessToken,
         instanceUrl: newRecord.instanceUrl
@@ -220,23 +223,37 @@ export class OrgManager {
  * any auth store, so the runtime never needs a writable `~/.sfdx` (a server host
  * may have none, and concurrent tenants would race on shared auth files).
  *
- * Passing the access token as the `username` routes `@salesforce/core` down its
- * "use the token for auth and don't persist" branch (the token has the opaque
- * `00D…!…` shape `matchesOpaqueAccessToken` keys off): fields are populated in
- * memory, nothing is saved. The token is never persisted — it's re-minted per
- * reuse via `retrieve(recordId)`, so `IPreviewStorage` holds no credentials.
+ * The trick: hand `AuthInfo.create` a SYNTHETIC opaque-shaped username built from
+ * the orgId (`<orgId>!preview`) rather than the access token. That shape matches
+ * `matchesOpaqueAccessToken`, so `@salesforce/core` takes its "use this for auth
+ * and don't persist" branch — no `retrieveUserInfo` network call, no
+ * `determineOrg`. We then `update()` (in-memory only; it never writes to disk)
+ * with the REAL token, so the Connection authenticates with the real JWT.
  *
- * Caveat: such a Connection reports the access TOKEN from `getUsername()`, not
- * the human username — callers that need the real username (logging, permset
- * assignment) must use `record.username`.
+ * Because `username` stays opaque-shaped, every later `save()` — `determineOrg`
+ * from `Org.create`, `retrieveMaxApiVersion` from a deploy — hits the opaque
+ * guard in `AuthInfo.save` and no-ops, so NO `~/.sfdx/<username>.json` is ever
+ * written. (The previous token-as-username form did not match the regex and fell
+ * through to `retrieveUserInfo → save`, leaking the token to disk.)
+ *
+ * If the orgId is somehow not 00D-shaped the synthetic username wouldn't match
+ * the opaque guard, so the no-persist trick breaks; we throw rather than fall
+ * through to `retrieveUserInfo → save` and re-leak the token by using it as the
+ * username.
  */
 const buildConnection = async (credentials: PreviewOrgCredentials): Promise<Connection> => {
-  const authInfo = await AuthInfo.create({
-    username: credentials.accessToken,
-    accessTokenOptions: {
-      accessToken: credentials.accessToken,
-      instanceUrl: credentials.instanceUrl
-    }
+  const syntheticUsername = `${credentials.orgId}!preview`;
+  if (!matchesOpaqueAccessToken(syntheticUsername)) {
+    throw new Error(
+      `Cannot build a non-persisting preview Connection: orgId "${credentials.orgId}" is not a valid 00D-prefixed id`
+    );
+  }
+
+  const authInfo = await AuthInfo.create({ username: syntheticUsername });
+  // Overwrites the placeholder token with the real one IN MEMORY only.
+  authInfo.update({
+    accessToken: credentials.accessToken,
+    instanceUrl: credentials.instanceUrl
   });
   return await Connection.create({ authInfo });
 };
@@ -314,6 +331,7 @@ const fetchFreshCredentials = async (
   if (status === 'CREATED' && accessToken) {
     logger.debug('Using fresh preview-org token from refresh-on-fetch', { username: record.username });
     return {
+      orgId: record.orgId,
       username: record.username,
       accessToken,
       instanceUrl: loginUrl ?? record.instanceUrl

@@ -14,8 +14,9 @@ export const deployMetadata = async (
   username?: string
 ) => {
   const logger = rootLogger.child('DeployMetadataService');
-  // Log the human username, never `connection.getUsername()` — on a preview
-  // connection that returns the access token, which must not be logged.
+  // Log the human username, not `connection.getUsername()` — on a preview
+  // connection that returns the synthetic `<orgId>!preview` placeholder, not a
+  // real username.
   logger.debug(`Deploying metadata to org/username: ${username ?? '<preview-org>'}`);
 
   const componentSet = ComponentSet.fromSource(sourcePaths.fsPaths);

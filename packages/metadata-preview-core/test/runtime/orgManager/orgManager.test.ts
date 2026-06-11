@@ -108,7 +108,8 @@ describe('OrgManager', () => {
       LoginUrl: 'https://fresh.my.salesforce.com'
     }));
 
-    const authInfoSpy = jest.spyOn(AuthInfo, 'create').mockResolvedValue({} as any);
+    const update = jest.fn();
+    const authInfoSpy = jest.spyOn(AuthInfo, 'create').mockResolvedValue({ update } as any);
     // Live token: refreshAuth resolves, so the liveness probe passes and the org is reused.
     jest.spyOn(Connection, 'create').mockResolvedValue({ refreshAuth: jest.fn(async () => undefined) } as any);
 
@@ -118,17 +119,15 @@ describe('OrgManager', () => {
     expect(handle?.record).toBe(record);
     expect(retrieve).toHaveBeenCalledWith('a00rec000000000AAA');
     expect(mockedCreateOrg).not.toHaveBeenCalled();
-    // The Connection is built from the freshly re-fetched token, NOT the cached
-    // one — and host-agnostically: the token is passed as BOTH username and
-    // accessToken so @salesforce/core authenticates in memory without writing
-    // any auth file (no AuthInfoOverwriteError path, no ~/.sfdx dependency).
-    expect(authInfoSpy).toHaveBeenCalledWith(
+    // The Connection is built host-agnostically: AuthInfo.create gets a SYNTHETIC
+    // opaque-shaped username (`<orgId>!preview`) — never the token — so
+    // @salesforce/core takes its no-persist branch (no userinfo call, no save),
+    // and the freshly re-fetched token is injected in memory via update().
+    expect(authInfoSpy).toHaveBeenCalledWith({ username: '00Dprv000000000AAA!preview' });
+    expect(update).toHaveBeenCalledWith(
       expect.objectContaining({
-        username: 'FRESH-token-999',
-        accessTokenOptions: expect.objectContaining({
-          accessToken: 'FRESH-token-999',
-          instanceUrl: 'https://fresh.my.salesforce.com'
-        })
+        accessToken: 'FRESH-token-999',
+        instanceUrl: 'https://fresh.my.salesforce.com'
       })
     );
   });
@@ -145,7 +144,7 @@ describe('OrgManager', () => {
 
     const newRecord = baseRecord({ orgId: '00Dprv999999999AAA', recordId: 'a00recNEW' });
     mockedCreateOrg.mockResolvedValue(createOrgResult(newRecord));
-    jest.spyOn(AuthInfo, 'create').mockResolvedValue({} as any);
+    jest.spyOn(AuthInfo, 'create').mockResolvedValue({ update: jest.fn() } as any);
     jest.spyOn(Connection, 'create').mockResolvedValue({ refreshAuth: jest.fn(async () => undefined) } as any);
 
     const manager = new OrgManager(storage, async () => conn, createUiService(), logger);
@@ -169,7 +168,7 @@ describe('OrgManager', () => {
 
     const newRecord = baseRecord({ orgId: '00Dprv999999999AAA', recordId: 'a00recNEW' });
     mockedCreateOrg.mockResolvedValue(createOrgResult(newRecord));
-    jest.spyOn(AuthInfo, 'create').mockResolvedValue({} as any);
+    jest.spyOn(AuthInfo, 'create').mockResolvedValue({ update: jest.fn() } as any);
     // First Connection (reuse candidate) probe FAILS; the create-path Connection is fine.
     const deadConn = {
       refreshAuth: jest.fn(async () => {
@@ -191,13 +190,13 @@ describe('OrgManager', () => {
     expect(handle?.record).toBe(newRecord);
   });
 
-  it('buildConnection throwing on an expired token (userinfo rejection) → deletes stale record + recreates', async () => {
+  it('buildConnection throwing while building the reuse Connection → deletes stale record + recreates', async () => {
     const record = baseRecord();
     const storage = createStorage([record]);
-    // retrieve() returns a CREATED record with a stale token; @salesforce/core
-    // makes a network identity call while building the Connection from the JWT
-    // and throws AuthCodeUsernameRetrievalError for the expired token. The reuse
-    // loop must treat this as expired (recreate), NOT surface the raw auth error.
+    // retrieve() returns a CREATED record with a stale token; building the reuse
+    // Connection blows up (e.g. @salesforce/core's version probe in
+    // Connection.create rejects). The reuse loop must treat this as expired
+    // (recreate), NOT surface the raw error.
     const { conn } = createSourceConnection('00Dsrc000000000AAA', async () => ({
       Status: 'CREATED',
       AccessToken: 'STALE-token',
@@ -206,16 +205,13 @@ describe('OrgManager', () => {
 
     const newRecord = baseRecord({ orgId: '00Dprv999999999AAA', recordId: 'a00recNEW' });
     mockedCreateOrg.mockResolvedValue(createOrgResult(newRecord));
-    const authErr = Object.assign(new Error('Could not retrieve the username after successful auth code exchange'), {
-      name: 'AuthCodeUsernameRetrievalError'
-    });
-    // First AuthInfo.create (reuse candidate) throws the auth-code error; the
-    // create-path build then succeeds.
+    jest.spyOn(AuthInfo, 'create').mockResolvedValue({ update: jest.fn() } as any);
+    const buildErr = new Error('failed to build Connection');
+    // First Connection.create (reuse candidate) throws; the create-path build then succeeds.
     jest
-      .spyOn(AuthInfo, 'create')
-      .mockRejectedValueOnce(authErr)
-      .mockResolvedValue({} as any);
-    jest.spyOn(Connection, 'create').mockResolvedValue({ refreshAuth: jest.fn(async () => undefined) } as any);
+      .spyOn(Connection, 'create')
+      .mockRejectedValueOnce(buildErr)
+      .mockResolvedValue({ refreshAuth: jest.fn(async () => undefined) } as any);
 
     const manager = new OrgManager(storage, async () => conn, createUiService(), logger);
     const handle = await manager.getOrCreatePreviewOrg();
@@ -235,11 +231,12 @@ describe('OrgManager', () => {
     }));
 
     // Host-agnostic build: the runtime must not assume a writable global
-    // ~/.sfdx exists, so it authenticates from the token in memory and never
+    // ~/.sfdx exists, so it injects the token in memory via update() and never
     // calls AuthInfo.save(). A save() here would be a regression (it would
     // write to the global auth store and race across tenants on a server host).
+    const update = jest.fn();
     const saveMock = jest.fn(async () => undefined);
-    const authInfoSpy = jest.spyOn(AuthInfo, 'create').mockResolvedValue({ save: saveMock } as any);
+    const authInfoSpy = jest.spyOn(AuthInfo, 'create').mockResolvedValue({ update, save: saveMock } as any);
     jest.spyOn(Connection, 'create').mockResolvedValue({ refreshAuth: jest.fn(async () => undefined) } as any);
 
     const manager = new OrgManager(storage, async () => conn, createUiService(), logger);
@@ -247,15 +244,12 @@ describe('OrgManager', () => {
 
     expect(handle?.record).toBe(record);
     expect(mockedCreateOrg).not.toHaveBeenCalled();
-    // Token passed as username + accessToken (the @salesforce/core "don't
-    // persist" path); AuthInfo.create is called exactly once, with no save().
+    // Synthetic opaque username (NEVER the token) routes @salesforce/core down
+    // its no-persist branch; the real token is injected via update(), not via a
+    // username/accessTokenOptions that would trigger a persisting userinfo call.
     expect(authInfoSpy).toHaveBeenCalledTimes(1);
-    expect(authInfoSpy).toHaveBeenCalledWith(
-      expect.objectContaining({
-        username: 'FRESH-token-999',
-        accessTokenOptions: expect.objectContaining({ accessToken: 'FRESH-token-999' })
-      })
-    );
+    expect(authInfoSpy).toHaveBeenCalledWith({ username: '00Dprv000000000AAA!preview' });
+    expect(update).toHaveBeenCalledWith(expect.objectContaining({ accessToken: 'FRESH-token-999' }));
     expect(saveMock).not.toHaveBeenCalled();
   });
 
@@ -266,7 +260,7 @@ describe('OrgManager', () => {
 
     const newRecord = baseRecord({ orgId: '00Dprv999999999AAA', recordId: 'a00recNEW' });
     mockedCreateOrg.mockResolvedValue(createOrgResult(newRecord));
-    jest.spyOn(AuthInfo, 'create').mockResolvedValue({} as any);
+    jest.spyOn(AuthInfo, 'create').mockResolvedValue({ update: jest.fn() } as any);
     jest.spyOn(Connection, 'create').mockResolvedValue({} as any);
 
     const manager = new OrgManager(storage, async () => conn, createUiService(), logger);
@@ -287,7 +281,7 @@ describe('OrgManager', () => {
 
     const newRecord = baseRecord({ orgId: '00Dprv999999999AAA' });
     mockedCreateOrg.mockResolvedValue(createOrgResult(newRecord));
-    jest.spyOn(AuthInfo, 'create').mockResolvedValue({} as any);
+    jest.spyOn(AuthInfo, 'create').mockResolvedValue({ update: jest.fn() } as any);
     jest.spyOn(Connection, 'create').mockResolvedValue({} as any);
 
     const manager = new OrgManager(storage, async () => conn, createUiService(), logger);
@@ -308,7 +302,7 @@ describe('OrgManager', () => {
     const { conn } = createSourceConnection('00Dsrc000000000AAA', async () => {
       throw dnsError;
     });
-    jest.spyOn(AuthInfo, 'create').mockResolvedValue({} as any);
+    jest.spyOn(AuthInfo, 'create').mockResolvedValue({ update: jest.fn() } as any);
     jest.spyOn(Connection, 'create').mockResolvedValue({} as any);
 
     const manager = new OrgManager(storage, async () => conn, createUiService(), logger);
@@ -330,7 +324,7 @@ describe('OrgManager', () => {
 
     const newRecord = baseRecord({ orgId: '00Dprv999999999AAA', recordId: 'a00recNEW' });
     mockedCreateOrg.mockResolvedValue(createOrgResult(newRecord));
-    jest.spyOn(AuthInfo, 'create').mockResolvedValue({} as any);
+    jest.spyOn(AuthInfo, 'create').mockResolvedValue({ update: jest.fn() } as any);
     jest.spyOn(Connection, 'create').mockResolvedValue({} as any);
 
     const manager = new OrgManager(storage, async () => conn, createUiService(), logger);
@@ -348,7 +342,7 @@ describe('OrgManager', () => {
       Status: 'FAILED',
       ErrorCode: 'TEMPORARILY_UNAVAILABLE'
     }));
-    jest.spyOn(AuthInfo, 'create').mockResolvedValue({} as any);
+    jest.spyOn(AuthInfo, 'create').mockResolvedValue({ update: jest.fn() } as any);
     jest.spyOn(Connection, 'create').mockResolvedValue({} as any);
 
     const manager = new OrgManager(storage, async () => conn, createUiService(), logger);
@@ -364,7 +358,7 @@ describe('OrgManager', () => {
     const newRecord = baseRecord({ orgId: '00Dprv999999999AAA' });
 
     mockedCreateOrg.mockResolvedValue(createOrgResult(newRecord));
-    jest.spyOn(AuthInfo, 'create').mockResolvedValue({} as any);
+    jest.spyOn(AuthInfo, 'create').mockResolvedValue({ update: jest.fn() } as any);
     jest.spyOn(Connection, 'create').mockResolvedValue({} as any);
 
     const manager = new OrgManager(storage, async () => conn, createUiService(), logger);
@@ -372,6 +366,24 @@ describe('OrgManager', () => {
 
     expect(handle?.record).toBe(newRecord);
     expect(mockedCreateOrg).toHaveBeenCalledWith(conn, storage, expect.anything());
+  });
+
+  it('throws (never re-leaks the token) when the orgId is not 00D-shaped', async () => {
+    const storage = createStorage([]);
+    const { conn } = createSourceConnection();
+    // A malformed orgId would make the synthetic username fail the opaque guard;
+    // rather than silently falling back to token-as-username (which persists to
+    // disk), buildConnection must throw.
+    const badRecord = baseRecord({ orgId: 'NOT-AN-ORG-ID' });
+    mockedCreateOrg.mockResolvedValue(createOrgResult(badRecord, 'SECRET-token'));
+    const authInfoSpy = jest.spyOn(AuthInfo, 'create').mockResolvedValue({ update: jest.fn() } as any);
+    jest.spyOn(Connection, 'create').mockResolvedValue({} as any);
+
+    const manager = new OrgManager(storage, async () => conn, createUiService(), logger);
+
+    await expect(manager.getOrCreatePreviewOrg()).rejects.toThrow(/not a valid 00D-prefixed id/);
+    // The token was NEVER handed to AuthInfo.create (no silent leak path).
+    expect(authInfoSpy).not.toHaveBeenCalled();
   });
 
   it('filters candidates by sourceOrgId — only matching records are probed', async () => {
@@ -382,7 +394,7 @@ describe('OrgManager', () => {
       Status: 'CREATED',
       AccessToken: 'FRESH'
     }));
-    jest.spyOn(AuthInfo, 'create').mockResolvedValue({} as any);
+    jest.spyOn(AuthInfo, 'create').mockResolvedValue({ update: jest.fn() } as any);
     jest.spyOn(Connection, 'create').mockResolvedValue({ refreshAuth: jest.fn(async () => undefined) } as any);
 
     const manager = new OrgManager(storage, async () => conn, createUiService(), logger);
@@ -403,7 +415,7 @@ describe('OrgManager', () => {
     const { conn, retrieve } = createSourceConnection();
     const newRecord = baseRecord({ orgId: '00Dprv999999999AAA' });
     mockedCreateOrg.mockResolvedValue(createOrgResult(newRecord));
-    jest.spyOn(AuthInfo, 'create').mockResolvedValue({} as any);
+    jest.spyOn(AuthInfo, 'create').mockResolvedValue({ update: jest.fn() } as any);
     jest.spyOn(Connection, 'create').mockResolvedValue({} as any);
 
     const manager = new OrgManager(storage, async () => conn, createUiService(), logger);

@@ -21,7 +21,8 @@ function isDuplicatePermsetError(error: unknown): boolean {
  * from the connection because the obvious routes both fail on a preview
  * connection: `connection.identity()` is rejected by the scoped token, and
  * `User.retrieve(username)` re-reads the global `~/.sfdx` store (and the
- * connection's `getUsername()` is the opaque token, not a username). The
+ * connection's `getUsername()` is the synthetic `<orgId>!preview` placeholder,
+ * not a real username). The
  * assignment itself (`User.assignPermissionSets`) works fine over the in-memory
  * connection. `username` is used only for logging.
  */
