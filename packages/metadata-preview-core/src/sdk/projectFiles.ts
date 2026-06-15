@@ -9,7 +9,7 @@ export interface IProjectFiles {
   /**
    * Source paths for `ComponentSet.fromSource()`. Always an `{ fsPaths: string[] }`
    * shape — single-path hosts (VS Code) wrap their one path in a 1-element
-   * array; multi-path hosts (App Studio, projects with multiple
+   * array; multi-path hosts (a web/server host, or projects with multiple
    * `packageDirectories`) supply the full list.
    */
   getSourcePaths(): Promise<{ fsPaths: string[] }>;

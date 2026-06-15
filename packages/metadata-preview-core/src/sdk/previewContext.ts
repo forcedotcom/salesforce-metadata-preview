@@ -18,7 +18,7 @@ export interface PreviewContext {
    * Returns a Connection to the user's current source org. The engine calls
    * this whenever it needs to talk to the source org (listing/identifying it,
    * reading frontdoor URL state, etc.). VS Code: `() => (await Org.create()).getConnection()`.
-   * App Studio: built per-request from the resolved alias/username via @salesforce/core.
+   * A web/server host: built per-request from the resolved alias/username via @salesforce/core.
    */
   getSourceConnection: () => Promise<Connection>;
   /**
@@ -28,9 +28,8 @@ export interface PreviewContext {
    * `PreviewEngine` and threaded through the runtime and plugins (each plugin
    * receives a `child(plugin.metadata.id)`-tagged logger). There is no
    * process-global slot, so concurrent `PreviewEngine` instances in a
-   * multi-tenant host (e.g. App Studio's Fastify server, where each request
-   * builds its own engine) log independently with no cross-tenant
-   * interleaving.
+   * multi-tenant host (e.g. a Fastify server where each request builds its
+   * own engine) log independently with no cross-tenant interleaving.
    */
   logger?: ILogger;
   /** Optional UI surface; defaults to a no-op implementation if omitted. */

@@ -106,8 +106,8 @@ export class PreviewEngine {
    * Run the preview pipeline for a single file.
    *
    * Returns a {@link PreviewResult} discriminated union the host can map to
-   * its surface (HTTP status for App Studio, `simpleBrowser.show` for VS
-   * Code). User-facing error messages are still surfaced via
+   * its surface (an HTTP status for a web/server host, `simpleBrowser.show`
+   * for VS Code). User-facing error messages are still surfaced via
    * {@link IUIService}; the discriminator is purely for programmatic routing.
    *
    *  - `{ status: 'ok', frontdoorUrl }` — pipeline succeeded; open the URL.
