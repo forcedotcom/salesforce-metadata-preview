@@ -365,7 +365,7 @@ describe('OrgManager', () => {
     const handle = await manager.getOrCreatePreviewOrg();
 
     expect(handle?.record).toBe(newRecord);
-    expect(mockedCreateOrg).toHaveBeenCalledWith(conn, storage, expect.anything());
+    expect(mockedCreateOrg).toHaveBeenCalledWith(conn, storage, expect.anything(), undefined);
   });
 
   it('throws (never re-leaks the token) when the orgId is not 00D-shaped', async () => {
@@ -483,5 +483,156 @@ describe('OrgManager', () => {
     const handle = await manager.getOrCreatePreviewOrg();
     expect(handle).toBeUndefined();
     expect(mockedCreateOrg).not.toHaveBeenCalled();
+  });
+
+  describe('projectId isolation', () => {
+    it('getOrCreatePreviewOrg reuses record only when BOTH sourceOrgId AND projectId match', async () => {
+      const matchingRecord = baseRecord({
+        orgId: '00Dprv000000001AAA',
+        sourceOrgId: '00Dsrc000000000AAA',
+        projectId: 'proj-A'
+      });
+      const wrongProject = baseRecord({
+        orgId: '00Dprv000000002AAA',
+        sourceOrgId: '00Dsrc000000000AAA',
+        projectId: 'proj-B'
+      });
+      const storage = createStorage([wrongProject, matchingRecord]);
+      const { conn, retrieve } = createSourceConnection('00Dsrc000000000AAA', async () => ({
+        Status: 'CREATED',
+        AccessToken: 'FRESH-token',
+        LoginUrl: 'https://fresh.my.salesforce.com'
+      }));
+      jest.spyOn(AuthInfo, 'create').mockResolvedValue({ update: jest.fn() } as any);
+      jest.spyOn(Connection, 'create').mockResolvedValue({ refreshAuth: jest.fn(async () => undefined) } as any);
+
+      const manager = new OrgManager(storage, async () => conn, createUiService(), logger, 'proj-A');
+      const handle = await manager.getOrCreatePreviewOrg();
+
+      expect(handle?.record).toBe(matchingRecord);
+      expect(retrieve).toHaveBeenCalledTimes(1);
+      expect(retrieve).toHaveBeenCalledWith(matchingRecord.recordId);
+      expect(mockedCreateOrg).not.toHaveBeenCalled();
+    });
+
+    it('getOrCreatePreviewOrg creates new org when sourceOrgId matches but projectId does NOT', async () => {
+      const wrongProject = baseRecord({
+        orgId: '00Dprv000000001AAA',
+        sourceOrgId: '00Dsrc000000000AAA',
+        projectId: 'proj-B'
+      });
+      const storage = createStorage([wrongProject]);
+      const { conn } = createSourceConnection('00Dsrc000000000AAA');
+
+      const newRecord = baseRecord({ orgId: '00Dprv999999999AAA', projectId: 'proj-A' });
+      mockedCreateOrg.mockResolvedValue(createOrgResult(newRecord));
+      jest.spyOn(AuthInfo, 'create').mockResolvedValue({ update: jest.fn() } as any);
+      jest.spyOn(Connection, 'create').mockResolvedValue({ refreshAuth: jest.fn(async () => undefined) } as any);
+
+      const manager = new OrgManager(storage, async () => conn, createUiService(), logger, 'proj-A');
+      const handle = await manager.getOrCreatePreviewOrg();
+
+      expect(mockedCreateOrg).toHaveBeenCalled();
+      expect(handle?.record).toBe(newRecord);
+    });
+
+    it('getOrCreatePreviewOrg with projectId=undefined reuses legacy undefined-projectId record', async () => {
+      const legacyRecord = baseRecord({ orgId: '00Dprv000000001AAA', sourceOrgId: '00Dsrc000000000AAA' });
+      // No projectId on record — it's undefined
+      const storage = createStorage([legacyRecord]);
+      const { conn, retrieve } = createSourceConnection('00Dsrc000000000AAA', async () => ({
+        Status: 'CREATED',
+        AccessToken: 'FRESH-token',
+        LoginUrl: 'https://fresh.my.salesforce.com'
+      }));
+      jest.spyOn(AuthInfo, 'create').mockResolvedValue({ update: jest.fn() } as any);
+      jest.spyOn(Connection, 'create').mockResolvedValue({ refreshAuth: jest.fn(async () => undefined) } as any);
+
+      // No projectId passed — undefined === undefined
+      const manager = new OrgManager(storage, async () => conn, createUiService(), logger);
+      const handle = await manager.getOrCreatePreviewOrg();
+
+      expect(handle?.record).toBe(legacyRecord);
+      expect(retrieve).toHaveBeenCalledTimes(1);
+      expect(mockedCreateOrg).not.toHaveBeenCalled();
+    });
+
+    it('getOrCreatePreviewOrg with real projectId does NOT reuse a legacy undefined-projectId record', async () => {
+      const legacyRecord = baseRecord({ orgId: '00Dprv000000001AAA', sourceOrgId: '00Dsrc000000000AAA' });
+      const storage = createStorage([legacyRecord]);
+      const { conn } = createSourceConnection('00Dsrc000000000AAA');
+
+      const newRecord = baseRecord({ orgId: '00Dprv999999999AAA', projectId: 'proj-A' });
+      mockedCreateOrg.mockResolvedValue(createOrgResult(newRecord));
+      jest.spyOn(AuthInfo, 'create').mockResolvedValue({ update: jest.fn() } as any);
+      jest.spyOn(Connection, 'create').mockResolvedValue({ refreshAuth: jest.fn(async () => undefined) } as any);
+
+      const manager = new OrgManager(storage, async () => conn, createUiService(), logger, 'proj-A');
+      const handle = await manager.getOrCreatePreviewOrg();
+
+      expect(mockedCreateOrg).toHaveBeenCalled();
+      expect(handle?.record).toBe(newRecord);
+    });
+
+    it('markPreviewOrgDirty scoped by (sourceOrgId, projectId)', async () => {
+      const matching = baseRecord({
+        orgId: '00Dprv000000001AAA',
+        sourceOrgId: '00Dsrc000000000AAA',
+        projectId: 'proj-A',
+        isDeploymentDone: true
+      });
+      const wrongProject = baseRecord({
+        orgId: '00Dprv000000002AAA',
+        sourceOrgId: '00Dsrc000000000AAA',
+        projectId: 'proj-B',
+        isDeploymentDone: true
+      });
+      const storage = createStorage([matching, wrongProject]);
+      const { conn } = createSourceConnection('00Dsrc000000000AAA');
+
+      const manager = new OrgManager(storage, async () => conn, createUiService(), logger, 'proj-A');
+      await manager.markPreviewOrgDirty();
+
+      expect(storage.saveMock).toHaveBeenCalledTimes(1);
+      expect(storage.saveMock).toHaveBeenCalledWith(
+        expect.objectContaining({ orgId: '00Dprv000000001AAA', isDeploymentDone: false })
+      );
+    });
+
+    it('deleteAllPreviewOrgs scoped by (sourceOrgId, projectId)', async () => {
+      const matching = baseRecord({
+        orgId: '00Dprv000000001AAA',
+        sourceOrgId: '00Dsrc000000000AAA',
+        projectId: 'proj-A'
+      });
+      const wrongProject = baseRecord({
+        orgId: '00Dprv000000002AAA',
+        sourceOrgId: '00Dsrc000000000AAA',
+        projectId: 'proj-B'
+      });
+      const storage = createStorage([matching, wrongProject]);
+      const { conn } = createSourceConnection('00Dsrc000000000AAA');
+
+      const manager = new OrgManager(storage, async () => conn, createUiService(), logger, 'proj-A');
+      await manager.deleteAllPreviewOrgs();
+
+      expect(storage.deleteMock).toHaveBeenCalledWith('00Dprv000000001AAA');
+      expect(storage.deleteMock).not.toHaveBeenCalledWith('00Dprv000000002AAA');
+    });
+
+    it('createOrg called with projectId when OrgManager has one', async () => {
+      const storage = createStorage([]);
+      const { conn } = createSourceConnection('00Dsrc000000000AAA');
+
+      const newRecord = baseRecord({ orgId: '00Dprv999999999AAA', projectId: 'proj-A' });
+      mockedCreateOrg.mockResolvedValue(createOrgResult(newRecord));
+      jest.spyOn(AuthInfo, 'create').mockResolvedValue({ update: jest.fn() } as any);
+      jest.spyOn(Connection, 'create').mockResolvedValue({ refreshAuth: jest.fn(async () => undefined) } as any);
+
+      const manager = new OrgManager(storage, async () => conn, createUiService(), logger, 'proj-A');
+      await manager.getOrCreatePreviewOrg();
+
+      expect(mockedCreateOrg).toHaveBeenCalledWith(conn, storage, expect.anything(), 'proj-A');
+    });
   });
 });

@@ -445,6 +445,70 @@ describe('createOrg', () => {
     expect((caught as Error & { cause?: unknown }).cause).toBe(saveError);
   });
 
+  it('stamps projectId onto the persisted record when provided', async () => {
+    const sourceConnection = {
+      getAuthInfoFields: jest.fn(() => ({ orgId: '00Dsrc000000000AAA' })),
+      identity: jest.fn(async () => ({ organization_id: '00Dsrc000000000AAA', user_id: '005src000000000AAA' })),
+      tooling: {
+        sobject: jest.fn(() => ({
+          create: jest.fn(async () => ({ success: true, id: 'a00xx0000000001AAA' })),
+          retrieve: jest.fn(async () => ({ Status: 'CREATED' }))
+        }))
+      }
+    } as unknown as Connection;
+
+    jest.spyOn(PollingClient, 'create').mockResolvedValue({
+      subscribe: jest.fn(async () => ({
+        PreviewOrg: '00Dprv000000000',
+        SourceOrg: '00Dsrc000000000AAA',
+        User: '005src000000000AAA',
+        Username: 'preview@example.com',
+        LoginUrl: 'https://example.my.salesforce.com',
+        Status: 'CREATED',
+        AccessToken: 'token',
+        ExpirationDate: '2027-01-01T00:00:00.000Z'
+      }))
+    } as any);
+
+    const { storage, save, records } = createStorage();
+    await createOrg(sourceConnection, storage, logger, 'proj-ABC');
+
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(records[0].projectId).toBe('proj-ABC');
+  });
+
+  it('omits projectId from the persisted record when undefined', async () => {
+    const sourceConnection = {
+      getAuthInfoFields: jest.fn(() => ({ orgId: '00Dsrc000000000AAA' })),
+      identity: jest.fn(async () => ({ organization_id: '00Dsrc000000000AAA', user_id: '005src000000000AAA' })),
+      tooling: {
+        sobject: jest.fn(() => ({
+          create: jest.fn(async () => ({ success: true, id: 'a00xx0000000001AAA' })),
+          retrieve: jest.fn(async () => ({ Status: 'CREATED' }))
+        }))
+      }
+    } as unknown as Connection;
+
+    jest.spyOn(PollingClient, 'create').mockResolvedValue({
+      subscribe: jest.fn(async () => ({
+        PreviewOrg: '00Dprv000000000',
+        SourceOrg: '00Dsrc000000000AAA',
+        User: '005src000000000AAA',
+        Username: 'preview@example.com',
+        LoginUrl: 'https://example.my.salesforce.com',
+        Status: 'CREATED',
+        AccessToken: 'token',
+        ExpirationDate: '2027-01-01T00:00:00.000Z'
+      }))
+    } as any);
+
+    const { storage, save, records } = createStorage();
+    await createOrg(sourceConnection, storage, logger);
+
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(records[0].projectId).toBeUndefined();
+  });
+
   it('wraps non-Error storage.save throws into the orphan rejection without a cause', async () => {
     const sourceConnection = {
       getAuthInfoFields: jest.fn(() => ({ orgId: '00Dsrc000000000AAA' })),

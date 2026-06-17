@@ -34,4 +34,11 @@ export interface PreviewContext {
   logger?: ILogger;
   /** Optional UI surface; defaults to a no-op implementation if omitted. */
   ui?: IUIService;
+  /**
+   * Opaque, stable, project-unique grouping key supplied by the host.
+   * When provided, preview-org reuse is scoped to the (sourceOrgId, projectId)
+   * pair — two projects sharing the same source org get independent preview orgs.
+   * Omitting it preserves today's source-org-only behavior (additive, non-breaking).
+   */
+  projectId?: string;
 }

@@ -20,4 +20,10 @@ describe('PreviewOrgConfig', () => {
     expect(patterns[1].test('dbPassword')).toBe(true);
     expect(patterns[2].test('clientSecret')).toBe(true);
   });
+
+  it('projectId is NOT encrypted (stays plaintext)', () => {
+    const patterns = (PreviewOrgConfig as any).encryptedKeys as RegExp[];
+    const matchesProjectId = patterns.some((p: RegExp) => p.test('projectId'));
+    expect(matchesProjectId).toBe(false);
+  });
 });

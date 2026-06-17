@@ -38,7 +38,8 @@ type PreviewOrgInfoRecord = {
 export const createOrg = async (
   sourceConnection: Connection,
   storage: IPreviewStorage,
-  rootLogger: ILogger
+  rootLogger: ILogger,
+  projectId?: string
 ): Promise<{ record: PreviewOrgRecord; accessToken: string }> => {
   const logger = rootLogger.child('CreateOrg');
   logger.info('Creating new preview org');
@@ -164,6 +165,7 @@ export const createOrg = async (
     loginUrl: previewOrgInfo.LoginUrl,
     userId: previewOrgInfo.User,
     sourceOrgId: storedSourceOrgId,
+    projectId,
     createdAt: new Date().toISOString(),
     expiresAt: previewOrgInfo.ExpirationDate ?? undefined
   };

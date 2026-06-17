@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import * as vscode from 'vscode';
 import { activate, deactivate } from '../src/extension';
 import { PreviewEngine } from '@salesforce/metadata-preview-core';
@@ -222,5 +223,28 @@ describe('extension', () => {
 
     expect(previewMock).not.toHaveBeenCalled();
     expect(vscode.window.showErrorMessage).toHaveBeenCalledWith('No file selected for preview');
+  });
+
+  it('projectId is sha256 hex of workspace root path', () => {
+    const channel = { appendLine: jest.fn(), show: jest.fn(), dispose: jest.fn() };
+    (vscode.window.createOutputChannel as jest.Mock).mockReturnValue(channel);
+    (vscode.workspace as any).workspaceFolders = [{ uri: { fsPath: '/path/to/project' } }];
+    (vscode.window as any).activeTextEditor = undefined;
+
+    activate(createContext());
+
+    const expectedProjectId = createHash('sha256').update('/path/to/project').digest('hex');
+    expect(PreviewEngine).toHaveBeenCalledWith(expect.objectContaining({ projectId: expectedProjectId }));
+  });
+
+  it('projectId is undefined when no workspace folder', () => {
+    const channel = { appendLine: jest.fn(), show: jest.fn(), dispose: jest.fn() };
+    (vscode.window.createOutputChannel as jest.Mock).mockReturnValue(channel);
+    (vscode.workspace as any).workspaceFolders = undefined;
+    (vscode.window as any).activeTextEditor = undefined;
+
+    activate(createContext());
+
+    expect(PreviewEngine).toHaveBeenCalledWith(expect.objectContaining({ projectId: undefined }));
   });
 });

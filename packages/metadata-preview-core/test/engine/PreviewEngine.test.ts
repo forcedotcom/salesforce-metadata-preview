@@ -59,7 +59,13 @@ describe('PreviewEngine', () => {
     // PreviewOrchestrator exactly as it threads IUIService — by constructor
     // argument, not a process-global slot.
     expect(MockedPluginManager).toHaveBeenCalledWith(expect.anything(), logger);
-    expect(MockedOrgManager).toHaveBeenCalledWith(expect.anything(), expect.anything(), expect.anything(), logger);
+    expect(MockedOrgManager).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.anything(),
+      expect.anything(),
+      logger,
+      undefined
+    );
     expect(MockedOrchestrator).toHaveBeenCalledWith(expect.anything(), expect.anything(), expect.anything(), logger);
   });
 

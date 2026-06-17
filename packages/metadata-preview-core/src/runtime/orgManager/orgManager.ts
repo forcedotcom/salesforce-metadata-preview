@@ -43,17 +43,24 @@ export class OrgManager {
   private readonly getSourceConnection: () => Promise<Connection>;
   private readonly uiService: IUIService;
   private readonly logger: ILogger;
+  private readonly projectId: string | undefined;
 
   constructor(
     storage: IPreviewStorage,
     getSourceConnection: () => Promise<Connection>,
     uiService: IUIService,
-    logger: ILogger
+    logger: ILogger,
+    projectId?: string
   ) {
     this.storage = storage;
     this.getSourceConnection = getSourceConnection;
     this.uiService = uiService;
     this.logger = logger.child('OrgManager');
+    this.projectId = projectId;
+  }
+
+  private matchesProject(record: PreviewOrgRecord): boolean {
+    return record.projectId === this.projectId;
   }
 
   /**
@@ -70,7 +77,7 @@ export class OrgManager {
     }
 
     const records = await this.storage.list();
-    const candidates = records.filter(r => r.sourceOrgId === sourceOrgId);
+    const candidates = records.filter(r => r.sourceOrgId === sourceOrgId && this.matchesProject(r));
 
     for (const record of candidates) {
       // Cheap pre-filter to skip obviously-expired entries before a Tooling
@@ -135,7 +142,12 @@ export class OrgManager {
 
     this.logger.info('Creating a new preview org');
     return await this.uiService.withProgress('Creating a new preview org...', async () => {
-      const { record: newRecord, accessToken } = await createOrg(sourceConnection, this.storage, this.logger);
+      const { record: newRecord, accessToken } = await createOrg(
+        sourceConnection,
+        this.storage,
+        this.logger,
+        this.projectId
+      );
       const connection = await buildConnection({
         orgId: newRecord.orgId,
         username: newRecord.username,
@@ -159,7 +171,7 @@ export class OrgManager {
     }
 
     const records = await this.storage.list();
-    const matching = records.filter(r => r.sourceOrgId === sourceOrgId);
+    const matching = records.filter(r => r.sourceOrgId === sourceOrgId && this.matchesProject(r));
 
     if (matching.length === 0) {
       this.logger.debug('No preview org to mark as dirty');
@@ -196,7 +208,7 @@ export class OrgManager {
     }
 
     const records = await this.storage.list();
-    const matching = records.filter(r => r.sourceOrgId === sourceOrgId);
+    const matching = records.filter(r => r.sourceOrgId === sourceOrgId && this.matchesProject(r));
 
     if (matching.length === 0) {
       this.logger.info('No preview orgs to delete');

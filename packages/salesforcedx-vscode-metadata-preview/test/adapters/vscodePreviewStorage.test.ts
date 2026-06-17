@@ -161,4 +161,87 @@ describe('VSCodePreviewStorage', () => {
     const storage = new VSCodePreviewStorage();
     expect(await storage.get('missing')).toBeUndefined();
   });
+
+  it('save() writes projectId to config when defined', async () => {
+    const configSet = jest.fn();
+    const configWrite = jest.fn(async () => undefined);
+    jest.spyOn(PreviewOrgConfig, 'create').mockResolvedValue({
+      set: configSet,
+      write: configWrite
+    } as any);
+
+    const storage = new VSCodePreviewStorage();
+    await storage.save({
+      orgId: '00Dprv000000000AAA',
+      username: 'preview@example.com',
+      recordId: 'a00xx0000000001AAA',
+      instanceUrl: 'https://example.my.salesforce.com',
+      sourceOrgId: '00Dsrc000000000AAA',
+      projectId: 'abc123hash'
+    });
+
+    expect(configSet).toHaveBeenCalledWith('projectId', 'abc123hash');
+  });
+
+  it('save() does NOT write projectId when undefined', async () => {
+    const configSet = jest.fn();
+    const configWrite = jest.fn(async () => undefined);
+    jest.spyOn(PreviewOrgConfig, 'create').mockResolvedValue({
+      set: configSet,
+      write: configWrite
+    } as any);
+
+    const storage = new VSCodePreviewStorage();
+    await storage.save({
+      orgId: '00Dprv000000000AAA',
+      username: 'preview@example.com',
+      recordId: 'a00xx0000000001AAA',
+      instanceUrl: 'https://example.my.salesforce.com'
+    });
+
+    expect(configSet).not.toHaveBeenCalledWith('projectId', expect.anything());
+  });
+
+  it('loadRecord() reads projectId from config', async () => {
+    mockReaddir.mockResolvedValue(['00Dprv000000000AAA.preview.json'] as any);
+    jest.spyOn(PreviewOrgConfig, 'create').mockResolvedValue({
+      exists: jest.fn(async () => true),
+      get: jest.fn((key: string) => {
+        const map: Record<string, any> = {
+          orgId: '00Dprv000000000AAA',
+          username: 'preview@example.com',
+          recordId: 'a00xx0000000001AAA',
+          instanceUrl: 'https://example.my.salesforce.com',
+          projectId: 'abc123hash'
+        };
+        return map[key];
+      })
+    } as any);
+
+    const storage = new VSCodePreviewStorage();
+    const records = await storage.list();
+
+    expect(records[0].projectId).toBe('abc123hash');
+  });
+
+  it('legacy record without projectId reads back as undefined', async () => {
+    mockReaddir.mockResolvedValue(['00Dprv000000000AAA.preview.json'] as any);
+    jest.spyOn(PreviewOrgConfig, 'create').mockResolvedValue({
+      exists: jest.fn(async () => true),
+      get: jest.fn((key: string) => {
+        const map: Record<string, any> = {
+          orgId: '00Dprv000000000AAA',
+          username: 'preview@example.com',
+          recordId: 'a00xx0000000001AAA',
+          instanceUrl: 'https://example.my.salesforce.com'
+        };
+        return map[key];
+      })
+    } as any);
+
+    const storage = new VSCodePreviewStorage();
+    const records = await storage.list();
+
+    expect(records[0].projectId).toBeUndefined();
+  });
 });

@@ -46,6 +46,7 @@ export class VSCodePreviewStorage implements IPreviewStorage {
     if (record.loginUrl !== undefined) config.set('loginUrl', record.loginUrl);
     if (record.userId !== undefined) config.set('userId', record.userId);
     if (record.sourceOrgId !== undefined) config.set('sourceOrgId', record.sourceOrgId);
+    if (record.projectId !== undefined) config.set('projectId', record.projectId);
     if (record.createdAt !== undefined) config.set('createdAt', record.createdAt);
     if (record.expiresAt !== undefined) config.set('expiresAt', record.expiresAt);
     if (record.isDeploymentDone !== undefined) config.set('isDeploymentDone', record.isDeploymentDone);
@@ -83,6 +84,7 @@ export class VSCodePreviewStorage implements IPreviewStorage {
       loginUrl: config.get('loginUrl'),
       userId: config.get('userId'),
       sourceOrgId: config.get('sourceOrgId'),
+      projectId: config.get('projectId'),
       createdAt: config.get('createdAt'),
       expiresAt: config.get('expiresAt'),
       isDeploymentDone: config.get('isDeploymentDone'),

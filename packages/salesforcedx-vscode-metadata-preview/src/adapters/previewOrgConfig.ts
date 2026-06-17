@@ -15,6 +15,7 @@ export type PreviewOrgFields = {
   expiresAt?: string;
   createdAt?: string;
   sourceOrgId?: string;
+  projectId?: string;
   isDeploymentDone?: boolean;
   isPermsetAssignmentDone?: boolean;
 };

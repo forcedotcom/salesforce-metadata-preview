@@ -1,4 +1,5 @@
 import * as vscode from 'vscode';
+import { createHash } from 'node:crypto';
 import { Org } from '@salesforce/core';
 import { PreviewEngine, type PreviewContext } from '@salesforce/metadata-preview-core';
 import { VSCodePreviewStorage } from './adapters/vscodePreviewStorage';
@@ -16,13 +17,19 @@ let isExecuting = false;
  * default org. App Studio's adapter would build this from request-scoped
  * alias resolution — same shape, different lookup path.
  */
-const buildVSCodeContext = (channel: vscode.OutputChannel): PreviewContext => ({
-  storage: new VSCodePreviewStorage(),
-  projectFiles: new VSCodeProjectFiles(),
-  getSourceConnection: async () => (await Org.create()).getConnection(),
-  ui: new VSCodeUIService(),
-  logger: new VSCodeLogger(channel)
-});
+const buildVSCodeContext = (channel: vscode.OutputChannel): PreviewContext => {
+  const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+  const projectId = workspaceRoot ? createHash('sha256').update(workspaceRoot).digest('hex') : undefined;
+
+  return {
+    storage: new VSCodePreviewStorage(),
+    projectFiles: new VSCodeProjectFiles(),
+    getSourceConnection: async () => (await Org.create()).getConnection(),
+    ui: new VSCodeUIService(),
+    logger: new VSCodeLogger(channel),
+    projectId
+  };
+};
 
 /**
  * Resolve the path of the file the user is acting on: the URI from the

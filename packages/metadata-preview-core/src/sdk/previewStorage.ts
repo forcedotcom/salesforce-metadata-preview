@@ -21,6 +21,8 @@ export type PreviewOrgRecord = {
   loginUrl?: string;
   userId?: string;
   sourceOrgId?: string;
+  /** Opaque host-supplied grouping key; scopes reuse to (sourceOrgId, projectId). */
+  projectId?: string;
   createdAt?: string;
   expiresAt?: string;
   isDeploymentDone?: boolean;

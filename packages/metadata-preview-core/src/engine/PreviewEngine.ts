@@ -93,7 +93,7 @@ export class PreviewEngine {
     this.logger = ctx.logger ?? consoleLogger;
     this.ui = ctx.ui ?? noopUIService;
     this.pluginManager = new PluginManager(this.ui, this.logger);
-    this.orgManager = new OrgManager(ctx.storage, ctx.getSourceConnection, this.ui, this.logger);
+    this.orgManager = new OrgManager(ctx.storage, ctx.getSourceConnection, this.ui, this.logger, ctx.projectId);
     this.orchestrator = new PreviewOrchestrator(this.orgManager, ctx.projectFiles, this.ui, this.logger);
   }
 
