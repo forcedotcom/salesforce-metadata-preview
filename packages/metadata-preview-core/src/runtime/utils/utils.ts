@@ -83,3 +83,35 @@ export function convertTo15CharId(id: string): string {
 
   return id.substring(0, 15);
 }
+
+/** Replacement token written in place of any secret this scrubber matches. */
+const REDACTED = 'REDACTED';
+
+/**
+ * Patterns for session tokens that an `@salesforce/core` / jsforce error message
+ * could embed. We don't log tokens ourselves, but {@link scrubSecrets} forwards
+ * library error messages verbatim and those are out of our control, so these
+ * cover the realistic shapes a token can take if a library ever echoes a
+ * request line, auth URL, or header into a message:
+ *   - `access_token=<token>` / `refresh_token=<token>` — OAuth/refresh URL query params
+ *   - `sid=<token>`          — frontdoor URL query param (a live session id)
+ *   - `Authorization: Bearer <token>` / `Bearer <token>` — an echoed auth header
+ * Each keeps the leading key so the redaction is self-describing in logs.
+ */
+const SECRET_PATTERNS: ReadonlyArray<readonly [RegExp, string]> = [
+  [/((?:access|refresh)_token=)[^&\s"']+/gi, `$1${REDACTED}`],
+  [/(\bsid=)[^&\s"']+/gi, `$1${REDACTED}`],
+  // Salesforce session ids embed `!`, `.`, `+`, `/`, `=`, so the Bearer value
+  // charset is wider than a typical word — stop only at whitespace/quote/paren.
+  [/(\bBearer\s+)[^\s"')]+/gi, `$1${REDACTED}`]
+];
+
+/**
+ * Redact session tokens from a free-text string before it is logged.
+ *
+ * @param value - the message to sanitize
+ * @returns the message with any matched token replaced by `REDACTED`
+ */
+export function scrubSecrets(value: string): string {
+  return SECRET_PATTERNS.reduce((acc, [pattern, replacement]) => acc.replace(pattern, replacement), value);
+}

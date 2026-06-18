@@ -8,6 +8,7 @@ import {
   PREVIEW_TEMPORARILY_UNAVAILABLE_CODE,
   PREVIEW_TEMPORARILY_UNAVAILABLE_MESSAGE
 } from '../../sdk/previewOrgErrors';
+import { scrubSecrets } from '../utils/utils';
 import { createOrg } from './createOrg';
 
 /** Live credentials for a preview org, used to build a `Connection`. */
@@ -111,7 +112,8 @@ export class OrgManager {
           }
           this.logger.info('Preview-org token could not authenticate; recreating', {
             username: record.username,
-            reason: buildError instanceof Error ? buildError.message : String(buildError)
+            // Library error messages are out of our control; scrub any embedded token.
+            reason: scrubSecrets(buildError instanceof Error ? buildError.message : String(buildError))
           });
           throw new PreviewOrgExpiredError('Preview-org access token is no longer valid', { cause: buildError });
         }
@@ -130,7 +132,7 @@ export class OrgManager {
             await this.storage.delete(record.orgId);
           } catch (deleteErr) {
             const e = deleteErr as Error;
-            this.logger.warn(`Failed to delete stale preview org record: ${e.message}`);
+            this.logger.warn(`Failed to delete stale preview org record: ${scrubSecrets(e.message)}`);
           }
           continue;
         }
@@ -188,7 +190,7 @@ export class OrgManager {
         this.logger.info('Marked preview org as dirty', { username: record.username });
       } catch (err) {
         const error = err as Error;
-        this.logger.warn(`Failed to mark preview org as dirty: ${error.message}`);
+        this.logger.warn(`Failed to mark preview org as dirty: ${scrubSecrets(error.message)}`);
       }
     }
   }
@@ -222,7 +224,7 @@ export class OrgManager {
         await this.storage.delete(record.orgId);
       } catch (err) {
         const error = err as Error;
-        this.logger.warn(`Failed to delete preview org ${record.username}: ${error.message}`);
+        this.logger.warn(`Failed to delete preview org ${record.username}: ${scrubSecrets(error.message)}`);
       }
     }
 

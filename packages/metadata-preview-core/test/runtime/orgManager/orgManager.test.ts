@@ -221,6 +221,40 @@ describe('OrgManager', () => {
     expect(handle?.record).toBe(newRecord);
   });
 
+  it('scrubs a token-bearing build-error message before logging it', async () => {
+    const record = baseRecord();
+    const storage = createStorage([record]);
+    const { conn } = createSourceConnection('00Dsrc000000000AAA', async () => ({
+      Status: 'CREATED',
+      AccessToken: 'STALE-token',
+      LoginUrl: 'https://stale.my.salesforce.com'
+    }));
+
+    const newRecord = baseRecord({ orgId: '00Dprv999999999AAA', recordId: 'a00recNEW' });
+    mockedCreateOrg.mockResolvedValue(createOrgResult(newRecord));
+    jest.spyOn(AuthInfo, 'create').mockResolvedValue({ update: jest.fn() } as any);
+    // A library error whose message embeds the live token in an echoed auth URL.
+    const leakyToken = '00Dxx0000001gPa!AQEAQABc.def-ghi_789';
+    const buildErr = new Error(`Request failed: GET /id?access_token=${leakyToken}`);
+    jest
+      .spyOn(Connection, 'create')
+      .mockRejectedValueOnce(buildErr)
+      .mockResolvedValue({ refreshAuth: jest.fn(async () => undefined) } as any);
+
+    const manager = new OrgManager(storage, async () => conn, createUiService(), logger);
+    await manager.getOrCreatePreviewOrg();
+
+    // The "could not authenticate; recreating" line must carry a redacted reason,
+    // never the raw token.
+    const infoCall = (logger.info as jest.Mock).mock.calls.find(
+      ([msg]) => msg === 'Preview-org token could not authenticate; recreating'
+    );
+    expect(infoCall).toBeDefined();
+    const reason = infoCall?.[1]?.reason as string;
+    expect(reason).toContain('access_token=REDACTED');
+    expect(reason).not.toContain(leakyToken);
+  });
+
   it('builds the preview Connection in memory and NEVER persists to an auth store', async () => {
     const record = baseRecord();
     const storage = createStorage([record]);

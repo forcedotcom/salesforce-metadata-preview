@@ -1,4 +1,4 @@
-import { convertTo15CharId, convertTo18CharId, formatTimeout } from '../../../src/runtime/utils/utils';
+import { convertTo15CharId, convertTo18CharId, formatTimeout, scrubSecrets } from '../../../src/runtime/utils/utils';
 
 describe('utils', () => {
   describe('formatTimeout', () => {
@@ -44,6 +44,51 @@ describe('utils', () => {
       expect(() => convertTo15CharId('short')).toThrow(
         'Invalid Salesforce ID length: 5. Expected 15 or 18 characters.'
       );
+    });
+  });
+
+  describe('scrubSecrets', () => {
+    const TOKEN = '00Dxx0000001gPa!AQEAQABc123.def456-ghi_789';
+
+    it('redacts an access_token= query param', () => {
+      const scrubbed = scrubSecrets(`GET /services/oauth2/token?access_token=${TOKEN}&foo=bar failed`);
+      expect(scrubbed).toBe('GET /services/oauth2/token?access_token=REDACTED&foo=bar failed');
+      expect(scrubbed).not.toContain(TOKEN);
+    });
+
+    it('redacts a refresh_token= query param', () => {
+      const scrubbed = scrubSecrets(`POST /token grant_type=refresh_token&refresh_token=${TOKEN} -> 400`);
+      expect(scrubbed).toBe('POST /token grant_type=refresh_token&refresh_token=REDACTED -> 400');
+      expect(scrubbed).not.toContain(TOKEN);
+    });
+
+    it('redacts a sid= frontdoor query param', () => {
+      const scrubbed = scrubSecrets(`https://x.my.salesforce.com/secur/frontdoor.jsp?sid=${TOKEN}&retURL=/`);
+      expect(scrubbed).toBe('https://x.my.salesforce.com/secur/frontdoor.jsp?sid=REDACTED&retURL=/');
+      expect(scrubbed).not.toContain(TOKEN);
+    });
+
+    it('redacts a Bearer token echoed from an Authorization header', () => {
+      const scrubbed = scrubSecrets(`401 Unauthorized (Authorization: Bearer ${TOKEN})`);
+      expect(scrubbed).toBe('401 Unauthorized (Authorization: Bearer REDACTED)');
+      expect(scrubbed).not.toContain(TOKEN);
+    });
+
+    it('redacts every occurrence and is case-insensitive on the key', () => {
+      const scrubbed = scrubSecrets(`access_token=${TOKEN} and ACCESS_TOKEN=${TOKEN}`);
+      expect(scrubbed).toBe('access_token=REDACTED and ACCESS_TOKEN=REDACTED');
+    });
+
+    it('is a no-op for a message with no token-shaped substring', () => {
+      const msg = 'INVALID_SESSION_ID: Session expired or invalid';
+      expect(scrubSecrets(msg)).toBe(msg);
+    });
+
+    it('only redacts a standalone sid= param, not a longer key ending in "sid"', () => {
+      // The \b before `sid=` keeps an unrelated param like `consider_sid=` (or
+      // `clientsid=`) from being treated as a frontdoor session id.
+      const msg = 'request rejected: consider_sid=true';
+      expect(scrubSecrets(msg)).toBe(msg);
     });
   });
 });
