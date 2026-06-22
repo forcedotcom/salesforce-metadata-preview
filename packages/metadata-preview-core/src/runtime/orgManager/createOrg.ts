@@ -11,7 +11,7 @@ import {
   PREVIEW_TEMPORARILY_UNAVAILABLE_MESSAGE
 } from '../../sdk/previewOrgErrors';
 import { convertTo15CharId, convertTo18CharId } from '../utils/utils';
-import { PREVIEW_ORG_POLL_TIMEOUT_MS } from '../orchestrator/contracts/setupStepConfig';
+import { PREVIEW_ORG_POLL_TIMEOUT_MS, PREVIEW_ORG_POLL_FREQUENCY_MS } from './previewOrgPollConfig';
 
 type PreviewOrgInfoRecord = {
   Id: string;
@@ -152,7 +152,7 @@ export const createOrg = async (
 
       return { completed: false };
     },
-    frequency: Duration.seconds(2),
+    frequency: Duration.milliseconds(PREVIEW_ORG_POLL_FREQUENCY_MS),
     timeout: Duration.milliseconds(PREVIEW_ORG_POLL_TIMEOUT_MS),
     // Surface a distinguishable, non-retryable error if the deadline is reached
     // while CREATED-but-token-null. The PollingClient throws an SfError with this

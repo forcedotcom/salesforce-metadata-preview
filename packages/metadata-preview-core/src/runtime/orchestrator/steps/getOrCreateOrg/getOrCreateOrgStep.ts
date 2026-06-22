@@ -1,6 +1,7 @@
 import { BaseSetupStep } from '../../base/baseSetupStep';
 import { SetupContext, SetupStepResult } from '../../contracts/setupContext';
-import { GetOrCreateOrgConfig, PREVIEW_ORG_POLL_TIMEOUT_MS } from '../../contracts/setupStepConfig';
+import { GetOrCreateOrgConfig } from '../../contracts/setupStepConfig';
+import { PREVIEW_ORG_POLL_TIMEOUT_MS } from '../../../orgManager/previewOrgPollConfig';
 import { OrgManager } from '../../../orgManager/orgManager';
 import { isRetryablePreviewOrgError, PreviewOrgTemporarilyUnavailableError } from '../../../../sdk/previewOrgErrors';
 

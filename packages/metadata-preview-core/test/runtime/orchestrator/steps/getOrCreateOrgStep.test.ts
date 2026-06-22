@@ -6,7 +6,7 @@ import { GetOrCreateOrgStep } from '../../../../src/runtime/orchestrator/steps/g
 import { SetupContext } from '../../../../src/runtime/orchestrator/contracts/setupContext';
 import { OrgManager } from '../../../../src/runtime/orgManager/orgManager';
 import { PreviewOrgTemporarilyUnavailableError, PreviewOrgIneligibleError } from '../../../../src/sdk/previewOrgErrors';
-import { PREVIEW_ORG_POLL_TIMEOUT_MS } from '../../../../src/runtime/orchestrator/contracts/setupStepConfig';
+import { PREVIEW_ORG_POLL_TIMEOUT_MS } from '../../../../src/runtime/orgManager/previewOrgPollConfig';
 import { createStubLogger } from '../../../helpers/loggerTestUtils';
 
 const createUiService = (): IUIService => ({
