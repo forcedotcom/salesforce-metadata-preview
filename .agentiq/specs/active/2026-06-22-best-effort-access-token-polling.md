@@ -1,6 +1,6 @@
 # Preview Org Best-Effort Access Token: Integration Polling
 
-**Status:** draft
+**Status:** active
 **Epic:** a3QEE000002OAQ52AO (Preview in an org Experience on Agentforce Vibes)
 **Date:** 2026-06-22
 **Source:** Slack thread (C095G45FUV7 / 1781293261.915649) with the upstream preview-org service team
@@ -60,3 +60,8 @@ non-null access token when polling for preview-org completion, rather than treat
 ## Change Log
 
 - 2026-06-22: Initial draft from planning team (PM + Architect + Scrum Master)
+- 2026-06-22: Gate 1 approved. Per reviewer feedback on the release-plan doc, the two
+  originally-sequential stories (completion-gate, then shared-timeout-constant) were merged
+  into a single story with a single commit — both halves edit the same createOrg.ts
+  poll-options block and were never parallel-safe, so the split added coordination overhead
+  with no parallelism benefit (D9). Activated; created GUS story W-23120925 (5 pts, R1–R7).
