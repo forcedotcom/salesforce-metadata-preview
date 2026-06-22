@@ -106,47 +106,42 @@ export const createOrg = async (
   logger.info('Polling for preview org creation to complete');
   const pollingOptions: PollingClient.Options = {
     async poll(): Promise<StatusResult> {
-      const record = await sourceConnection.tooling.sobject('PreviewOrgInfo').retrieve(recordId);
+      const record = (await sourceConnection.tooling
+        .sobject('PreviewOrgInfo')
+        .retrieve(recordId)) as unknown as PreviewOrgInfoRecord;
 
       logger.debug('Polling status', { status: record.Status, recordId });
 
-      const status = (record as any).Status as string;
-
-      if (status === 'CREATED') {
+      if (record.Status === 'CREATED') {
         // Upstream mints the access token best-effort AFTER the org reaches
         // CREATED (a per-minute cron, post CName propagation). Keep polling until
         // the auth fields are populated; completing on Status alone would hand the
         // caller a record with no usable credentials.
-        const accessToken = (record as any).AccessToken as string | null;
-        const username = (record as any).Username as string | null;
-        const loginUrl = (record as any).LoginUrl as string | null;
-        const hasToken = !!(accessToken && username && loginUrl);
+        const hasUsableCredentials = !!(record.AccessToken && record.Username && record.LoginUrl);
         // NEVER log the token value — only whether it is present.
-        logger.debug('Polling CREATED status', { recordId, hasToken });
-        if (hasToken) {
+        logger.debug('Polling CREATED status', { recordId, hasToken: hasUsableCredentials });
+        if (hasUsableCredentials) {
           return { completed: true, payload: record };
         }
         return { completed: false };
       }
 
-      if (status === 'FAILED') {
+      if (record.Status === 'FAILED') {
         // Retry is keyed strictly off ErrorCode === TEMPORARILY_UNAVAILABLE,
         // never off the drift-prone message; everything else fails fast.
-        const errorCode = (record as any).ErrorCode as string | null;
-        const errorMessage = (record as any).ErrorMessage as string | null;
-
-        if (errorCode === PREVIEW_TEMPORARILY_UNAVAILABLE_CODE) {
-          throw new PreviewOrgTemporarilyUnavailableError(errorMessage ?? PREVIEW_TEMPORARILY_UNAVAILABLE_MESSAGE, {
-            errorCode
-          });
+        if (record.ErrorCode === PREVIEW_TEMPORARILY_UNAVAILABLE_CODE) {
+          throw new PreviewOrgTemporarilyUnavailableError(
+            record.ErrorMessage ?? PREVIEW_TEMPORARILY_UNAVAILABLE_MESSAGE,
+            { errorCode: record.ErrorCode }
+          );
         }
 
-        throw new PreviewOrgCreationFailedError(errorMessage ?? 'Preview org creation failed', {
-          errorCode: errorCode ?? undefined
+        throw new PreviewOrgCreationFailedError(record.ErrorMessage ?? 'Preview org creation failed', {
+          errorCode: record.ErrorCode ?? undefined
         });
       }
 
-      if (status === 'EXPIRED') {
+      if (record.Status === 'EXPIRED') {
         throw new PreviewOrgCreationFailedError('Preview org creation expired', { errorCode: 'EXPIRED' });
       }
 
