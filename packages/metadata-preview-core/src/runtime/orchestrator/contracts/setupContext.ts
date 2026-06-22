@@ -1,0 +1,50 @@
+import { Connection } from '@salesforce/core';
+import { IUIService } from '../../../sdk/uiService';
+import { ILogger } from '../../../sdk/logger';
+import { IPreviewStorage, PreviewOrgRecord } from '../../../sdk/previewStorage';
+import { IProjectFiles } from '../../../sdk/projectFiles';
+import { StepConfigMap } from './setupStepConfig';
+
+/**
+ * Result of a setup step execution
+ */
+export interface SetupStepResult {
+  success: boolean;
+  message?: string;
+  error?: unknown;
+  data?: any;
+}
+
+/**
+ * Shared context threaded through the setup steps. Carries the preview-org
+ * connection + record, the host services (storage, project files, UI, logger),
+ * and per-step config, so steps don't take their own constructor dependencies.
+ */
+export interface SetupContext {
+  /** The connection to the preview org being set up. Set by GetOrCreateOrgStep. */
+  connection?: Connection;
+
+  /** The persisted preview-org record. Set by GetOrCreateOrgStep. */
+  record?: PreviewOrgRecord;
+
+  /** Whether to assign permission sets */
+  assignPermsets: boolean;
+
+  /** UI service for user interactions */
+  uiService: IUIService;
+
+  /** Engine-scoped structured logger; steps tag it via `logger.child(name)`. */
+  logger: ILogger;
+
+  /** Storage for preview-org records (per-org pipeline state; no credentials). */
+  storage: IPreviewStorage;
+
+  /** Project shape access (source paths to deploy, permission sets to assign). */
+  projectFiles: IProjectFiles;
+
+  /** Results of the steps run so far, keyed by step name. */
+  results: Map<string, SetupStepResult>;
+
+  /** Configuration for individual steps */
+  stepConfigs?: StepConfigMap;
+}

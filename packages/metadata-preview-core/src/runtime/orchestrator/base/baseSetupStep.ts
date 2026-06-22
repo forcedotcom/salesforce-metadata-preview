@@ -1,0 +1,227 @@
+import { ILogger } from '../../../sdk/logger';
+import { SetupStepStrategy } from '../contracts/setupStep';
+import { SetupContext, SetupStepResult } from '../contracts/setupContext';
+import { BaseStepConfig, DEFAULT_STEP_TIMEOUT } from '../contracts/setupStepConfig';
+import { formatTimeout } from '../../utils/utils';
+
+/**
+ * Base class for setup steps that provides common functionality
+ */
+export abstract class BaseSetupStep implements SetupStepStrategy {
+  abstract readonly name: string;
+  /** Tag used to `child()` the engine-scoped logger off `context.logger`. */
+  protected readonly loggerName: string;
+  protected readonly config: BaseStepConfig;
+
+  constructor(loggerName?: string, config?: BaseStepConfig) {
+    this.loggerName = loggerName || 'BaseSetupStep';
+    this.config = {
+      enabled: true,
+      maxRetries: 0,
+      timeout: DEFAULT_STEP_TIMEOUT,
+      ...config
+    };
+  }
+
+  /** Resolve this step's tagged logger from the engine-scoped context logger. */
+  protected log(context: SetupContext): ILogger {
+    return context.logger.child(this.loggerName);
+  }
+
+  abstract shouldExecute(context: SetupContext): boolean | Promise<boolean>;
+
+  /**
+   * Template method that orchestrates step execution
+   */
+  async execute(context: SetupContext): Promise<SetupStepResult> {
+    const log = this.log(context);
+
+    // Check if step is enabled
+    if (this.config.enabled === false) {
+      log.info(`Step '${this.name}' is disabled`);
+      return this.createSuccessResult('Step skipped (disabled)');
+    }
+
+    log.info(`Starting step: ${this.name}`);
+    const startTime = Date.now();
+
+    try {
+      // Pre-execution hook
+      await this.beforeExecute(context);
+
+      // Execute with retry logic
+      const result = await this.executeWithRetry(context);
+
+      // Post-execution hook
+      await this.afterExecute(context, result);
+
+      const duration = Date.now() - startTime;
+      log.info(`Step '${this.name}' completed in ${duration}ms`);
+
+      return result;
+    } catch (error) {
+      const duration = Date.now() - startTime;
+      return this.handleError(error, context, duration);
+    }
+  }
+
+  /**
+   * Whether a given error should trigger a retry. Defaults to `false` so steps
+   * that don't opt in (e.g. DeployMetadata, AssignPermissions) keep their
+   * fail-fast behavior even when `maxRetries > 0`. Subclasses override this to
+   * retry only the transient errors they understand.
+   */
+  protected isRetryable(_error: unknown): boolean {
+    return false;
+  }
+
+  /**
+   * Execute with retry logic. A retry only happens when attempts remain AND
+   * {@link isRetryable} returns true for the error; otherwise the error is
+   * rethrown immediately (so non-retryable failures fail fast). The backoff
+   * sleep runs here — outside {@link executeWithTimeout} — so it does NOT
+   * consume the per-attempt timeout budget.
+   */
+  private async executeWithRetry(context: SetupContext): Promise<SetupStepResult> {
+    const log = this.log(context);
+    const maxRetries = this.config.maxRetries || 0;
+    const baseDelayMs = this.config.retryDelayMs ?? 1000;
+    const maxDelayMs = this.config.maxRetryDelayMs ?? 10000;
+
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      if (attempt > 0) {
+        log.info(`Retry attempt ${attempt}/${maxRetries} for step: ${this.name}`);
+        // Exponential backoff from the configured base delay, capped.
+        const delayMs = Math.min(baseDelayMs * Math.pow(2, attempt - 1), maxDelayMs);
+        await new Promise(resolve => setTimeout(resolve, delayMs));
+      }
+
+      try {
+        return await this.executeWithTimeout(context);
+      } catch (error) {
+        // Fail fast unless attempts remain AND the error is retryable. This
+        // makes eligibility/precondition errors surface immediately even when
+        // `maxRetries > 0`.
+        if (attempt < maxRetries && this.isRetryable(error)) {
+          log.warn(`Step '${this.name}' failed with a retryable error, will retry`, { attempt, error });
+          continue;
+        }
+        throw error;
+      }
+    }
+
+    // Unreachable: the loop either returns a result or throws above.
+    throw new Error(`Step '${this.name}' exhausted retries without a result`);
+  }
+
+  /**
+   * Execute with timeout if configured
+   */
+  private async executeWithTimeout(context: SetupContext): Promise<SetupStepResult> {
+    const stepConfig = this.getStepConfig(context);
+    const timeout = stepConfig?.timeout ?? this.config.timeout;
+
+    if (!timeout) {
+      return await this.doExecute(context);
+    }
+
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      return await Promise.race([
+        this.doExecute(context),
+        new Promise<SetupStepResult>((_, reject) => {
+          timer = setTimeout(() => {
+            reject(new Error(`Timed out after ${formatTimeout(timeout)}`));
+          }, timeout);
+          timer.unref();
+        })
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  /**
+   * Actual step implementation - subclasses must implement this
+   */
+  protected abstract doExecute(context: SetupContext): Promise<SetupStepResult>;
+
+  /**
+   * Hook called before execution - override if needed
+   */
+  protected async beforeExecute(context: SetupContext): Promise<void> {
+    // Default: do nothing
+  }
+
+  /**
+   * Hook called after successful execution - override if needed
+   */
+  protected async afterExecute(context: SetupContext, result: SetupStepResult): Promise<void> {
+    // Default: do nothing
+  }
+
+  /**
+   * Centralized error handling
+   */
+  protected handleError(error: unknown, context: SetupContext, duration: number): SetupStepResult {
+    const errorMessage = error instanceof Error ? error.message : String(error);
+    const fullMessage = `Step '${this.name}' failed: ${errorMessage}`;
+
+    this.log(context).error(fullMessage, { error, duration });
+    context.uiService.showError(fullMessage);
+
+    return this.createFailureResult(errorMessage, error);
+  }
+
+  /**
+   * Helper to create success result
+   */
+  protected createSuccessResult(message: string, data?: any): SetupStepResult {
+    return {
+      success: true,
+      message,
+      data
+    };
+  }
+
+  /**
+   * Helper to create failure result
+   */
+  protected createFailureResult(message: string, error?: unknown): SetupStepResult {
+    return {
+      success: false,
+      message,
+      error
+    };
+  }
+
+  /**
+   * Helper for required connection + record validation. Most steps need both
+   * (connection to talk to the org, record so they can update pipeline flags
+   * back through storage).
+   */
+  protected requireConnection(context: SetupContext): SetupStepResult | null {
+    if (!context.connection || !context.record) {
+      return this.createFailureResult(`Step '${this.name}' requires a connection`);
+    }
+    return null;
+  }
+
+  /**
+   * Get step-specific configuration from context
+   */
+  protected getStepConfig<T extends BaseStepConfig>(context: SetupContext): T | undefined {
+    return context.stepConfigs?.[this.name] as T;
+  }
+
+  /**
+   * Merge default config with context config
+   */
+  protected mergeConfig<T extends BaseStepConfig>(defaultConfig: T, context: SetupContext): T {
+    const contextConfig = this.getStepConfig<T>(context);
+    return {
+      ...defaultConfig,
+      ...contextConfig
+    };
+  }
+}

@@ -1,0 +1,385 @@
+import { AuthInfo, Connection, matchesOpaqueAccessToken } from '@salesforce/core';
+import { ILogger } from '../../sdk/logger';
+import { IUIService } from '../../sdk/uiService';
+import { IPreviewStorage, PreviewOrgRecord } from '../../sdk/previewStorage';
+import {
+  PreviewOrgExpiredError,
+  PreviewOrgTemporarilyUnavailableError,
+  PREVIEW_TEMPORARILY_UNAVAILABLE_CODE,
+  PREVIEW_TEMPORARILY_UNAVAILABLE_MESSAGE
+} from '../../sdk/previewOrgErrors';
+import { scrubSecrets } from '../utils/utils';
+import { createOrg } from './createOrg';
+
+/** Live credentials for a preview org, used to build a `Connection`. */
+interface PreviewOrgCredentials {
+  orgId: string;
+  username: string;
+  accessToken: string;
+  instanceUrl: string;
+}
+
+/**
+ * A usable preview-org Connection paired with its persisted record, so callers
+ * can read pipeline state (`isDeploymentDone`, etc.) without re-reading storage.
+ */
+export interface PreviewOrgHandle {
+  connection: Connection;
+  record: PreviewOrgRecord;
+}
+
+/**
+ * Manages a preview org's lifecycle: reuse an existing org for the source org,
+ * or create one when none is usable.
+ *
+ * Record persistence is the host's concern (via `IPreviewStorage`), and source-org
+ * access comes from the injected `getSourceConnection` callback. The only direct
+ * `@salesforce/core` use is `buildConnection`, which builds an in-memory
+ * `Connection` from the access token without touching any auth store (see its
+ * doc for the synthetic-opaque-username mechanism) — so the runtime never assumes
+ * a writable `~/.sfdx`.
+ */
+export class OrgManager {
+  public readonly storage: IPreviewStorage;
+  private readonly getSourceConnection: () => Promise<Connection>;
+  private readonly uiService: IUIService;
+  private readonly logger: ILogger;
+  private readonly projectId: string | undefined;
+
+  constructor(
+    storage: IPreviewStorage,
+    getSourceConnection: () => Promise<Connection>,
+    uiService: IUIService,
+    logger: ILogger,
+    projectId?: string
+  ) {
+    this.storage = storage;
+    this.getSourceConnection = getSourceConnection;
+    this.uiService = uiService;
+    this.logger = logger.child('OrgManager');
+    this.projectId = projectId;
+  }
+
+  private matchesProject(record: PreviewOrgRecord): boolean {
+    return record.projectId === this.projectId;
+  }
+
+  /**
+   * Get the current preview org for the source org, or create one if none
+   * exists / the existing one is expired or has an invalid token.
+   */
+  async getOrCreatePreviewOrg(): Promise<PreviewOrgHandle | undefined> {
+    const sourceConnection = await this.getSourceConnection();
+    const sourceOrgId = sourceConnection.getAuthInfoFields().orgId;
+
+    if (!sourceOrgId) {
+      this.logger.warn('Source connection is missing orgId; cannot resolve preview org');
+      return undefined;
+    }
+
+    const records = await this.storage.list();
+    const candidates = records.filter(r => r.sourceOrgId === sourceOrgId && this.matchesProject(r));
+
+    for (const record of candidates) {
+      // Cheap pre-filter to skip obviously-expired entries before a Tooling
+      // roundtrip; `fetchFreshCredentials` is the authoritative liveness check.
+      if (isExpired(record)) {
+        this.logger.debug('Preview org has expired', {
+          username: record.username,
+          expiresAt: record.expiresAt
+        });
+        continue;
+      }
+
+      try {
+        const credentials = await fetchFreshCredentials(record, sourceConnection, this.logger);
+
+        // The preview-org token has a ~2h TTL while the org lives ~24h. The
+        // server-side refresh job re-mints the token into the PreviewOrgInfo
+        // record, but if `retrieve()` ever hands back an expired token,
+        // `buildConnection` (a JWT identity call rejects it) or the `refreshAuth`
+        // probe will reject it. Either way, treat it as expired and recreate
+        // rather than surfacing a raw auth error.
+        let connection: Connection;
+        try {
+          connection = await buildConnection(credentials);
+          if (!(await isTokenLive(connection))) {
+            throw new PreviewOrgExpiredError('Preview-org access token has expired');
+          }
+        } catch (buildError) {
+          if (buildError instanceof PreviewOrgExpiredError) {
+            throw buildError;
+          }
+          this.logger.info('Preview-org token could not authenticate; recreating', {
+            username: record.username,
+            // Library error messages are out of our control; scrub any embedded token.
+            reason: scrubSecrets(buildError instanceof Error ? buildError.message : String(buildError))
+          });
+          throw new PreviewOrgExpiredError('Preview-org access token is no longer valid', { cause: buildError });
+        }
+
+        this.logger.info('Returning existing preview org', { username: record.username });
+        return { connection, record };
+      } catch (error) {
+        if (error instanceof PreviewOrgExpiredError) {
+          // Drop the stale record so later passes don't keep finding it, then
+          // fall through to the next candidate / create path. A delete failure
+          // shouldn't block recreating a working org, so it's tolerated.
+          this.logger.info('Preview org no longer available; deleting stale record', {
+            username: record.username
+          });
+          try {
+            await this.storage.delete(record.orgId);
+          } catch (deleteErr) {
+            const e = deleteErr as Error;
+            this.logger.warn(`Failed to delete stale preview org record: ${scrubSecrets(e.message)}`);
+          }
+          continue;
+        }
+        // TEMPORARILY_UNAVAILABLE (and any other typed error) bubbles up for the
+        // step-retry layer to decide — it must not trigger a recreate here.
+        throw error;
+      }
+    }
+
+    this.logger.info('Creating a new preview org');
+    return await this.uiService.withProgress('Creating a new preview org...', async () => {
+      const { record: newRecord, accessToken } = await createOrg(
+        sourceConnection,
+        this.storage,
+        this.logger,
+        this.projectId
+      );
+      const connection = await buildConnection({
+        orgId: newRecord.orgId,
+        username: newRecord.username,
+        accessToken,
+        instanceUrl: newRecord.instanceUrl
+      });
+      return { connection, record: newRecord };
+    });
+  }
+
+  /**
+   * Mark every preview org belonging to the current source org as needing a
+   * redeploy. Triggered by file watchers on metadata changes.
+   */
+  async markPreviewOrgDirty(): Promise<void> {
+    const sourceConnection = await this.getSourceConnection();
+    const sourceOrgId = sourceConnection.getAuthInfoFields().orgId;
+    if (!sourceOrgId) {
+      this.logger.debug('No sourceOrgId; nothing to mark dirty');
+      return;
+    }
+
+    const records = await this.storage.list();
+    const matching = records.filter(r => r.sourceOrgId === sourceOrgId && this.matchesProject(r));
+
+    if (matching.length === 0) {
+      this.logger.debug('No preview org to mark as dirty');
+      return;
+    }
+
+    for (const record of matching) {
+      try {
+        await this.storage.save({
+          ...record,
+          isDeploymentDone: false,
+          isPermsetAssignmentDone: false
+        });
+        this.logger.info('Marked preview org as dirty', { username: record.username });
+      } catch (err) {
+        const error = err as Error;
+        this.logger.warn(`Failed to mark preview org as dirty: ${scrubSecrets(error.message)}`);
+      }
+    }
+  }
+
+  /**
+   * Delete every preview org belonging to the current source org.
+   * Storage is responsible for cleaning up the persisted record.
+   */
+  async deleteAllPreviewOrgs(): Promise<void> {
+    this.logger.info('Deleting all preview orgs');
+
+    const sourceConnection = await this.getSourceConnection();
+    const sourceOrgId = sourceConnection.getAuthInfoFields().orgId;
+    if (!sourceOrgId) {
+      this.logger.debug('No sourceOrgId; nothing to delete');
+      return;
+    }
+
+    const records = await this.storage.list();
+    const matching = records.filter(r => r.sourceOrgId === sourceOrgId && this.matchesProject(r));
+
+    if (matching.length === 0) {
+      this.logger.info('No preview orgs to delete');
+      return;
+    }
+
+    this.logger.info(`Found ${matching.length} preview org(s) to delete`);
+
+    for (const record of matching) {
+      try {
+        await this.storage.delete(record.orgId);
+      } catch (err) {
+        const error = err as Error;
+        this.logger.warn(`Failed to delete preview org ${record.username}: ${scrubSecrets(error.message)}`);
+      }
+    }
+
+    this.logger.info(`Deleted ${matching.length} preview org(s)`);
+  }
+}
+
+/**
+ * Build an in-memory `Connection` from preview-org credentials without touching
+ * any auth store, so the runtime never needs a writable `~/.sfdx` (a server host
+ * may have none, and concurrent tenants would race on shared auth files).
+ *
+ * The trick: hand `AuthInfo.create` a SYNTHETIC opaque-shaped username built from
+ * the orgId (`<orgId>!preview`) rather than the access token. That shape matches
+ * `matchesOpaqueAccessToken`, so `@salesforce/core` takes its "use this for auth
+ * and don't persist" branch — no `retrieveUserInfo` network call, no
+ * `determineOrg`. We then `update()` (in-memory only; it never writes to disk)
+ * with the REAL token, so the Connection authenticates with the real JWT.
+ *
+ * Because `username` stays opaque-shaped, every later `save()` — `determineOrg`
+ * from `Org.create`, `retrieveMaxApiVersion` from a deploy — hits the opaque
+ * guard in `AuthInfo.save` and no-ops, so NO `~/.sfdx/<username>.json` is ever
+ * written. (The previous token-as-username form did not match the regex and fell
+ * through to `retrieveUserInfo → save`, leaking the token to disk.)
+ *
+ * If the orgId is somehow not 00D-shaped the synthetic username wouldn't match
+ * the opaque guard, so the no-persist trick breaks; we throw rather than fall
+ * through to `retrieveUserInfo → save` and re-leak the token by using it as the
+ * username.
+ */
+const buildConnection = async (credentials: PreviewOrgCredentials): Promise<Connection> => {
+  const syntheticUsername = `${credentials.orgId}!preview`;
+  if (!matchesOpaqueAccessToken(syntheticUsername)) {
+    throw new Error(
+      `Cannot build a non-persisting preview Connection: orgId "${credentials.orgId}" is not a valid 00D-prefixed id`
+    );
+  }
+
+  const authInfo = await AuthInfo.create({ username: syntheticUsername });
+  // Overwrites the placeholder token with the real one IN MEMORY only.
+  authInfo.update({
+    accessToken: credentials.accessToken,
+    instanceUrl: credentials.instanceUrl
+  });
+  return await Connection.create({ authInfo });
+};
+
+/**
+ * Liveness probe for a preview-org Connection. Preview JWTs have no refresh
+ * token, so `refreshAuth()` is just an "is the token still accepted?" check:
+ * it resolves for a live token and throws for an expired one. Guards the window
+ * where the org is still alive but its once-minted token has hit its TTL.
+ */
+const isTokenLive = async (connection: Connection): Promise<boolean> => {
+  try {
+    await connection.refreshAuth();
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+/**
+ * Re-read the `PreviewOrgInfo` Tooling record (via the source connection) to get
+ * a live JWT for the preview org. The record carries no token, so a live token
+ * from `retrieve(recordId)` is the only credential source.
+ *
+ * - `CREATED` + non-null `AccessToken` → fresh credentials.
+ * - `EXPIRED` / HTTP 404 → {@link PreviewOrgExpiredError} (caller deletes the
+ *   stale record and recreates).
+ * - `FAILED` + `TEMPORARILY_UNAVAILABLE` → {@link PreviewOrgTemporarilyUnavailableError}
+ *   (caller must NOT recreate).
+ * - No live token returned → {@link PreviewOrgExpiredError}. There is no cached
+ *   fallback: without a usable token the record is unreusable, so the caller
+ *   deletes it and creates a fresh preview org.
+ */
+const fetchFreshCredentials = async (
+  record: PreviewOrgRecord,
+  sourceConnection: Connection,
+  logger: ILogger
+): Promise<PreviewOrgCredentials> => {
+  let fetched: Record<string, unknown>;
+  try {
+    fetched = (await sourceConnection.tooling.sobject('PreviewOrgInfo').retrieve(record.recordId)) as Record<
+      string,
+      unknown
+    >;
+  } catch (error) {
+    // jsforce raises NOT_FOUND / 404 when the record (and thus the org) is gone.
+    if (isNotFound(error)) {
+      throw new PreviewOrgExpiredError('Preview org no longer exists', { cause: error });
+    }
+    throw error;
+  }
+
+  const status = fetched.Status as string | undefined;
+  const accessToken = fetched.AccessToken as string | null | undefined;
+  const loginUrl = fetched.LoginUrl as string | null | undefined;
+  const errorCode = fetched.ErrorCode as string | null | undefined;
+
+  if (status === 'EXPIRED') {
+    throw new PreviewOrgExpiredError('Preview org has expired', { errorCode: errorCode ?? undefined });
+  }
+
+  if (status === 'FAILED') {
+    if (errorCode === PREVIEW_TEMPORARILY_UNAVAILABLE_CODE) {
+      throw new PreviewOrgTemporarilyUnavailableError(PREVIEW_TEMPORARILY_UNAVAILABLE_MESSAGE, {
+        errorCode: errorCode ?? undefined
+      });
+    }
+    // A terminal FAILED means the org is unusable — treat it as expired (delete +
+    // recreate) rather than handing back a Connection built on a dead org.
+    throw new PreviewOrgExpiredError('Preview org is no longer available', {
+      errorCode: errorCode ?? undefined
+    });
+  }
+
+  if (status === 'CREATED' && accessToken) {
+    logger.debug('Using fresh preview-org token from refresh-on-fetch', { username: record.username });
+    return {
+      orgId: record.orgId,
+      username: record.username,
+      accessToken,
+      instanceUrl: loginUrl ?? record.instanceUrl
+    };
+  }
+
+  // No live token and no cached fallback — the record is unreusable, so treat it
+  // as expired and let the caller delete it and recreate the org.
+  throw new PreviewOrgExpiredError('Preview org did not return a usable token', {
+    errorCode: errorCode ?? undefined
+  });
+};
+
+/**
+ * True only when the error carries a structured 404 / NOT_FOUND code.
+ *
+ * Keys off the structured `errorCode`/`httpCode`, never the message text: a
+ * transient transport error (e.g. Node's `getaddrinfo ENOTFOUND`) would match a
+ * `/not found/i` regex and get misclassified as a gone org, triggering a
+ * destructive delete + recreate of a still-live preview org.
+ */
+const isNotFound = (error: unknown): boolean => {
+  if (!(error instanceof Error)) {
+    return false;
+  }
+  const code = (error as Error & { errorCode?: string }).errorCode;
+  const httpCode = (error as Error & { httpCode?: number }).httpCode;
+  return code === 'NOT_FOUND' || httpCode === 404;
+};
+
+const isExpired = (record: PreviewOrgRecord): boolean => {
+  if (!record.expiresAt) {
+    return false;
+  }
+  const expiration = new Date(record.expiresAt);
+  return expiration < new Date();
+};

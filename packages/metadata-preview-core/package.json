@@ -1,0 +1,54 @@
+{
+  "name": "@salesforce/metadata-preview-core",
+  "displayName": "Salesforce Metadata Preview Core",
+  "version": "0.0.1",
+  "description": "Host-agnostic SDK and runtime for Salesforce metadata preview workflows.",
+  "license": "BSD-3-Clause",
+  "author": "Salesforce",
+  "private": true,
+  "main": "./out/src/index.js",
+  "types": "./out/src/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./out/src/index.d.ts",
+      "default": "./out/src/index.js"
+    }
+  },
+  "files": [
+    "out/src/**/*",
+    "README.md",
+    "LICENSE"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/forcedotcom/salesforce-metadata-preview.git"
+  },
+  "homepage": "https://github.com/forcedotcom/salesforce-metadata-preview#readme",
+  "bugs": {
+    "url": "https://github.com/forcedotcom/salesforce-metadata-preview/issues"
+  },
+  "keywords": [
+    "salesforce",
+    "metadata",
+    "preview",
+    "sdk"
+  ],
+  "scripts": {
+    "compile": "tsc --build",
+    "watch": "tsc -watch -p ./",
+    "clean": "shx rm -rf out && shx rm -rf coverage && shx rm -rf tsconfig.tsbuildinfo",
+    "test": "jest",
+    "test:coverage": "jest --coverage",
+    "test:watch": "jest --watch",
+    "lint": "eslint . --ext ts"
+  },
+  "dependencies": {
+    "@salesforce/core": "^8.26.0",
+    "@salesforce/kit": "^3.2.4",
+    "@salesforce/source-deploy-retrieve": "^12.35.0"
+  },
+  "devDependencies": {
+    "shx": "^0.3.4",
+    "typescript": "^5.6.0"
+  }
+}
