@@ -49,19 +49,18 @@ describe('GetOrCreateOrgStep', () => {
     expect(step.shouldExecute(createContext())).toBe(true);
   });
 
-  // R7: the inner create-poll may legitimately run up to PREVIEW_ORG_POLL_TIMEOUT_MS
-  // (now > the 3-min default step timeout). The per-step timeout must therefore
-  // exceed the poll timeout PLUS the 60s retry backoff, so the outer Promise.race
-  // does not abort — nor does the one retry fire — while a single create+poll is
-  // still legitimately waiting for the best-effort token.
-  it('R7: configures a per-step timeout >= poll timeout + the 60s retry budget', () => {
+  // R7: the per-step timeout is enforced per-attempt (fresh Promise.race each
+  // attempt; the retry backoff sleeps outside it). It must be strictly greater
+  // than the inner poll timeout so the inner's named PreviewOrgCreatePollTimeout
+  // fires before the outer generic step-timeout race. The +60000 is conservative
+  // race margin (not backoff accounting).
+  it('R7: per-step timeout is poll timeout + 60s race margin', () => {
     const step = new GetOrCreateOrgStep({} as OrgManager);
-    // `config` is protected; read it for this timing-reconciliation assertion.
-    const config = (step as unknown as { config: { timeout?: number; retryDelayMs?: number } }).config;
-    expect(config.timeout).toBeGreaterThanOrEqual(PREVIEW_ORG_POLL_TIMEOUT_MS + (config.retryDelayMs ?? 0));
-    // And strictly greater than the poll timeout alone, so a single poll that runs
-    // to its own deadline cannot be aborted first by the step timeout.
+    const config = (step as unknown as { config: { timeout?: number } }).config;
+    // Strictly greater than the poll timeout alone.
     expect(config.timeout).toBeGreaterThan(PREVIEW_ORG_POLL_TIMEOUT_MS);
+    // Exact characterization: +60s race margin.
+    expect(config.timeout).toBe(PREVIEW_ORG_POLL_TIMEOUT_MS + 60000);
   });
 
   it('R7: still lets an explicit caller-supplied timeout override the default', () => {
