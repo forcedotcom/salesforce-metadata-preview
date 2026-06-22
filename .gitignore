@@ -9,3 +9,9 @@ dist
 coverage
 
 docs/
+
+# Agentiq runtime state (not committed)
+.agentiq/state.json
+.agentiq/status-*.json
+.agentiq/user.yaml
+.agentiq/archive/

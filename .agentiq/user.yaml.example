@@ -1,0 +1,4 @@
+# Copy this to user.yaml and fill in your details
+# Find your user_id: sf data query -q "SELECT Id FROM User WHERE Username = '<email>'" -o gus
+user_id: <your-GUS-user-id>
+branch_prefix: <your-username>/
