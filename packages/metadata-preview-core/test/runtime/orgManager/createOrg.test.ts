@@ -730,6 +730,219 @@ describe('createOrg', () => {
     });
   });
 
+  // Network-error resilience: the poll() catch returns {completed:false} for
+  // transient network errors, letting PollingClient's own timeout fire as the
+  // named PreviewOrgCreatePollTimeout instead of a raw network error.
+  describe('transient network error resilience in poll()', () => {
+    const networkPollerConnection = (retrieveFn: jest.Mock) =>
+      ({
+        getAuthInfoFields: jest.fn(() => ({ orgId: '00Dsrc000000000AAA' })),
+        identity: jest.fn(async () => ({ organization_id: '00Dsrc000000000AAA', user_id: '005src000000000AAA' })),
+        tooling: {
+          sobject: jest.fn(() => ({
+            create: jest.fn(async () => ({ success: true, id: 'a00xx0000000001AAA' })),
+            retrieve: retrieveFn
+          }))
+        }
+      }) as unknown as Connection;
+
+    it('swallows ETIMEDOUT and continues polling (returns completed:false)', async () => {
+      const retrieve = jest
+        .fn()
+        .mockRejectedValueOnce(new Error('connect ETIMEDOUT 10.0.0.1:443'))
+        .mockResolvedValue({ Status: 'CREATED', AccessToken: null });
+      const sourceConnection = networkPollerConnection(retrieve);
+
+      let firstPollResult: any;
+      (jest.spyOn(PollingClient, 'create') as any).mockImplementation(async (options: any) => ({
+        subscribe: async () => {
+          firstPollResult = await options.poll();
+          return {};
+        }
+      }));
+
+      const { storage } = createStorage();
+      await expect(createOrg(sourceConnection, storage, logger)).rejects.toThrow();
+      // First poll hit ETIMEDOUT → swallowed, returns {completed:false}
+      expect(firstPollResult).toEqual({ completed: false });
+      expect(retrieve).toHaveBeenCalledTimes(1);
+    });
+
+    it('swallows ECONNRESET and continues polling', async () => {
+      const retrieve = jest
+        .fn()
+        .mockRejectedValueOnce(new Error('read ECONNRESET'))
+        .mockResolvedValueOnce({
+          Status: 'CREATED',
+          PreviewOrg: '00Dprv000000000',
+          User: '005src000000000AAA',
+          Username: 'u@example.com',
+          LoginUrl: 'https://x.salesforce.com',
+          AccessToken: 'tok',
+          ExpirationDate: '2027-01-01T00:00:00.000Z'
+        });
+      const sourceConnection = networkPollerConnection(retrieve);
+
+      (jest.spyOn(PollingClient, 'create') as any).mockImplementation(async (options: any) => ({
+        subscribe: async () => {
+          for (let n = 0; n < 3; n++) {
+            const result = await options.poll();
+            if (result?.completed) return result.payload;
+          }
+          throw new Error('test: poll did not complete');
+        }
+      }));
+
+      const { storage } = createStorage();
+      const result = await createOrg(sourceConnection, storage, logger);
+      expect(result.accessToken).toBe('tok');
+      expect(retrieve).toHaveBeenCalledTimes(2);
+    });
+
+    it('swallows "socket hang up" and continues polling', async () => {
+      const retrieve = jest
+        .fn()
+        .mockRejectedValueOnce(new Error('socket hang up'))
+        .mockResolvedValueOnce({ Status: 'CREATED', AccessToken: null });
+      const sourceConnection = networkPollerConnection(retrieve);
+
+      let captured: any;
+      (jest.spyOn(PollingClient, 'create') as any).mockImplementation(async (options: any) => ({
+        subscribe: async () => {
+          captured = await options.poll();
+          return {};
+        }
+      }));
+
+      const { storage } = createStorage();
+      await expect(createOrg(sourceConnection, storage, logger)).rejects.toThrow();
+      expect(captured).toEqual({ completed: false });
+    });
+
+    it('swallows ENOTFOUND and continues polling', async () => {
+      const retrieve = jest
+        .fn()
+        .mockRejectedValueOnce(new Error('getaddrinfo ENOTFOUND example.salesforce.com'))
+        .mockResolvedValueOnce({ Status: 'CREATED', AccessToken: null });
+      const sourceConnection = networkPollerConnection(retrieve);
+
+      let captured: any;
+      (jest.spyOn(PollingClient, 'create') as any).mockImplementation(async (options: any) => ({
+        subscribe: async () => {
+          captured = await options.poll();
+          return {};
+        }
+      }));
+
+      const { storage } = createStorage();
+      await expect(createOrg(sourceConnection, storage, logger)).rejects.toThrow();
+      expect(captured).toEqual({ completed: false });
+    });
+
+    it('re-throws non-network errors unchanged', async () => {
+      const authError = new Error('INVALID_SESSION_ID: Session expired or invalid');
+      const retrieve = jest.fn().mockRejectedValueOnce(authError);
+      const sourceConnection = networkPollerConnection(retrieve);
+
+      (jest.spyOn(PollingClient, 'create') as any).mockImplementation(async (options: any) => ({
+        subscribe: async () => {
+          await options.poll();
+          return {};
+        }
+      }));
+
+      const { storage } = createStorage();
+      let caught: unknown;
+      try {
+        await createOrg(sourceConnection, storage, logger);
+      } catch (e) {
+        caught = e;
+      }
+      expect(caught).toBe(authError);
+    });
+  });
+
+  // Integration tests using the REAL PollingClient with mocked poll config for
+  // tiny timeouts. These guard the error-name contract: a timeout MUST surface as
+  // PreviewOrgCreatePollTimeout, even after transient network errors in poll().
+  describe('real PollingClient integration: timeout error name contract', () => {
+    beforeEach(() => {
+      jest.restoreAllMocks();
+    });
+
+    const integrationConnection = (retrieveFn: jest.Mock) =>
+      ({
+        getAuthInfoFields: jest.fn(() => ({ orgId: '00Dsrc000000000AAA' })),
+        identity: jest.fn(async () => ({ organization_id: '00Dsrc000000000AAA', user_id: '005src000000000AAA' })),
+        tooling: {
+          sobject: jest.fn(() => ({
+            create: jest.fn(async () => ({ success: true, id: 'a00xx0000000001AAA' })),
+            retrieve: retrieveFn
+          }))
+        }
+      }) as unknown as Connection;
+
+    it('Case A: clean timeout — always CREATED+null → PreviewOrgCreatePollTimeout', async () => {
+      jest.replaceProperty(
+        require('../../../src/runtime/orgManager/previewOrgPollConfig'),
+        'PREVIEW_ORG_POLL_TIMEOUT_MS',
+        80
+      );
+      jest.replaceProperty(
+        require('../../../src/runtime/orgManager/previewOrgPollConfig'),
+        'PREVIEW_ORG_POLL_FREQUENCY_MS',
+        20
+      );
+
+      const retrieve = jest.fn(async () => ({ Status: 'CREATED', AccessToken: null }));
+      const sourceConnection = integrationConnection(retrieve);
+      const { storage } = createStorage();
+
+      let caught: unknown;
+      try {
+        await createOrg(sourceConnection, storage, logger);
+      } catch (e) {
+        caught = e;
+      }
+
+      expect(caught).toBeInstanceOf(Error);
+      expect((caught as Error).name).toBe('PreviewOrgCreatePollTimeout');
+    }, 10000);
+
+    it('Case B: network-then-timeout — ETIMEDOUT first, then CREATED+null → PreviewOrgCreatePollTimeout', async () => {
+      jest.replaceProperty(
+        require('../../../src/runtime/orgManager/previewOrgPollConfig'),
+        'PREVIEW_ORG_POLL_TIMEOUT_MS',
+        80
+      );
+      jest.replaceProperty(
+        require('../../../src/runtime/orgManager/previewOrgPollConfig'),
+        'PREVIEW_ORG_POLL_FREQUENCY_MS',
+        20
+      );
+
+      const retrieve = jest
+        .fn()
+        .mockRejectedValueOnce(new Error('connect ETIMEDOUT 10.0.0.1:443'))
+        .mockResolvedValue({ Status: 'CREATED', AccessToken: null });
+      const sourceConnection = integrationConnection(retrieve);
+      const { storage } = createStorage();
+
+      let caught: unknown;
+      try {
+        await createOrg(sourceConnection, storage, logger);
+      } catch (e) {
+        caught = e;
+      }
+
+      // Without the network-error fix this would be 'Error' (the raw ETIMEDOUT).
+      // With the fix, the transient error is swallowed and the PollingClient's own
+      // named timeout fires.
+      expect(caught).toBeInstanceOf(Error);
+      expect((caught as Error).name).toBe('PreviewOrgCreatePollTimeout');
+    }, 10000);
+  });
+
   // R5: a poll-deadline timeout (CREATED-but-token-null past the deadline) must
   // surface as the PollingClient's SfError, which is NOT a PreviewOrgError and so
   // is NOT retryable — distinguishing it from a creation FAILED error and

@@ -106,17 +106,27 @@ export const createOrg = async (
   logger.info('Polling for preview org creation to complete');
   const pollingOptions: PollingClient.Options = {
     async poll(): Promise<StatusResult> {
-      const record = (await sourceConnection.tooling
-        .sobject('PreviewOrgInfo')
-        .retrieve(recordId)) as unknown as PreviewOrgInfoRecord;
+      let record: PreviewOrgInfoRecord;
+      try {
+        record = (await sourceConnection.tooling
+          .sobject('PreviewOrgInfo')
+          .retrieve(recordId)) as unknown as PreviewOrgInfoRecord;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (/ETIMEDOUT|ENOTFOUND|ECONNRESET|socket hang up/.test(msg)) {
+          logger.debug('Transient network error while polling; continuing', { recordId });
+          return { completed: false };
+        }
+        throw err;
+      }
 
       logger.debug('Polling status', { status: record.Status, recordId });
 
       if (record.Status === 'CREATED') {
-        // Upstream mints the access token best-effort AFTER the org reaches
-        // CREATED (a per-minute cron, post CName propagation). Keep polling until
-        // the auth fields are populated; completing on Status alone would hand the
-        // caller a record with no usable credentials.
+        // CONTRACT: a CREATED-but-no-credentials poll MUST return {completed:false}
+        // (never throw). PollingClient surfaces a thrown poll() error in preference
+        // to its own named timeout — throwing here would defeat the
+        // PreviewOrgCreatePollTimeout guarantee.
         const hasUsableCredentials = !!(record.AccessToken && record.Username && record.LoginUrl);
         // NEVER log the token value — only whether it is present.
         logger.debug('Polling CREATED status', { recordId, hasToken: hasUsableCredentials });
