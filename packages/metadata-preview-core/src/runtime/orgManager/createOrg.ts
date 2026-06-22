@@ -11,6 +11,7 @@ import {
   PREVIEW_TEMPORARILY_UNAVAILABLE_MESSAGE
 } from '../../sdk/previewOrgErrors';
 import { convertTo15CharId, convertTo18CharId } from '../utils/utils';
+import { PREVIEW_ORG_POLL_TIMEOUT_MS } from '../orchestrator/contracts/setupStepConfig';
 
 type PreviewOrgInfoRecord = {
   Id: string;
@@ -112,7 +113,20 @@ export const createOrg = async (
       const status = (record as any).Status as string;
 
       if (status === 'CREATED') {
-        return { completed: true, payload: record };
+        // Upstream mints the access token best-effort AFTER the org reaches
+        // CREATED (a per-minute cron, post CName propagation). Keep polling until
+        // the auth fields are populated; completing on Status alone would hand the
+        // caller a record with no usable credentials.
+        const accessToken = (record as any).AccessToken as string | null;
+        const username = (record as any).Username as string | null;
+        const loginUrl = (record as any).LoginUrl as string | null;
+        const hasToken = !!(accessToken && username && loginUrl);
+        // NEVER log the token value — only whether it is present.
+        logger.debug('Polling CREATED status', { recordId, hasToken });
+        if (hasToken) {
+          return { completed: true, payload: record };
+        }
+        return { completed: false };
       }
 
       if (status === 'FAILED') {
@@ -139,7 +153,12 @@ export const createOrg = async (
       return { completed: false };
     },
     frequency: Duration.seconds(2),
-    timeout: Duration.minutes(3)
+    timeout: Duration.milliseconds(PREVIEW_ORG_POLL_TIMEOUT_MS),
+    // Surface a distinguishable, non-retryable error if the deadline is reached
+    // while CREATED-but-token-null. The PollingClient throws an SfError with this
+    // name — it is NOT a PreviewOrgError, so isRetryablePreviewOrgError returns
+    // false (no discard-and-recreate within the same attempt; R5).
+    timeoutErrorName: 'PreviewOrgCreatePollTimeout'
   };
 
   const pollingClient = await PollingClient.create(pollingOptions);

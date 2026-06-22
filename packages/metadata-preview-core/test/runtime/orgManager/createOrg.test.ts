@@ -1,11 +1,12 @@
-import { Connection, PollingClient } from '@salesforce/core';
+import { Connection, PollingClient, SfError } from '@salesforce/core';
 import { createOrg } from '../../../src/runtime/orgManager/createOrg';
 import { IPreviewStorage, PreviewOrgRecord } from '../../../src/sdk/previewStorage';
 import { ILogger } from '../../../src/sdk/logger';
 import {
   PreviewOrgIneligibleError,
   PreviewOrgTemporarilyUnavailableError,
-  PreviewOrgCreationFailedError
+  PreviewOrgCreationFailedError,
+  isRetryablePreviewOrgError
 } from '../../../src/sdk/previewOrgErrors';
 import { createStubLogger } from '../../helpers/loggerTestUtils';
 
@@ -555,5 +556,214 @@ describe('createOrg', () => {
     expect((caught as Error).message).toContain('00Dprv000000ORPHAN');
     // Non-Error throws don't get plumbed through `cause`.
     expect((caught as Error & { cause?: unknown }).cause).toBeUndefined();
+  });
+
+  // W-23120925: upstream now mints the access token best-effort AFTER an org
+  // reaches Status==='CREATED' (a per-minute cron, post CName propagation). The
+  // poll must therefore gate completion on a non-null/non-empty AccessToken, not
+  // on Status alone.
+  describe('R1/R4: gates poll completion on a non-null access token', () => {
+    // Connection whose retrieve() returns successive results so we can drive the
+    // poll across more than one cycle. Each subscribe() consumes the next result.
+    const tokenPollingConnection = (retrieveResults: Array<Record<string, unknown>>) => {
+      let i = 0;
+      const retrieve = jest.fn(async () => retrieveResults[Math.min(i++, retrieveResults.length - 1)]);
+      return {
+        connection: {
+          getAuthInfoFields: jest.fn(() => ({ orgId: '00Dsrc000000000AAA' })),
+          identity: jest.fn(async () => ({ organization_id: '00Dsrc000000000AAA', user_id: '005src000000000AAA' })),
+          tooling: {
+            sobject: jest.fn(() => ({
+              create: jest.fn(async () => ({ success: true, id: 'a00xx0000000001AAA' })),
+              retrieve
+            }))
+          }
+        } as unknown as Connection,
+        retrieve
+      };
+    };
+
+    // Run options.poll() up to `maxPolls` times; resolve subscribe() with the
+    // payload of the first poll that reports completed:true (mirrors how the real
+    // PollingClient stops on the first completed result). If no poll completes,
+    // subscribe() rejects so a never-completing poll surfaces as a test failure.
+    const stubPollerUntilComplete = (maxPolls: number) => {
+      (jest.spyOn(PollingClient, 'create') as any).mockImplementation(async (options: any) => ({
+        subscribe: async () => {
+          for (let n = 0; n < maxPolls; n++) {
+            const result = await options.poll();
+            if (result?.completed) {
+              return result.payload;
+            }
+          }
+          throw new Error('poll did not complete within the stubbed poll budget');
+        }
+      }));
+    };
+
+    const createdRecord = (overrides: Record<string, unknown>) => ({
+      PreviewOrg: '00Dprv000000000',
+      SourceOrg: '00Dsrc000000000AAA',
+      User: '005src000000000AAA',
+      Username: 'preview@example.com',
+      LoginUrl: 'https://example.my.salesforce.com',
+      Status: 'CREATED',
+      ExpirationDate: '2027-01-01T00:00:00.000Z',
+      ...overrides
+    });
+
+    it('AC1: CREATED + null AccessToken keeps polling (poll() returns not-completed)', async () => {
+      const { connection, retrieve } = tokenPollingConnection([createdRecord({ AccessToken: null })]);
+      // Capture the raw poll() result without resolving — assert it does NOT complete.
+      let captured: any;
+      (jest.spyOn(PollingClient, 'create') as any).mockImplementation(async (options: any) => ({
+        subscribe: async () => {
+          captured = await options.poll();
+          return {};
+        }
+      }));
+
+      const { storage } = createStorage();
+      // subscribe() resolves with {} which is missing auth fields, so createOrg
+      // rejects downstream — but the assertion we care about is the poll() result.
+      await expect(createOrg(connection, storage, logger)).rejects.toThrow();
+      expect(captured).toEqual({ completed: false });
+      expect(retrieve).toHaveBeenCalledTimes(1);
+    });
+
+    it('AC1: CREATED + empty-string AccessToken keeps polling', async () => {
+      const { connection } = tokenPollingConnection([createdRecord({ AccessToken: '' })]);
+      let captured: any;
+      (jest.spyOn(PollingClient, 'create') as any).mockImplementation(async (options: any) => ({
+        subscribe: async () => {
+          captured = await options.poll();
+          return {};
+        }
+      }));
+
+      const { storage } = createStorage();
+      await expect(createOrg(connection, storage, logger)).rejects.toThrow();
+      expect(captured).toEqual({ completed: false });
+    });
+
+    // The hasToken predicate is an AND over AccessToken/Username/LoginUrl. Vary
+    // the OTHER two dimensions (token present, but Username/LoginUrl null) so a
+    // future weakening of those checks doesn't silently slip through.
+    it('AC1: token present but Username null still keeps polling', async () => {
+      const { connection, retrieve } = tokenPollingConnection([
+        createdRecord({ AccessToken: 'token', Username: null })
+      ]);
+      let captured: any;
+      (jest.spyOn(PollingClient, 'create') as any).mockImplementation(async (options: any) => ({
+        subscribe: async () => {
+          captured = await options.poll();
+          return {};
+        }
+      }));
+
+      const { storage } = createStorage();
+      await expect(createOrg(connection, storage, logger)).rejects.toThrow();
+      expect(captured).toEqual({ completed: false });
+      expect(retrieve).toHaveBeenCalledTimes(1);
+    });
+
+    it('AC1: token present but LoginUrl null still keeps polling', async () => {
+      const { connection, retrieve } = tokenPollingConnection([
+        createdRecord({ AccessToken: 'token', LoginUrl: null })
+      ]);
+      let captured: any;
+      (jest.spyOn(PollingClient, 'create') as any).mockImplementation(async (options: any) => ({
+        subscribe: async () => {
+          captured = await options.poll();
+          return {};
+        }
+      }));
+
+      const { storage } = createStorage();
+      await expect(createOrg(connection, storage, logger)).rejects.toThrow();
+      expect(captured).toEqual({ completed: false });
+      expect(retrieve).toHaveBeenCalledTimes(1);
+    });
+
+    it('AC2: resolves only once the token becomes non-null on a later poll', async () => {
+      const { connection, retrieve } = tokenPollingConnection([
+        createdRecord({ AccessToken: null }),
+        createdRecord({ AccessToken: null }),
+        createdRecord({ AccessToken: 'late-token' })
+      ]);
+      stubPollerUntilComplete(5);
+
+      const { storage, save, records } = createStorage();
+      const result = await createOrg(connection, storage, logger);
+
+      // Polled three times: two CREATED-but-null, then CREATED-with-token.
+      expect(retrieve).toHaveBeenCalledTimes(3);
+      expect(result.accessToken).toBe('late-token');
+      expect(save).toHaveBeenCalledTimes(1);
+      expect(records[0]).toMatchObject({ username: 'preview@example.com' });
+      // Token is returned but never persisted.
+      expect(records[0]).not.toHaveProperty('accessToken');
+    });
+
+    it('AC3: fast path — CREATED + non-null token on the first poll completes immediately', async () => {
+      const { connection, retrieve } = tokenPollingConnection([createdRecord({ AccessToken: 'token' })]);
+      stubPollerUntilComplete(5);
+
+      const { storage } = createStorage();
+      const result = await createOrg(connection, storage, logger);
+
+      // Exactly one poll cycle — no extra polling once the token is present.
+      expect(retrieve).toHaveBeenCalledTimes(1);
+      expect(result.accessToken).toBe('token');
+    });
+
+    it('never logs the access token value when reporting CREATED status', async () => {
+      const capturedLogger = logger as jest.Mocked<ILogger>;
+      const { connection } = tokenPollingConnection([createdRecord({ AccessToken: 'super-secret-token' })]);
+      stubPollerUntilComplete(5);
+
+      const { storage } = createStorage();
+      await createOrg(connection, storage, logger);
+
+      const allDebugArgs = JSON.stringify(capturedLogger.debug.mock.calls);
+      expect(allDebugArgs).not.toContain('super-secret-token');
+    });
+  });
+
+  // R5: a poll-deadline timeout (CREATED-but-token-null past the deadline) must
+  // surface as the PollingClient's SfError, which is NOT a PreviewOrgError and so
+  // is NOT retryable — distinguishing it from a creation FAILED error and
+  // preventing a discard-and-recreate within the same attempt.
+  describe('R5: poll-timeout error is typed and non-retryable', () => {
+    it('propagates the PollingClient timeout SfError and it is not retryable', async () => {
+      const sourceConnection = failingPollerConnection({ Status: 'CREATED', AccessToken: null });
+      // Reproduce what the PollingClient actually throws when its deadline is hit
+      // with timeoutErrorName set: an SfError whose `name` is the configured name.
+      const timeoutError = new SfError('The client has timed out.', 'PreviewOrgCreatePollTimeout');
+      (jest.spyOn(PollingClient, 'create') as any).mockResolvedValue({
+        subscribe: jest.fn(async () => {
+          throw timeoutError;
+        })
+      });
+
+      const { storage, save } = createStorage();
+      let caught: unknown;
+      try {
+        await createOrg(sourceConnection, storage, logger);
+      } catch (e) {
+        caught = e;
+      }
+
+      // The timeout propagates unchanged (not swallowed, not rewrapped).
+      expect(caught).toBe(timeoutError);
+      expect((caught as Error).name).toBe('PreviewOrgCreatePollTimeout');
+      // It is NOT a preview-org error, so the retry layer treats it as terminal —
+      // no discard-and-recreate within the same attempt.
+      expect(isRetryablePreviewOrgError(caught)).toBe(false);
+      expect(caught).not.toBeInstanceOf(PreviewOrgCreationFailedError);
+      expect(caught).not.toBeInstanceOf(PreviewOrgTemporarilyUnavailableError);
+      // A timed-out create never reaches the persistence step.
+      expect(save).not.toHaveBeenCalled();
+    });
   });
 });

@@ -6,6 +6,7 @@ import { GetOrCreateOrgStep } from '../../../../src/runtime/orchestrator/steps/g
 import { SetupContext } from '../../../../src/runtime/orchestrator/contracts/setupContext';
 import { OrgManager } from '../../../../src/runtime/orgManager/orgManager';
 import { PreviewOrgTemporarilyUnavailableError, PreviewOrgIneligibleError } from '../../../../src/sdk/previewOrgErrors';
+import { PREVIEW_ORG_POLL_TIMEOUT_MS } from '../../../../src/runtime/orchestrator/contracts/setupStepConfig';
 import { createStubLogger } from '../../../helpers/loggerTestUtils';
 
 const createUiService = (): IUIService => ({
@@ -46,6 +47,27 @@ describe('GetOrCreateOrgStep', () => {
   it('executes when context connection is missing', () => {
     const step = new GetOrCreateOrgStep({} as OrgManager);
     expect(step.shouldExecute(createContext())).toBe(true);
+  });
+
+  // R7: the inner create-poll may legitimately run up to PREVIEW_ORG_POLL_TIMEOUT_MS
+  // (now > the 3-min default step timeout). The per-step timeout must therefore
+  // exceed the poll timeout PLUS the 60s retry backoff, so the outer Promise.race
+  // does not abort — nor does the one retry fire — while a single create+poll is
+  // still legitimately waiting for the best-effort token.
+  it('R7: configures a per-step timeout >= poll timeout + the 60s retry budget', () => {
+    const step = new GetOrCreateOrgStep({} as OrgManager);
+    // `config` is protected; read it for this timing-reconciliation assertion.
+    const config = (step as unknown as { config: { timeout?: number; retryDelayMs?: number } }).config;
+    expect(config.timeout).toBeGreaterThanOrEqual(PREVIEW_ORG_POLL_TIMEOUT_MS + (config.retryDelayMs ?? 0));
+    // And strictly greater than the poll timeout alone, so a single poll that runs
+    // to its own deadline cannot be aborted first by the step timeout.
+    expect(config.timeout).toBeGreaterThan(PREVIEW_ORG_POLL_TIMEOUT_MS);
+  });
+
+  it('R7: still lets an explicit caller-supplied timeout override the default', () => {
+    const step = new GetOrCreateOrgStep({} as OrgManager, { timeout: 1234 });
+    const config = (step as unknown as { config: { timeout?: number } }).config;
+    expect(config.timeout).toBe(1234);
   });
 
   it('skips when context connection already exists', () => {

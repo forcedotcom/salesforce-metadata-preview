@@ -1,6 +1,6 @@
 import { BaseSetupStep } from '../../base/baseSetupStep';
 import { SetupContext, SetupStepResult } from '../../contracts/setupContext';
-import { GetOrCreateOrgConfig } from '../../contracts/setupStepConfig';
+import { GetOrCreateOrgConfig, PREVIEW_ORG_POLL_TIMEOUT_MS } from '../../contracts/setupStepConfig';
 import { OrgManager } from '../../../orgManager/orgManager';
 import { isRetryablePreviewOrgError, PreviewOrgTemporarilyUnavailableError } from '../../../../sdk/previewOrgErrors';
 
@@ -9,9 +9,15 @@ import { isRetryablePreviewOrgError, PreviewOrgTemporarilyUnavailableError } fro
  * and `context.record` for the downstream steps.
  *
  * Retry policy: a transient `PreviewOrgTemporarilyUnavailableError` is retried
- * once after a ~60s wait. With the 3-minute per-step timeout, one wait plus two
- * create+poll cycles fits; a second wait would risk the timeout. All other
- * errors (eligibility/precondition) are non-retryable and fail fast.
+ * once after a ~60s wait. All other errors (eligibility/precondition) are
+ * non-retryable and fail fast.
+ *
+ * Timeout reconciliation: the inner create-poll may legitimately run up to
+ * {@link PREVIEW_ORG_POLL_TIMEOUT_MS} (token is minted best-effort after CREATED),
+ * which exceeds the 3-minute default step timeout. The per-step timeout is
+ * therefore raised to the poll timeout PLUS the 60s retry backoff, so the outer
+ * `Promise.race` does not abort — nor does the one retry fire — while a single
+ * create+poll is still legitimately waiting (R7).
  */
 export class GetOrCreateOrgStep extends BaseSetupStep {
   readonly name = 'getOrCreateOrg';
@@ -23,6 +29,11 @@ export class GetOrCreateOrgStep extends BaseSetupStep {
       retryDelayMs: 60000,
       // Raise the backoff cap so the 60s base isn't clamped to the 10s default.
       maxRetryDelayMs: 60000,
+      // Fit one full create+poll (up to PREVIEW_ORG_POLL_TIMEOUT_MS) plus the one
+      // 60s retry backoff inside the per-step timeout, so the orchestrator does
+      // not abort a still-legitimate poll waiting for the best-effort token.
+      timeout: PREVIEW_ORG_POLL_TIMEOUT_MS + 60000,
+      // A caller-supplied config (incl. an explicit `timeout`) still wins.
       ...config
     });
     this.orgManager = orgManager;
