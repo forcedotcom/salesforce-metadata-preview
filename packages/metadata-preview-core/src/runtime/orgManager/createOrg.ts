@@ -123,12 +123,13 @@ export const createOrg = async (
       logger.debug('Polling status', { status: record.Status, recordId });
 
       if (record.Status === 'CREATED') {
-        // CONTRACT: a CREATED-but-no-credentials poll MUST return {completed:false}
-        // (never throw). PollingClient surfaces a thrown poll() error in preference
-        // to its own named timeout — throwing here would defeat the
-        // PreviewOrgCreatePollTimeout guarantee.
+        // CREATED can arrive before the token is minted, so completion also
+        // requires usable credentials. While they're missing we return
+        // {completed:false} rather than throwing: PollingClient prefers a thrown
+        // poll() error over its own timeout, so throwing here would mask the
+        // named PreviewOrgCreatePollTimeout that the deadline is meant to raise.
         const hasUsableCredentials = !!(record.AccessToken && record.Username && record.LoginUrl);
-        // NEVER log the token value — only whether it is present.
+        // Log only whether the token is present, never its value.
         logger.debug('Polling CREATED status', { recordId, hasToken: hasUsableCredentials });
         if (hasUsableCredentials) {
           return { completed: true, payload: record };
@@ -159,10 +160,10 @@ export const createOrg = async (
     },
     frequency: Duration.milliseconds(PREVIEW_ORG_POLL_FREQUENCY_MS),
     timeout: Duration.milliseconds(PREVIEW_ORG_POLL_TIMEOUT_MS),
-    // Surface a distinguishable, non-retryable error if the deadline is reached
-    // while CREATED-but-token-null. The PollingClient throws an SfError with this
-    // name — it is NOT a PreviewOrgError, so isRetryablePreviewOrgError returns
-    // false (no discard-and-recreate within the same attempt; R5).
+    // On timeout PollingClient throws an SfError with this name. It is not a
+    // PreviewOrgError, so isRetryablePreviewOrgError is false: the timeout is
+    // terminal and distinct from a creation failure, with no recreate within
+    // the same attempt.
     timeoutErrorName: 'PreviewOrgCreatePollTimeout'
   };
 

@@ -11,19 +11,14 @@ import { isRetryablePreviewOrgError, PreviewOrgTemporarilyUnavailableError } fro
  *
  * Retry policy: a transient `PreviewOrgTemporarilyUnavailableError` is retried
  * once after a ~60s wait. All other errors (eligibility/precondition) are
- * non-retryable and fail fast.
+ * non-retryable and fail fast. The poll-timeout and step-timeout errors are not
+ * PreviewOrgErrors either, so they never trigger a retry.
  *
- * Timeout reconciliation: the per-step timeout is enforced PER ATTEMPT — a fresh
- * `Promise.race([doExecute, setTimeout(timeout)])` is built each attempt, and
- * the retry backoff sleeps OUTSIDE that race. The per-step timeout must be
- * STRICTLY GREATER than the inner poll timeout so the inner's own typed
- * `PreviewOrgCreatePollTimeout` fires before the outer generic step-timeout race
- * (which starts earlier, before the create/identity round-trips). The `+60000`
- * is conservative margin for that race, not backoff accounting.
- *
- * Retry non-firing: the poll-timeout SfError and the step-timeout Error are both
- * non-retryable (neither is a PreviewOrgError), so neither triggers a retry —
- * this is error TYPING, not timeout sizing.
+ * The per-step timeout is a fresh `Promise.race` per attempt (the retry backoff
+ * sleeps outside it). Its race timer starts before the create/identity
+ * round-trips, so it must run longer than the inner poll timeout — otherwise the
+ * generic step timeout wins and we lose the inner poll's named
+ * `PreviewOrgCreatePollTimeout`. See the `timeout` value below.
  */
 export class GetOrCreateOrgStep extends BaseSetupStep {
   readonly name = 'getOrCreateOrg';
@@ -35,10 +30,8 @@ export class GetOrCreateOrgStep extends BaseSetupStep {
       retryDelayMs: 60000,
       // Raise the backoff cap so the 60s base isn't clamped to the 10s default.
       maxRetryDelayMs: 60000,
-      // Must be strictly greater than the inner poll timeout so the poll's own
-      // named PreviewOrgCreatePollTimeout fires before this outer race (the outer
-      // timer starts before the create/identity round-trips). +60s is conservative
-      // race margin, not backoff accounting (backoff sleeps outside the timed race).
+      // Longer than the inner poll timeout (+60s margin) so the poll's own named
+      // timeout fires first; see the class doc.
       timeout: PREVIEW_ORG_POLL_TIMEOUT_MS + 60000,
       // A caller-supplied config (incl. an explicit `timeout`) still wins.
       ...config

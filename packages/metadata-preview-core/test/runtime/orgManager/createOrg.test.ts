@@ -558,11 +558,10 @@ describe('createOrg', () => {
     expect((caught as Error & { cause?: unknown }).cause).toBeUndefined();
   });
 
-  // W-23120925: upstream now mints the access token best-effort AFTER an org
-  // reaches Status==='CREATED' (a per-minute cron, post CName propagation). The
-  // poll must therefore gate completion on a non-null/non-empty AccessToken, not
-  // on Status alone.
-  describe('R1/R4: gates poll completion on a non-null access token', () => {
+  // Upstream mints the access token after an org reaches Status==='CREATED' (a
+  // per-minute cron, post CName propagation), so the poll gates completion on a
+  // non-null/non-empty AccessToken rather than on Status alone.
+  describe('gates poll completion on a non-null access token', () => {
     // Connection whose retrieve() returns successive results so we can drive the
     // poll across more than one cycle. Each subscribe() consumes the next result.
     const tokenPollingConnection = (retrieveResults: Array<Record<string, unknown>>) => {
@@ -612,7 +611,7 @@ describe('createOrg', () => {
       ...overrides
     });
 
-    it('AC1: CREATED + null AccessToken keeps polling (poll() returns not-completed)', async () => {
+    it('CREATED + null AccessToken keeps polling (poll() returns not-completed)', async () => {
       const { connection, retrieve } = tokenPollingConnection([createdRecord({ AccessToken: null })]);
       // Capture the raw poll() result without resolving — assert it does NOT complete.
       let captured: any;
@@ -631,7 +630,7 @@ describe('createOrg', () => {
       expect(retrieve).toHaveBeenCalledTimes(1);
     });
 
-    it('AC1: CREATED + empty-string AccessToken keeps polling', async () => {
+    it('CREATED + empty-string AccessToken keeps polling', async () => {
       const { connection } = tokenPollingConnection([createdRecord({ AccessToken: '' })]);
       let captured: any;
       (jest.spyOn(PollingClient, 'create') as any).mockImplementation(async (options: any) => ({
@@ -646,10 +645,10 @@ describe('createOrg', () => {
       expect(captured).toEqual({ completed: false });
     });
 
-    // The hasToken predicate is an AND over AccessToken/Username/LoginUrl. Vary
-    // the OTHER two dimensions (token present, but Username/LoginUrl null) so a
-    // future weakening of those checks doesn't silently slip through.
-    it('AC1: token present but Username null still keeps polling', async () => {
+    // Completion is an AND over AccessToken/Username/LoginUrl. Vary the other two
+    // dimensions (token present, but Username/LoginUrl null) so a future weakening
+    // of those checks doesn't silently slip through.
+    it('token present but Username null still keeps polling', async () => {
       const { connection, retrieve } = tokenPollingConnection([
         createdRecord({ AccessToken: 'token', Username: null })
       ]);
@@ -667,7 +666,7 @@ describe('createOrg', () => {
       expect(retrieve).toHaveBeenCalledTimes(1);
     });
 
-    it('AC1: token present but LoginUrl null still keeps polling', async () => {
+    it('token present but LoginUrl null still keeps polling', async () => {
       const { connection, retrieve } = tokenPollingConnection([
         createdRecord({ AccessToken: 'token', LoginUrl: null })
       ]);
@@ -685,7 +684,7 @@ describe('createOrg', () => {
       expect(retrieve).toHaveBeenCalledTimes(1);
     });
 
-    it('AC2: resolves only once the token becomes non-null on a later poll', async () => {
+    it('resolves only once the token becomes non-null on a later poll', async () => {
       const { connection, retrieve } = tokenPollingConnection([
         createdRecord({ AccessToken: null }),
         createdRecord({ AccessToken: null }),
@@ -705,7 +704,7 @@ describe('createOrg', () => {
       expect(records[0]).not.toHaveProperty('accessToken');
     });
 
-    it('AC3: fast path — CREATED + non-null token on the first poll completes immediately', async () => {
+    it('fast path — CREATED + non-null token on the first poll completes immediately', async () => {
       const { connection, retrieve } = tokenPollingConnection([createdRecord({ AccessToken: 'token' })]);
       stubPollerUntilComplete(5);
 
@@ -862,10 +861,10 @@ describe('createOrg', () => {
     });
   });
 
-  // Integration tests using the REAL PollingClient with mocked poll config for
-  // tiny timeouts. These guard the error-name contract: a timeout MUST surface as
-  // PreviewOrgCreatePollTimeout, even after transient network errors in poll().
-  describe('real PollingClient integration: timeout error name contract', () => {
+  // Integration tests using the real PollingClient with the poll config mocked to
+  // tiny timeouts. These guard that a timeout surfaces as PreviewOrgCreatePollTimeout,
+  // even after transient network errors in poll().
+  describe('real PollingClient integration: timeout error name', () => {
     beforeEach(() => {
       jest.restoreAllMocks();
     });
@@ -943,11 +942,11 @@ describe('createOrg', () => {
     }, 10000);
   });
 
-  // R5: a poll-deadline timeout (CREATED-but-token-null past the deadline) must
-  // surface as the PollingClient's SfError, which is NOT a PreviewOrgError and so
-  // is NOT retryable — distinguishing it from a creation FAILED error and
-  // preventing a discard-and-recreate within the same attempt.
-  describe('R5: poll-timeout error is typed and non-retryable', () => {
+  // A poll-deadline timeout (CREATED-but-token-null past the deadline) surfaces as
+  // the PollingClient's SfError, which is not a PreviewOrgError and so is not
+  // retryable — distinguishing it from a creation failure and preventing a
+  // discard-and-recreate within the same attempt.
+  describe('poll-timeout error is typed and non-retryable', () => {
     it('propagates the PollingClient timeout SfError and it is not retryable', async () => {
       const sourceConnection = failingPollerConnection({ Status: 'CREATED', AccessToken: null });
       // Reproduce what the PollingClient actually throws when its deadline is hit
