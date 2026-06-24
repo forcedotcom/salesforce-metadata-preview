@@ -11,6 +11,7 @@ import {
   PREVIEW_TEMPORARILY_UNAVAILABLE_MESSAGE
 } from '../../sdk/previewOrgErrors';
 import { convertTo15CharId, convertTo18CharId } from '../utils/utils';
+import { PREVIEW_ORG_POLL_TIMEOUT_MS, PREVIEW_ORG_POLL_FREQUENCY_MS } from './previewOrgPollConfig';
 
 type PreviewOrgInfoRecord = {
   Id: string;
@@ -105,41 +106,65 @@ export const createOrg = async (
   logger.info('Polling for preview org creation to complete');
   const pollingOptions: PollingClient.Options = {
     async poll(): Promise<StatusResult> {
-      const record = await sourceConnection.tooling.sobject('PreviewOrgInfo').retrieve(recordId);
+      let record: PreviewOrgInfoRecord;
+      try {
+        record = (await sourceConnection.tooling
+          .sobject('PreviewOrgInfo')
+          .retrieve(recordId)) as unknown as PreviewOrgInfoRecord;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (/ETIMEDOUT|ENOTFOUND|ECONNRESET|socket hang up/.test(msg)) {
+          logger.debug('Transient network error while polling; continuing', { recordId });
+          return { completed: false };
+        }
+        throw err;
+      }
 
       logger.debug('Polling status', { status: record.Status, recordId });
 
-      const status = (record as any).Status as string;
-
-      if (status === 'CREATED') {
-        return { completed: true, payload: record };
+      if (record.Status === 'CREATED') {
+        // CREATED can arrive before the token is minted, so completion also
+        // requires usable credentials. While they're missing we return
+        // {completed:false} rather than throwing: PollingClient prefers a thrown
+        // poll() error over its own timeout, so throwing here would mask the
+        // named PreviewOrgCreatePollTimeout that the deadline is meant to raise.
+        const hasUsableCredentials = !!(record.AccessToken && record.Username && record.LoginUrl);
+        // Log only whether the token is present, never its value.
+        logger.debug('Polling CREATED status', { recordId, hasToken: hasUsableCredentials });
+        if (hasUsableCredentials) {
+          return { completed: true, payload: record };
+        }
+        return { completed: false };
       }
 
-      if (status === 'FAILED') {
+      if (record.Status === 'FAILED') {
         // Retry is keyed strictly off ErrorCode === TEMPORARILY_UNAVAILABLE,
         // never off the drift-prone message; everything else fails fast.
-        const errorCode = (record as any).ErrorCode as string | null;
-        const errorMessage = (record as any).ErrorMessage as string | null;
-
-        if (errorCode === PREVIEW_TEMPORARILY_UNAVAILABLE_CODE) {
-          throw new PreviewOrgTemporarilyUnavailableError(errorMessage ?? PREVIEW_TEMPORARILY_UNAVAILABLE_MESSAGE, {
-            errorCode
-          });
+        if (record.ErrorCode === PREVIEW_TEMPORARILY_UNAVAILABLE_CODE) {
+          throw new PreviewOrgTemporarilyUnavailableError(
+            record.ErrorMessage ?? PREVIEW_TEMPORARILY_UNAVAILABLE_MESSAGE,
+            { errorCode: record.ErrorCode }
+          );
         }
 
-        throw new PreviewOrgCreationFailedError(errorMessage ?? 'Preview org creation failed', {
-          errorCode: errorCode ?? undefined
+        throw new PreviewOrgCreationFailedError(record.ErrorMessage ?? 'Preview org creation failed', {
+          errorCode: record.ErrorCode ?? undefined
         });
       }
 
-      if (status === 'EXPIRED') {
+      if (record.Status === 'EXPIRED') {
         throw new PreviewOrgCreationFailedError('Preview org creation expired', { errorCode: 'EXPIRED' });
       }
 
       return { completed: false };
     },
-    frequency: Duration.seconds(2),
-    timeout: Duration.minutes(3)
+    frequency: Duration.milliseconds(PREVIEW_ORG_POLL_FREQUENCY_MS),
+    timeout: Duration.milliseconds(PREVIEW_ORG_POLL_TIMEOUT_MS),
+    // On timeout PollingClient throws an SfError with this name. It is not a
+    // PreviewOrgError, so isRetryablePreviewOrgError is false: the timeout is
+    // terminal and distinct from a creation failure, with no recreate within
+    // the same attempt.
+    timeoutErrorName: 'PreviewOrgCreatePollTimeout'
   };
 
   const pollingClient = await PollingClient.create(pollingOptions);

@@ -6,6 +6,7 @@ import { GetOrCreateOrgStep } from '../../../../src/runtime/orchestrator/steps/g
 import { SetupContext } from '../../../../src/runtime/orchestrator/contracts/setupContext';
 import { OrgManager } from '../../../../src/runtime/orgManager/orgManager';
 import { PreviewOrgTemporarilyUnavailableError, PreviewOrgIneligibleError } from '../../../../src/sdk/previewOrgErrors';
+import { PREVIEW_ORG_POLL_TIMEOUT_MS } from '../../../../src/runtime/orgManager/previewOrgPollConfig';
 import { createStubLogger } from '../../../helpers/loggerTestUtils';
 
 const createUiService = (): IUIService => ({
@@ -46,6 +47,22 @@ describe('GetOrCreateOrgStep', () => {
   it('executes when context connection is missing', () => {
     const step = new GetOrCreateOrgStep({} as OrgManager);
     expect(step.shouldExecute(createContext())).toBe(true);
+  });
+
+  // The per-step timeout must run longer than the inner poll timeout so the poll's
+  // own named PreviewOrgCreatePollTimeout fires before the generic step-timeout
+  // race; the +60s is margin for that race.
+  it('per-step timeout is poll timeout + 60s margin', () => {
+    const step = new GetOrCreateOrgStep({} as OrgManager);
+    const config = (step as unknown as { config: { timeout?: number } }).config;
+    expect(config.timeout).toBeGreaterThan(PREVIEW_ORG_POLL_TIMEOUT_MS);
+    expect(config.timeout).toBe(PREVIEW_ORG_POLL_TIMEOUT_MS + 60000);
+  });
+
+  it('still lets an explicit caller-supplied timeout override the default', () => {
+    const step = new GetOrCreateOrgStep({} as OrgManager, { timeout: 1234 });
+    const config = (step as unknown as { config: { timeout?: number } }).config;
+    expect(config.timeout).toBe(1234);
   });
 
   it('skips when context connection already exists', () => {

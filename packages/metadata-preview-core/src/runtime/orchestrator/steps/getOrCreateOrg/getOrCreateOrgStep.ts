@@ -1,6 +1,7 @@
 import { BaseSetupStep } from '../../base/baseSetupStep';
 import { SetupContext, SetupStepResult } from '../../contracts/setupContext';
 import { GetOrCreateOrgConfig } from '../../contracts/setupStepConfig';
+import { PREVIEW_ORG_POLL_TIMEOUT_MS } from '../../../orgManager/previewOrgPollConfig';
 import { OrgManager } from '../../../orgManager/orgManager';
 import { isRetryablePreviewOrgError, PreviewOrgTemporarilyUnavailableError } from '../../../../sdk/previewOrgErrors';
 
@@ -9,9 +10,15 @@ import { isRetryablePreviewOrgError, PreviewOrgTemporarilyUnavailableError } fro
  * and `context.record` for the downstream steps.
  *
  * Retry policy: a transient `PreviewOrgTemporarilyUnavailableError` is retried
- * once after a ~60s wait. With the 3-minute per-step timeout, one wait plus two
- * create+poll cycles fits; a second wait would risk the timeout. All other
- * errors (eligibility/precondition) are non-retryable and fail fast.
+ * once after a ~60s wait. All other errors (eligibility/precondition) are
+ * non-retryable and fail fast. The poll-timeout and step-timeout errors are not
+ * PreviewOrgErrors either, so they never trigger a retry.
+ *
+ * The per-step timeout is a fresh `Promise.race` per attempt (the retry backoff
+ * sleeps outside it). Its race timer starts before the create/identity
+ * round-trips, so it must run longer than the inner poll timeout — otherwise the
+ * generic step timeout wins and we lose the inner poll's named
+ * `PreviewOrgCreatePollTimeout`. See the `timeout` value below.
  */
 export class GetOrCreateOrgStep extends BaseSetupStep {
   readonly name = 'getOrCreateOrg';
@@ -23,6 +30,10 @@ export class GetOrCreateOrgStep extends BaseSetupStep {
       retryDelayMs: 60000,
       // Raise the backoff cap so the 60s base isn't clamped to the 10s default.
       maxRetryDelayMs: 60000,
+      // Longer than the inner poll timeout (+60s margin) so the poll's own named
+      // timeout fires first; see the class doc.
+      timeout: PREVIEW_ORG_POLL_TIMEOUT_MS + 60000,
+      // A caller-supplied config (incl. an explicit `timeout`) still wins.
       ...config
     });
     this.orgManager = orgManager;
