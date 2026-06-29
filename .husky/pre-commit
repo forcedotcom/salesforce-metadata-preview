@@ -1,6 +1,14 @@
 #!/usr/bin/env sh
 . "$(dirname -- "$0")/_/husky.sh"
 
-npm run format:write
-git add -A
+# Format and re-stage ONLY the files already staged for this commit. Using
+# `git add -A` here would sweep every untracked file into the commit, so we
+# restrict prettier and re-staging to the staged set. The compile step is a
+# whole-repo type-check gate and stays as-is.
+staged=$(git diff --cached --name-only --diff-filter=ACMR)
+if [ -n "$staged" ]; then
+  echo "$staged" | xargs npx prettier --write --ignore-unknown
+  echo "$staged" | xargs git add
+fi
+
 npm run compile
