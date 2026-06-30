@@ -35,7 +35,8 @@ export const window = {
   createWebviewPanel: jest.fn(() => ({
     webview: {
       html: '',
-      postMessage: jest.fn(async () => true)
+      postMessage: jest.fn(async () => true),
+      onDidReceiveMessage: jest.fn((_handler: Handler<unknown>) => ({ dispose: jest.fn() }))
     },
     dispose: jest.fn()
   }))

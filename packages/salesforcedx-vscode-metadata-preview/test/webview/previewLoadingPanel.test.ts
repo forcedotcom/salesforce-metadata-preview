@@ -6,10 +6,24 @@ import { PreviewLoadingPanel } from '../../src/webview/previewLoadingPanel';
 // the panel's runtime readFileSync resolves the real asset.
 const PACKAGE_ROOT = join(__dirname, '..', '..');
 
-const createPanelMock = () => ({
-  webview: { html: '', postMessage: jest.fn(async () => true) },
-  dispose: jest.fn()
-});
+// The panel mock captures the webview's onDidReceiveMessage handler so a test
+// can simulate the inline script's `{type:'ready'}` handshake, and exposes a
+// `fireReady()` helper to do so.
+const createPanelMock = () => {
+  let messageHandler: ((msg: unknown) => void) | undefined;
+  return {
+    webview: {
+      html: '',
+      postMessage: jest.fn(async () => true),
+      onDidReceiveMessage: jest.fn((handler: (msg: unknown) => void) => {
+        messageHandler = handler;
+        return { dispose: jest.fn() };
+      })
+    },
+    dispose: jest.fn(),
+    fireReady: () => messageHandler?.({ type: 'ready' })
+  };
+};
 
 const createContext = () => ({ extensionPath: PACKAGE_ROOT }) as unknown as vscode.ExtensionContext;
 
@@ -82,17 +96,41 @@ describe('PreviewLoadingPanel', () => {
     expect(html).toContain('var(--vscode-button-background)');
   });
 
-  it('updateStage posts a stage message with index/total/label', () => {
+  it('updateStage posts a stage message with index/total/label once the webview is ready', () => {
     const panelMock = createPanelMock();
     (vscode.window.createWebviewPanel as jest.Mock).mockReturnValue(panelMock);
 
     const panel = PreviewLoadingPanel.create(createContext());
+    panelMock.fireReady();
     panel.updateStage(2, 3, 'foo');
 
     expect(panelMock.webview.postMessage).toHaveBeenCalledWith({ type: 'stage', index: 2, total: 3, label: 'foo' });
   });
 
-  it('re-renders with a fresh nonce and re-posts the current stage on theme change', () => {
+  it('buffers a stage reported BEFORE the webview is ready and flushes it on the ready handshake', () => {
+    // Warm-org reuse race: the first stage is reported within milliseconds of
+    // creating the panel, before the inline script registered its listener.
+    // The post must be withheld until `ready`, then delivered — never dropped.
+    const panelMock = createPanelMock();
+    (vscode.window.createWebviewPanel as jest.Mock).mockReturnValue(panelMock);
+
+    const panel = PreviewLoadingPanel.create(createContext());
+    panel.updateStage(1, 2, 'Reusing your existing preview org');
+
+    // Nothing posted yet — the listener isn't live.
+    expect(panelMock.webview.postMessage).not.toHaveBeenCalled();
+
+    // The script announces itself; the buffered stage is flushed exactly once.
+    panelMock.fireReady();
+    expect(panelMock.webview.postMessage).toHaveBeenCalledWith({
+      type: 'stage',
+      index: 1,
+      total: 2,
+      label: 'Reusing your existing preview org'
+    });
+  });
+
+  it('re-renders with a fresh nonce and replays the current stage when the reloaded script re-announces ready', () => {
     const panelMock = createPanelMock();
     (vscode.window.createWebviewPanel as jest.Mock).mockReturnValue(panelMock);
 
@@ -100,27 +138,35 @@ describe('PreviewLoadingPanel', () => {
     const firstHtml = panelMock.webview.html as string;
     const firstNonce = firstHtml.match(/script-src 'nonce-([^']+)'/)?.[1];
 
+    panelMock.fireReady();
     panel.updateStage(1, 2, 'org');
     (panelMock.webview.postMessage as jest.Mock).mockClear();
 
-    // Fire the registered theme-change handler.
+    // Fire the registered theme-change handler: a fresh render resets readiness,
+    // so no stage is replayed until the reloaded script announces `ready` again.
     themeHandlers.forEach(h => h());
 
     const secondHtml = panelMock.webview.html as string;
     const secondNonce = secondHtml.match(/script-src 'nonce-([^']+)'/)?.[1];
     expect(secondNonce).toBeTruthy();
     expect(secondNonce).not.toBe(firstNonce);
-    // The current stage is replayed after the re-render.
+    expect(panelMock.webview.postMessage).not.toHaveBeenCalled();
+
+    // The reloaded inline script re-announces; the current stage replays.
+    panelMock.fireReady();
     expect(panelMock.webview.postMessage).toHaveBeenCalledWith({ type: 'stage', index: 1, total: 2, label: 'org' });
   });
 
-  it('does not re-post on theme change when no stage has been reported yet', () => {
+  it('does not post on the ready handshake or theme change when no stage has been reported yet', () => {
     const panelMock = createPanelMock();
     (vscode.window.createWebviewPanel as jest.Mock).mockReturnValue(panelMock);
 
     PreviewLoadingPanel.create(createContext());
     (panelMock.webview.postMessage as jest.Mock).mockClear();
 
+    // Neither the readiness handshake (nothing buffered) nor a theme re-render
+    // fabricates a stage post.
+    panelMock.fireReady();
     themeHandlers.forEach(h => h());
 
     expect(panelMock.webview.postMessage).not.toHaveBeenCalled();

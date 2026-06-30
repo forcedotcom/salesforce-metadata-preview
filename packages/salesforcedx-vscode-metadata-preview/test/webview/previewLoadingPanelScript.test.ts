@@ -83,7 +83,10 @@ describe('PreviewLoadingPanel inline stepper script (XSS regression)', () => {
    * message carrying `label`. Returns the harness so tests can inspect the DOM.
    */
   const runScriptWithLabel = (label: string) => {
-    const panelMock = { webview: { html: '', postMessage: jest.fn() }, dispose: jest.fn() };
+    const panelMock = {
+      webview: { html: '', postMessage: jest.fn(), onDidReceiveMessage: jest.fn(() => ({ dispose: jest.fn() })) },
+      dispose: jest.fn()
+    };
     (vscode.window.createWebviewPanel as jest.Mock).mockReturnValue(panelMock);
     PreviewLoadingPanel.create({ extensionPath: PACKAGE_ROOT } as unknown as vscode.ExtensionContext);
 
@@ -112,13 +115,24 @@ describe('PreviewLoadingPanel inline stepper script (XSS regression)', () => {
       createElement: (tag: string) => new FakeElement(tag, win)
     };
 
-    // Run the shipped script with window/document bound to the fake DOM.
+    // The script acquires the VS Code API and posts a `{type:'ready'}`
+    // handshake; capture those posts to assert the handshake fires.
+    const posted: unknown[] = [];
+    const acquireVsCodeApi = () => ({ postMessage: (msg: unknown) => posted.push(msg) });
+
+    // Run the shipped script with window/document/acquireVsCodeApi bound to the
+    // fake DOM.
     // eslint-disable-next-line no-new-func
-    new Function('window', 'document', scriptBody)(fakeWindow, fakeDocument);
+    new Function('window', 'document', 'acquireVsCodeApi', scriptBody)(fakeWindow, fakeDocument, acquireVsCodeApi);
+
+    // Snapshot what was posted at clean load — before any stage message is
+    // dispatched — so a test can prove `ready` fires on load, not only in
+    // response to a message (the warm-reuse race depends on load-time announce).
+    const postedOnLoad = [...posted];
 
     messageHandler?.({ data: { type: 'stage', index: 1, total: 1, label } });
 
-    return { win: fakeWindow, labelEl, stepperEl };
+    return { win: fakeWindow, labelEl, stepperEl, posted, postedOnLoad };
   };
 
   it('renders a hostile label as inert TEXT and never executes its markup', () => {
@@ -151,5 +165,16 @@ describe('PreviewLoadingPanel inline stepper script (XSS regression)', () => {
     // label through innerHTML, this empty-string assertion would fail.
     expect(stepperEl.innerHTML).toBe('');
     expect(labelEl.innerHTML).toBe('');
+  });
+
+  it('posts a {type:"ready"} handshake at load so the host flushes the buffered first stage', () => {
+    // Guards the warm-reuse fix end-to-end: the shipped script must announce
+    // itself ON LOAD (not only in response to a message), which is what lets the
+    // host deliver a stage reported before the listener was live. Asserting the
+    // load-time snapshot would catch a refactor that moved the post inside the
+    // message handler — that would still pass a "posted eventually" check while
+    // silently regressing the race fix.
+    const { postedOnLoad } = runScriptWithLabel('any');
+    expect(postedOnLoad).toContainEqual({ type: 'ready' });
   });
 });

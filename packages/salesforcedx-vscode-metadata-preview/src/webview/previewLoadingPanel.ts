@@ -23,30 +23,53 @@ interface StageState {
  *    and filter `<defs>`, no external refs).
  *  - Theme-agnostic: every color around the illustration uses `var(--vscode-*)`;
  *    the only hard-coded colors are the SVG's own brand gradient. On a theme
- *    change the HTML is regenerated with a fresh nonce and the current stage is
- *    re-posted.
+ *    change the HTML is regenerated with a fresh nonce (the current stage then
+ *    replays via the readiness handshake described below).
+ *
+ * Delivery (no dropped first stage): a webview can only receive `postMessage`
+ * once its inline `<script>` has run and registered the `message` listener. On
+ * the warm-org reuse path the first stage is reported within milliseconds of
+ * creating the panel — before that listener exists — so a naive post is lost
+ * and the user never sees stage 1. To close this race the webview posts a
+ * `{type:'ready'}` handshake the moment its listener is live; the host buffers
+ * the latest stage and (re)flushes it on `ready`. A fresh render (theme change)
+ * resets readiness, and the reloaded script re-announces, so the current stage
+ * replays without any manual re-post.
  */
 export class PreviewLoadingPanel {
   private readonly panel: vscode.WebviewPanel;
   /** Cached SVG markup — read once, reused across theme re-renders. */
   private readonly svgMarkup: string;
   private lastStage?: StageState;
+  /** True once the webview's listener has announced itself via `{type:'ready'}`. */
+  private webviewReady = false;
   private readonly disposables: vscode.Disposable[] = [];
 
   private constructor(panel: vscode.WebviewPanel, svgMarkup: string) {
     this.panel = panel;
     this.svgMarkup = svgMarkup;
 
+    // Flush the latest buffered stage as soon as the webview's listener is live,
+    // so a stage reported before the script ran (warm reuse) is never dropped.
+    this.disposables.push(
+      this.panel.webview.onDidReceiveMessage((msg: { type?: string }) => {
+        if (msg?.type === 'ready') {
+          this.webviewReady = true;
+          if (this.lastStage) {
+            this.postStage(this.lastStage);
+          }
+        }
+      })
+    );
+
     this.render();
 
-    // Re-render with a fresh nonce on theme change and replay the current stage
-    // so the stepper state survives the swap.
+    // Re-render with a fresh nonce on theme change. The reloaded script
+    // re-announces `ready`, which replays the current stage — so the stepper
+    // state survives the swap without a manual re-post here.
     this.disposables.push(
       vscode.window.onDidChangeActiveColorTheme(() => {
         this.render();
-        if (this.lastStage) {
-          this.postStage(this.lastStage);
-        }
       })
     );
   }
@@ -69,7 +92,11 @@ export class PreviewLoadingPanel {
   /** Advance the stepper to `Stage {index} of {total}` with the given label. */
   updateStage(index: number, total: number, label: string): void {
     this.lastStage = { index, total, label };
-    this.postStage(this.lastStage);
+    // Post now only if the webview listener is live; otherwise the `ready`
+    // handshake will flush this buffered stage once the script registers.
+    if (this.webviewReady) {
+      this.postStage(this.lastStage);
+    }
   }
 
   /** Dispose the panel and its theme-change subscription. */
@@ -84,6 +111,9 @@ export class PreviewLoadingPanel {
   }
 
   private render(): void {
+    // A new HTML document means a new listener that hasn't registered yet, so
+    // readiness resets until the reloaded script re-announces `ready`.
+    this.webviewReady = false;
     const nonce = randomBytes(16).toString('base64');
     this.panel.webview.html = this.getHTML(nonce);
   }
@@ -184,6 +214,7 @@ export class PreviewLoadingPanel {
     <div class="stage-label" id="stage-label">Preparing your preview...</div>
     <ol class="stepper" id="stepper"></ol>
     <script nonce="${nonce}">
+      const vscode = acquireVsCodeApi();
       const labelEl = document.getElementById('stage-label');
       const stepperEl = document.getElementById('stepper');
 
@@ -218,6 +249,11 @@ export class PreviewLoadingPanel {
           stepperEl.appendChild(li);
         }
       });
+
+      // Announce that the listener above is live so the host flushes the latest
+      // stage. This closes the race where a stage reported before this script
+      // ran (warm-org reuse) would otherwise be dropped.
+      vscode.postMessage({ type: 'ready' });
     </script>
   </body>
 </html>`;
