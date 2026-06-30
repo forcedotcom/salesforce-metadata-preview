@@ -170,6 +170,38 @@ describe('AssignPermissionsStep', () => {
     );
   });
 
+  it('reports the perms stage when the step executes', async () => {
+    const step = new AssignPermissionsStep();
+    const context = createContext(['Admin']);
+    const reportPerms = jest.fn();
+    context.stagePlanner = { reportPerms } as any;
+
+    await step.execute(context);
+
+    expect(reportPerms).toHaveBeenCalledTimes(1);
+  });
+
+  it('does NOT report the perms stage when assignPermsets is off', async () => {
+    const step = new AssignPermissionsStep();
+    const context = createContext(['Admin']);
+    context.assignPermsets = false;
+    const reportPerms = jest.fn();
+    context.stagePlanner = { reportPerms } as any;
+
+    expect(await step.shouldExecute(context)).toBe(false);
+    expect(reportPerms).not.toHaveBeenCalled();
+  });
+
+  it('does NOT report the perms stage when permsets already assigned', async () => {
+    const step = new AssignPermissionsStep();
+    const context = createContext(['Admin'], { isPermsetAssignmentDone: true });
+    const reportPerms = jest.fn();
+    context.stagePlanner = { reportPerms } as any;
+
+    expect(await step.shouldExecute(context)).toBe(false);
+    expect(reportPerms).not.toHaveBeenCalled();
+  });
+
   it('fails clearly when the record has no userId (cannot resolve assignee)', async () => {
     const step = new AssignPermissionsStep();
     const context = createContext(['Admin'], { userId: undefined });

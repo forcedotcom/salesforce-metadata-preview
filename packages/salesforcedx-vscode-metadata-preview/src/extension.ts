@@ -6,6 +6,7 @@ import { VSCodePreviewStorage } from './adapters/vscodePreviewStorage';
 import { VSCodeProjectFiles } from './adapters/vscodeProjectFiles';
 import { VSCodeLogger } from './adapters/vscodeLogger';
 import { VSCodeUIService } from './adapters/vscodeUIService';
+import { PreviewLoadingPanel } from './webview/previewLoadingPanel';
 import { DEFAULT_PROJECT_SOURCE } from './constants/constants';
 
 let outputChannel: vscode.OutputChannel | undefined;
@@ -17,7 +18,7 @@ let isExecuting = false;
  * default org. App Studio's adapter would build this from request-scoped
  * alias resolution — same shape, different lookup path.
  */
-const buildVSCodeContext = (channel: vscode.OutputChannel): PreviewContext => {
+const buildVSCodeContext = (channel: vscode.OutputChannel, ui: VSCodeUIService): PreviewContext => {
   const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
   const projectId = workspaceRoot ? createHash('sha256').update(workspaceRoot).digest('hex') : undefined;
 
@@ -25,7 +26,7 @@ const buildVSCodeContext = (channel: vscode.OutputChannel): PreviewContext => {
     storage: new VSCodePreviewStorage(),
     projectFiles: new VSCodeProjectFiles(),
     getSourceConnection: async () => (await Org.create()).getConnection(),
-    ui: new VSCodeUIService(),
+    ui,
     logger: new VSCodeLogger(channel),
     projectId
   };
@@ -41,11 +42,13 @@ const getActiveFilePath = (uri?: vscode.Uri): string | undefined =>
 export function activate(context: vscode.ExtensionContext): void {
   outputChannel = vscode.window.createOutputChannel('Metadata Preview');
 
-  const engine = new PreviewEngine(buildVSCodeContext(outputChannel));
+  const uiService = new VSCodeUIService();
+  const engine = new PreviewEngine(buildVSCodeContext(outputChannel, uiService));
 
   // Register the preview command. Engine.preview() handles plugin lookup,
   // org setup (or creation), deploy, permset assignment, and frontdoor URL
-  // resolution; we just wrap the result in `simpleBrowser.show`.
+  // resolution; we open a loading panel that renders the pipeline's dynamic
+  // "Stage N of M" progress, then hand off to Simple Browser on success.
   context.subscriptions.push(
     vscode.commands.registerCommand('sf.metadata.preview', async (uri?: vscode.Uri) => {
       if (isExecuting) {
@@ -53,18 +56,36 @@ export function activate(context: vscode.ExtensionContext): void {
         return;
       }
       isExecuting = true;
+      // Concurrency safety: dispose any prior loading panel and clear the UI
+      // service's reference before starting a new preview so panels don't leak.
+      uiService.setPanel(undefined);
+      let panel: PreviewLoadingPanel | undefined;
       try {
         const filePath = getActiveFilePath(uri);
         if (!filePath) {
           await vscode.window.showErrorMessage('No file selected for preview');
           return;
         }
+        // Open the loading panel BEFORE running the pipeline so the user sees
+        // immediate, structured progress (the core reports stages into it).
+        panel = PreviewLoadingPanel.create(context);
+        uiService.setPanel(panel);
+
         const result = await engine.preview({ filePath });
+
         if (result.status === 'ok') {
+          // Close the loading tab, then hand off to Simple Browser (today's
+          // mechanism) showing the preview org.
+          panel.dispose();
           await vscode.commands.executeCommand('simpleBrowser.show', result.frontdoorUrl);
+        } else {
+          // 'no-plugin'/'failed': dispose so the panel never hangs on a spinner;
+          // the existing IUIService toasts surface the message (rich in-panel
+          // error UX is a deferred follow-up).
+          panel.dispose();
         }
-        // 'no-plugin' and 'failed' branches already surfaced via IUIService.
       } finally {
+        uiService.setPanel(undefined);
         isExecuting = false;
       }
     })

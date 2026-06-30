@@ -4,6 +4,7 @@ import { ILogger } from '../../../sdk/logger';
 import { IPreviewStorage, PreviewOrgRecord } from '../../../sdk/previewStorage';
 import { IProjectFiles } from '../../../sdk/projectFiles';
 import { StepConfigMap } from './setupStepConfig';
+import { StagePlanner } from '../stagePlanner';
 
 /**
  * Result of a setup step execution
@@ -47,4 +48,11 @@ export interface SetupContext {
 
   /** Configuration for individual steps */
   stepConfigs?: StepConfigMap;
+
+  /**
+   * Dynamic "Stage N of M" planner. Steps emit their progress stage through it
+   * (deploy/perms when they execute); the org step seeds it once the record is
+   * resolved. Optional so non-orchestrated callers don't need one.
+   */
+  stagePlanner?: StagePlanner;
 }

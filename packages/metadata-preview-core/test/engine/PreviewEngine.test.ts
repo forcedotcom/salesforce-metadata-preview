@@ -33,11 +33,12 @@ describe('PreviewEngine', () => {
     listPermissionSets: jest.fn(async () => [])
   });
 
-  const createUI = (): IUIService => ({
+  const createUI = (): IUIService & { reportStage: jest.Mock } => ({
     showError: jest.fn(),
     showWarning: jest.fn(),
     showInfo: jest.fn(),
-    withProgress: jest.fn(async <T>(_t: string, fn: () => Promise<T>) => fn())
+    withProgress: jest.fn(async <T>(_t: string, fn: () => Promise<T>) => fn()),
+    reportStage: jest.fn()
   });
 
   beforeEach(() => {
@@ -206,7 +207,10 @@ describe('PreviewEngine', () => {
       recordId: 'rec',
       instanceUrl: 'i'
     };
-    const setupSpy = jest.fn().mockResolvedValue({ ok: true, handle: { connection, record } });
+    const reportFinal = jest.fn();
+    const setupSpy = jest
+      .fn()
+      .mockResolvedValue({ ok: true, handle: { connection, record, stagePlanner: { reportFinal } } });
     MockedOrchestrator.prototype.setupPreviewOrg = setupSpy;
 
     const getFrontdoorUrl = jest.fn().mockResolvedValue('https://example.salesforce.com/secur/frontdoor.jsp');
@@ -221,11 +225,51 @@ describe('PreviewEngine', () => {
 
     const result = await engine.preview({ filePath: '/foo.cls' });
     expect(setupSpy).toHaveBeenCalledWith(true);
+    // The final dynamic stage is emitted before grabbing the metadata URL.
+    expect(reportFinal).toHaveBeenCalledTimes(1);
     expect(plugin.getMetadataUIURL).toHaveBeenCalledWith(expect.any(OrgUtilsImpl), '/foo.cls');
     expect(getFrontdoorUrl).toHaveBeenCalledWith('/lightning/setup/foo');
     expect(result).toEqual({
       status: 'ok',
       frontdoorUrl: 'https://example.salesforce.com/secur/frontdoor.jsp'
+    });
+  });
+
+  it('emits the final stage with the planner-computed (index, total) for a cold M=4 preview', async () => {
+    const plugin = {
+      metadata: { id: 'p', assignPermsets: true },
+      getMetadataUIURL: jest.fn().mockResolvedValue('/lightning/setup/foo')
+    } as any;
+    MockedPluginManager.prototype.findPluginForFile = jest.fn().mockReturnValue(plugin);
+
+    const connection = {} as Connection;
+    const record: PreviewOrgRecord = { orgId: 'org', username: 'u', recordId: 'rec', instanceUrl: 'i' };
+
+    // A real StagePlanner threaded out of setup; a cold create org with permsets
+    // builds an M=4 plan, so the final stage reports { index: 4, total: 4 }.
+    const ui = createUI();
+    const { StagePlanner } = require('../../src/runtime/orchestrator/stagePlanner');
+    const stagePlanner = new StagePlanner(ui, true);
+    stagePlanner.onOrgResolved({ isReuse: false, record: undefined });
+
+    MockedOrchestrator.prototype.setupPreviewOrg = jest
+      .fn()
+      .mockResolvedValue({ ok: true, handle: { connection, record, stagePlanner } });
+    MockedOrgUtilsImpl.prototype.getFrontdoorUrl = jest.fn().mockResolvedValue('https://x/secur/frontdoor.jsp');
+
+    const engine = new PreviewEngine({
+      storage: createStorage(),
+      projectFiles: createProjectFiles(),
+      getSourceConnection: async () => ({}) as Connection,
+      ui
+    });
+
+    await engine.preview({ filePath: '/foo.cls' });
+
+    expect(ui.reportStage).toHaveBeenLastCalledWith({
+      index: 4,
+      total: 4,
+      label: 'Grabbing the metadata URL...'
     });
   });
 
@@ -245,7 +289,7 @@ describe('PreviewEngine', () => {
     };
     MockedOrchestrator.prototype.setupPreviewOrg = jest
       .fn()
-      .mockResolvedValue({ ok: true, handle: { connection, record } });
+      .mockResolvedValue({ ok: true, handle: { connection, record, stagePlanner: { reportFinal: jest.fn() } } });
 
     const ui = createUI();
     const engine = new PreviewEngine({
@@ -279,7 +323,7 @@ describe('PreviewEngine', () => {
     };
     MockedOrchestrator.prototype.setupPreviewOrg = jest
       .fn()
-      .mockResolvedValue({ ok: true, handle: { connection, record } });
+      .mockResolvedValue({ ok: true, handle: { connection, record, stagePlanner: { reportFinal: jest.fn() } } });
 
     const ui = createUI();
     const engine = new PreviewEngine({

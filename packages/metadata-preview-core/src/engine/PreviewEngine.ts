@@ -129,6 +129,11 @@ export class PreviewEngine {
         return toFailedResult(outcome.error, 'org-setup-failed');
       }
 
+      // Final dynamic stage — always runs once org setup succeeds. The planner
+      // knows its precomputed index/total (M), so the stepper completes instead
+      // of hanging on the last setup stage.
+      outcome.handle.stagePlanner.reportFinal();
+
       const orgUtils = new OrgUtilsImpl(outcome.handle.connection, this.logger.child(plugin.metadata.id));
       const relativeUrl = await this.ui.withProgress('Grabbing the metadata URL...', () =>
         plugin.getMetadataUIURL(orgUtils, filePath)

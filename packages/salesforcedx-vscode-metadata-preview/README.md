@@ -34,6 +34,18 @@ Support comes from `@salesforce/metadata-preview-core` and currently includes:
 
 - `sf.metadata.preview` - preview the selected/active metadata file in org
 
+### Loading panel lifecycle
+
+Running `sf.metadata.preview` opens a dedicated **"Agentforce Preview"** webview (`PreviewLoadingPanel`,
+`viewType: sf.metadata.preview.loading`) **before** the engine runs, and wires it into `VSCodeUIService` via
+`setPanel`. As the core pipeline reports stages, the panel renders a dynamic **"Stage N of M"** stepper (M varies:
+a warm org that skips deploy/perms shows fewer stages). The panel uses a strict CSP (`default-src 'none'` with a
+per-load `crypto` nonce) and only `var(--vscode-*)` colors (it re-renders on theme change), and inlines the
+self-contained brand SVG from `media/preview-loading.svg` — so `media/` must ship in the `.vsix` (see
+`.vscodeignore`). On success the panel disposes and hands off to the Simple Browser showing the org; on
+failure/no-plugin it disposes (existing toasts surface the message). A concurrent preview disposes the prior panel
+and clears the panel reference so panels don't leak.
+
 ## Development
 
 ### Build And Package

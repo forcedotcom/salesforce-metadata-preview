@@ -19,4 +19,15 @@ export interface IUIService {
    * @returns Promise that resolves with the task result
    */
   withProgress<T>(title: string, task: () => Promise<T>): Promise<T>;
+
+  /**
+   * Report a discrete stage in a multi-stage operation. Optional — hosts that
+   * don't render structured progress can omit it and the core skips stage
+   * reporting (via optional chaining), so this is a non-breaking addition.
+   *
+   * `total` is the number of stages that will run THIS invocation and varies
+   * per invocation: a warm org that skips deploy/perms reports a smaller total
+   * than a cold first preview. The host renders "Stage {index} of {total}".
+   */
+  reportStage?(stage: { index: number; total: number; label: string }): void;
 }

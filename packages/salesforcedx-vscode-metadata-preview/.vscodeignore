@@ -1,3 +1,4 @@
 **
 !dist/**
+!media/**
 !package.json

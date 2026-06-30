@@ -138,6 +138,30 @@ describe('DeployMetadataStep', () => {
     expect(context.record?.isDeploymentDone).toBe(true);
   });
 
+  it('reports the deploy stage when the step executes', async () => {
+    mockDeployMetadata.mockResolvedValue({ response: { success: true } } as any);
+    const step = new DeployMetadataStep();
+    const context = createContext();
+    const reportDeploy = jest.fn();
+    context.stagePlanner = { reportDeploy } as any;
+
+    await step.execute(context);
+
+    expect(reportDeploy).toHaveBeenCalledTimes(1);
+  });
+
+  it('does NOT report the deploy stage when shouldExecute is false (already deployed)', async () => {
+    const step = new DeployMetadataStep();
+    const context = createContext({ isDeploymentDone: true });
+    const reportDeploy = jest.fn();
+    context.stagePlanner = { reportDeploy } as any;
+
+    // The orchestrator gates doExecute on shouldExecute; an already-deployed org
+    // returns false so the deploy stage is never emitted (absent from the plan).
+    expect(await step.shouldExecute(context)).toBe(false);
+    expect(reportDeploy).not.toHaveBeenCalled();
+  });
+
   it('passes the source paths from projectFiles to deployMetadata', async () => {
     mockDeployMetadata.mockResolvedValue({ response: { success: true } } as any);
     const step = new DeployMetadataStep();

@@ -48,4 +48,30 @@ describe('VSCodeUIService', () => {
 
     await expect(service.withProgress('Previewing Metadata', task)).rejects.toThrow('Task failed');
   });
+
+  describe('reportStage', () => {
+    it('forwards the stage to the attached panel.updateStage', () => {
+      const updateStage = jest.fn();
+      service.setPanel({ updateStage } as any);
+
+      service.reportStage({ index: 2, total: 4, label: 'Deploying metadata to org...' });
+
+      expect(updateStage).toHaveBeenCalledWith(2, 4, 'Deploying metadata to org...');
+    });
+
+    it('is a graceful no-op when no panel is attached', () => {
+      // reportStage before setPanel (or after clearing it) must not throw.
+      expect(() => service.reportStage({ index: 1, total: 2, label: 'x' })).not.toThrow();
+    });
+
+    it('stops forwarding after the panel is cleared with setPanel(undefined)', () => {
+      const updateStage = jest.fn();
+      service.setPanel({ updateStage } as any);
+      service.setPanel(undefined);
+
+      service.reportStage({ index: 1, total: 2, label: 'x' });
+
+      expect(updateStage).not.toHaveBeenCalled();
+    });
+  });
 });

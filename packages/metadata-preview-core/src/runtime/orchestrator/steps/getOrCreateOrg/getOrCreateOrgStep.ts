@@ -51,7 +51,11 @@ export class GetOrCreateOrgStep extends BaseSetupStep {
     const log = this.log(context);
     log.info('Getting or creating preview org');
 
-    const handle = await this.orgManager.getOrCreatePreviewOrg();
+    // Seed the dynamic stage plan the moment create-vs-reuse is decided (so the
+    // org stage — including the "Reusing..." label on a warm org — fires).
+    const handle = await this.orgManager.getOrCreatePreviewOrg(resolution =>
+      context.stagePlanner?.onOrgResolved(resolution)
+    );
 
     if (!handle) {
       const errorMessage = 'No org selected for preview';

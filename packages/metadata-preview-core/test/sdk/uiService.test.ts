@@ -351,6 +351,38 @@ describe('IUIService', () => {
     });
   });
 
+  describe('reportStage (optional)', () => {
+    it('a service WITHOUT reportStage stays valid and optional-chained calls are a no-op', () => {
+      // The contract change is additive: an implementation that omits
+      // reportStage is still a valid IUIService.
+      const uiService: IUIService = {
+        showError: jest.fn(),
+        showWarning: jest.fn(),
+        showInfo: jest.fn(),
+        withProgress: jest.fn()
+      };
+
+      expect(uiService.reportStage).toBeUndefined();
+      // Core always calls it via optional chaining, so this never throws.
+      expect(() => uiService.reportStage?.({ index: 1, total: 2, label: 'x' })).not.toThrow();
+    });
+
+    it('a service WITH reportStage receives the {index,total,label} payload', () => {
+      const reportStage = jest.fn();
+      const uiService: IUIService = {
+        showError: jest.fn(),
+        showWarning: jest.fn(),
+        showInfo: jest.fn(),
+        withProgress: jest.fn(),
+        reportStage
+      };
+
+      uiService.reportStage?.({ index: 2, total: 4, label: 'Deploying metadata to org...' });
+
+      expect(reportStage).toHaveBeenCalledWith({ index: 2, total: 4, label: 'Deploying metadata to org...' });
+    });
+  });
+
   describe('multiple method calls', () => {
     it('should support chaining multiple UI operations', async () => {
       const mockShowError = jest.fn();

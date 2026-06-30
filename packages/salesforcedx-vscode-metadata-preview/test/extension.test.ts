@@ -34,8 +34,24 @@ jest.mock('../src/adapters/vscodeProjectFiles', () => ({
 jest.mock('../src/adapters/vscodeLogger', () => ({
   VSCodeLogger: jest.fn().mockImplementation(() => ({}))
 }));
+const setPanelMock = jest.fn();
 jest.mock('../src/adapters/vscodeUIService', () => ({
-  VSCodeUIService: jest.fn().mockImplementation(() => ({}))
+  VSCodeUIService: jest.fn().mockImplementation(() => ({
+    setPanel: setPanelMock,
+    reportStage: jest.fn()
+  }))
+}));
+
+// Mock the loading panel so activate() doesn't read the SVG / touch vscode
+// webview APIs; each create() yields a fresh disposable stub.
+const createdPanels: Array<{ dispose: jest.Mock }> = [];
+const panelCreateMock = jest.fn(() => {
+  const panel = { dispose: jest.fn(), updateStage: jest.fn() };
+  createdPanels.push(panel);
+  return panel;
+});
+jest.mock('../src/webview/previewLoadingPanel', () => ({
+  PreviewLoadingPanel: { create: (...args: unknown[]) => panelCreateMock(...(args as [])) }
 }));
 
 const createContext = () =>
@@ -46,6 +62,7 @@ const createContext = () =>
 describe('extension', () => {
   beforeEach(() => {
     jest.clearAllMocks();
+    createdPanels.length = 0;
     findPluginMock.mockReturnValue(undefined);
     previewMock.mockResolvedValue({ status: 'no-plugin' });
     markDirtyMock.mockResolvedValue(undefined);
@@ -153,6 +170,14 @@ describe('extension', () => {
     await registered?.();
 
     expect(previewMock).toHaveBeenCalledWith({ filePath: '/workspace/x.cls' });
+    // The loading panel opens and is wired into the UI service BEFORE preview runs.
+    expect(panelCreateMock).toHaveBeenCalledTimes(1);
+    const createOrder = panelCreateMock.mock.invocationCallOrder[0];
+    const previewOrder = previewMock.mock.invocationCallOrder[0];
+    expect(createOrder).toBeLessThan(previewOrder);
+    expect(setPanelMock).toHaveBeenCalledWith(createdPanels[0]);
+    // On success the panel disposes, then Simple Browser opens the org.
+    expect(createdPanels[0].dispose).toHaveBeenCalledTimes(1);
     expect(vscode.commands.executeCommand).toHaveBeenCalledWith(
       'simpleBrowser.show',
       'https://x.salesforce.com/secur/frontdoor.jsp'
@@ -179,6 +204,8 @@ describe('extension', () => {
     await registered?.();
 
     expect(previewMock).toHaveBeenCalledWith({ filePath: '/workspace/x.cls' });
+    // The panel disposes so it never hangs; the toast path surfaces the message.
+    expect(createdPanels[0].dispose).toHaveBeenCalledTimes(1);
     // simpleBrowser.show must NOT be called for non-ok results.
     expect(vscode.commands.executeCommand).not.toHaveBeenCalledWith('simpleBrowser.show', expect.anything());
   });
@@ -203,7 +230,38 @@ describe('extension', () => {
     await registered?.();
 
     expect(previewMock).toHaveBeenCalledWith({ filePath: '/workspace/x.cls' });
+    // The panel disposes on failure (toasts handle messaging; no infinite spinner).
+    expect(createdPanels[0].dispose).toHaveBeenCalledTimes(1);
     expect(vscode.commands.executeCommand).not.toHaveBeenCalledWith('simpleBrowser.show', expect.anything());
+  });
+
+  it('preview command disposes the prior panel and clears the panel ref on concurrent preview', async () => {
+    const channel = { appendLine: jest.fn(), show: jest.fn(), dispose: jest.fn() };
+    (vscode.window.createOutputChannel as jest.Mock).mockReturnValue(channel);
+    (vscode.workspace as any).workspaceFolders = undefined;
+    (vscode.window as any).activeTextEditor = {
+      document: { uri: { fsPath: '/workspace/x.cls' } }
+    };
+
+    let registered: ((uri?: vscode.Uri) => Promise<void>) | undefined;
+    (vscode.commands.registerCommand as jest.Mock).mockImplementation((_: string, handler: any) => {
+      registered = handler;
+      return { dispose: jest.fn() };
+    });
+
+    previewMock.mockResolvedValue({ status: 'ok', frontdoorUrl: 'https://x/secur/frontdoor.jsp' });
+
+    activate(createContext());
+
+    // Two sequential previews each open then dispose their own panel; clearing
+    // the UI service's panel ref (setPanel(undefined)) keeps panels from leaking.
+    await registered?.();
+    await registered?.();
+
+    expect(panelCreateMock).toHaveBeenCalledTimes(2);
+    expect(createdPanels[0].dispose).toHaveBeenCalled();
+    expect(createdPanels[1].dispose).toHaveBeenCalled();
+    expect(setPanelMock).toHaveBeenCalledWith(undefined);
   });
 
   it('preview command shows error when no file is selected', async () => {

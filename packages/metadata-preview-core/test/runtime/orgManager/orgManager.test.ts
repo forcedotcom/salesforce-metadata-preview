@@ -519,6 +519,62 @@ describe('OrgManager', () => {
     expect(mockedCreateOrg).not.toHaveBeenCalled();
   });
 
+  describe('stage-plan onResolved callback', () => {
+    it('fires onResolved with isReuse=true and the resolved record on the reuse path', async () => {
+      const record = baseRecord({ isDeploymentDone: true });
+      const storage = createStorage([record]);
+      const { conn } = createSourceConnection('00Dsrc000000000AAA', async () => ({
+        Status: 'CREATED',
+        AccessToken: 'FRESH',
+        LoginUrl: 'https://fresh.my.salesforce.com'
+      }));
+      jest.spyOn(AuthInfo, 'create').mockResolvedValue({ update: jest.fn() } as any);
+      jest.spyOn(Connection, 'create').mockResolvedValue({ refreshAuth: jest.fn(async () => undefined) } as any);
+
+      const onResolved = jest.fn();
+      const manager = new OrgManager(storage, async () => conn, createUiService(), logger);
+      await manager.getOrCreatePreviewOrg(onResolved);
+
+      expect(onResolved).toHaveBeenCalledTimes(1);
+      expect(onResolved).toHaveBeenCalledWith({ isReuse: true, record });
+    });
+
+    it('fires onResolved with isReuse=false and no record BEFORE creating a new org', async () => {
+      const storage = createStorage([]);
+      const { conn } = createSourceConnection();
+      const newRecord = baseRecord({ orgId: '00Dprv999999999AAA' });
+      mockedCreateOrg.mockResolvedValue(createOrgResult(newRecord));
+      jest.spyOn(AuthInfo, 'create').mockResolvedValue({ update: jest.fn() } as any);
+      jest.spyOn(Connection, 'create').mockResolvedValue({} as any);
+
+      const callOrder: string[] = [];
+      const onResolved = jest.fn(() => callOrder.push('onResolved'));
+      mockedCreateOrg.mockImplementation(async () => {
+        callOrder.push('createOrg');
+        return createOrgResult(newRecord);
+      });
+
+      const manager = new OrgManager(storage, async () => conn, createUiService(), logger);
+      await manager.getOrCreatePreviewOrg(onResolved);
+
+      expect(onResolved).toHaveBeenCalledWith({ isReuse: false, record: undefined });
+      // Anti-hang: the org stage must be emitted before the heavy create work.
+      expect(callOrder).toEqual(['onResolved', 'createOrg']);
+    });
+
+    it('works without an onResolved callback (back-compat)', async () => {
+      const storage = createStorage([]);
+      const { conn } = createSourceConnection();
+      const newRecord = baseRecord({ orgId: '00Dprv999999999AAA' });
+      mockedCreateOrg.mockResolvedValue(createOrgResult(newRecord));
+      jest.spyOn(AuthInfo, 'create').mockResolvedValue({ update: jest.fn() } as any);
+      jest.spyOn(Connection, 'create').mockResolvedValue({} as any);
+
+      const manager = new OrgManager(storage, async () => conn, createUiService(), logger);
+      await expect(manager.getOrCreatePreviewOrg()).resolves.toBeDefined();
+    });
+  });
+
   describe('projectId isolation', () => {
     it('getOrCreatePreviewOrg reuses record only when BOTH sourceOrgId AND projectId match', async () => {
       const matchingRecord = baseRecord({

@@ -67,8 +67,16 @@ export class OrgManager {
   /**
    * Get the current preview org for the source org, or create one if none
    * exists / the existing one is expired or has an invalid token.
+   *
+   * @param onResolved Optional callback fired the moment the create-vs-reuse
+   *   decision is made — on the reuse path with the resolved record, and on the
+   *   create path BEFORE the heavy create/poll work with `record: undefined`
+   *   (a brand-new org). It lets the caller compute the dynamic stage plan (M)
+   *   and emit the org progress stage with the correct total on both paths.
    */
-  async getOrCreatePreviewOrg(): Promise<PreviewOrgHandle | undefined> {
+  async getOrCreatePreviewOrg(
+    onResolved?: (resolution: { isReuse: boolean; record?: PreviewOrgRecord }) => void
+  ): Promise<PreviewOrgHandle | undefined> {
     const sourceConnection = await this.getSourceConnection();
     const sourceOrgId = sourceConnection.getAuthInfoFields().orgId;
 
@@ -119,6 +127,10 @@ export class OrgManager {
         }
 
         this.logger.info('Returning existing preview org', { username: record.username });
+        // Reuse path: the record (with its done-flags) is known, so the caller
+        // can compute M and emit the "Reusing..." org stage. This MUST fire so
+        // the stepper doesn't hang at stage 0 on a warm org.
+        onResolved?.({ isReuse: true, record });
         return { connection, record };
       } catch (error) {
         if (error instanceof PreviewOrgExpiredError) {
@@ -143,6 +155,10 @@ export class OrgManager {
     }
 
     this.logger.info('Creating a new preview org');
+    // Create path: no record yet, but a brand-new org always needs deploy (and
+    // perms when enabled), so the caller computes M with both done-flags false.
+    // Fired BEFORE the heavy create/poll work so the org stage shows promptly.
+    onResolved?.({ isReuse: false, record: undefined });
     return await this.uiService.withProgress('Creating a new preview org...', async () => {
       const { record: newRecord, accessToken } = await createOrg(
         sourceConnection,

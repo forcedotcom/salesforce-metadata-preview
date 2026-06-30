@@ -10,6 +10,7 @@ import { StepConfigMap } from './contracts/setupStepConfig';
 import { GetOrCreateOrgStep } from './steps/getOrCreateOrg';
 import { DeployMetadataStep } from './steps/deployMetadata';
 import { AssignPermissionsStep } from './steps/assignPermissions';
+import { StagePlanner } from './stagePlanner';
 
 /**
  * Handle returned by `setupPreviewOrg`: the connection to the prepared
@@ -19,6 +20,11 @@ import { AssignPermissionsStep } from './steps/assignPermissions';
 export interface PreviewSetupHandle {
   connection: Connection;
   record: PreviewOrgRecord;
+  /**
+   * The invocation's dynamic stage planner. The engine emits the final
+   * "Grabbing the metadata URL..." stage through it after setup succeeds.
+   */
+  stagePlanner: StagePlanner;
 }
 
 /**
@@ -71,6 +77,8 @@ export class PreviewOrchestrator {
   async setupPreviewOrg(assignPermsets: boolean = false, stepConfigs?: StepConfigMap): Promise<PreviewSetupOutcome> {
     this.logger.info('Starting preview org setup', { assignPermsets });
 
+    const stagePlanner = new StagePlanner(this.uiService, assignPermsets);
+
     const context: SetupContext = {
       assignPermsets,
       uiService: this.uiService,
@@ -78,7 +86,8 @@ export class PreviewOrchestrator {
       storage: this.orgManager.storage,
       projectFiles: this.projectFiles,
       results: new Map(),
-      stepConfigs
+      stepConfigs,
+      stagePlanner
     };
 
     const steps = this.stepRegistry.getSteps();
@@ -112,6 +121,6 @@ export class PreviewOrchestrator {
     }
 
     this.logger.info('Preview org setup completed successfully');
-    return { ok: true, handle: { connection: context.connection, record: context.record } };
+    return { ok: true, handle: { connection: context.connection, record: context.record, stagePlanner } };
   }
 }

@@ -34,6 +34,10 @@ export class DeployMetadataStep extends BaseSetupStep {
     const validationError = this.requireConnection(context);
     if (validationError) return validationError;
 
+    // Deploy only reaches doExecute when shouldExecute was true, so the stage is
+    // naturally gated — it's absent from the plan for an already-deployed org.
+    context.stagePlanner?.reportDeploy();
+
     const config = this.mergeConfig<DeployMetadataConfig>(
       {
         skipIfNoChanges: true,
