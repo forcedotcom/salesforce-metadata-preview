@@ -130,6 +130,65 @@ describe('PreviewLoadingPanel', () => {
     });
   });
 
+  it('flushes EVERY stage buffered before ready, in order (no coalescing)', () => {
+    // The coalescing bug: on a warm-org reuse both stages fire within
+    // milliseconds, before the webview listener is live. A single-slot buffer
+    // kept only the latest, so stage 1 ("Reusing...") was silently dropped and
+    // the user jumped straight to 2/2. Every buffered stage must survive and be
+    // delivered in arrival order.
+    const panelMock = createPanelMock();
+    (vscode.window.createWebviewPanel as jest.Mock).mockReturnValue(panelMock);
+
+    const panel = PreviewLoadingPanel.create(createContext());
+    panel.updateStage(1, 2, 'Reusing your existing preview org');
+    panel.updateStage(2, 2, 'Grabbing the metadata URL');
+
+    // Nothing posted yet — the listener isn't live.
+    expect(panelMock.webview.postMessage).not.toHaveBeenCalled();
+
+    panelMock.fireReady();
+
+    // BOTH stages are delivered, in order — not coalesced to the last.
+    expect(panelMock.webview.postMessage).toHaveBeenCalledTimes(2);
+    expect(panelMock.webview.postMessage).toHaveBeenNthCalledWith(1, {
+      type: 'stage',
+      index: 1,
+      total: 2,
+      label: 'Reusing your existing preview org'
+    });
+    expect(panelMock.webview.postMessage).toHaveBeenNthCalledWith(2, {
+      type: 'stage',
+      index: 2,
+      total: 2,
+      label: 'Grabbing the metadata URL'
+    });
+  });
+
+  it('replays only the latest delivered stage on theme change after a multi-stage flush', () => {
+    // After several stages have been delivered, a theme re-render must replay
+    // just the current (last) stage — not re-run the whole buffered sequence.
+    const panelMock = createPanelMock();
+    (vscode.window.createWebviewPanel as jest.Mock).mockReturnValue(panelMock);
+
+    const panel = PreviewLoadingPanel.create(createContext());
+    panel.updateStage(1, 2, 'Reusing your existing preview org');
+    panel.updateStage(2, 2, 'Grabbing the metadata URL');
+    panelMock.fireReady();
+    (panelMock.webview.postMessage as jest.Mock).mockClear();
+
+    themeHandlers.forEach(h => h());
+    panelMock.fireReady();
+
+    // Only the latest stage replays — the pending queue was already drained.
+    expect(panelMock.webview.postMessage).toHaveBeenCalledTimes(1);
+    expect(panelMock.webview.postMessage).toHaveBeenCalledWith({
+      type: 'stage',
+      index: 2,
+      total: 2,
+      label: 'Grabbing the metadata URL'
+    });
+  });
+
   it('re-renders with a fresh nonce and replays the current stage when the reloaded script re-announces ready', () => {
     const panelMock = createPanelMock();
     (vscode.window.createWebviewPanel as jest.Mock).mockReturnValue(panelMock);

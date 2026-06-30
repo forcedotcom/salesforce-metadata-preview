@@ -26,21 +26,34 @@ interface StageState {
  *    change the HTML is regenerated with a fresh nonce (the current stage then
  *    replays via the readiness handshake described below).
  *
- * Delivery (no dropped first stage): a webview can only receive `postMessage`
- * once its inline `<script>` has run and registered the `message` listener. On
- * the warm-org reuse path the first stage is reported within milliseconds of
- * creating the panel — before that listener exists — so a naive post is lost
- * and the user never sees stage 1. To close this race the webview posts a
- * `{type:'ready'}` handshake the moment its listener is live; the host buffers
- * the latest stage and (re)flushes it on `ready`. A fresh render (theme change)
- * resets readiness, and the reloaded script re-announces, so the current stage
- * replays without any manual re-post.
+ * Delivery (no dropped stage): a webview can only receive `postMessage` once
+ * its inline `<script>` has run and registered the `message` listener. On the
+ * warm-org reuse path several stages are reported within milliseconds of
+ * creating the panel — before that listener exists — so a naive post is lost.
+ * To close this race the webview posts a `{type:'ready'}` handshake the moment
+ * its listener is live; the host buffers EVERY stage reported before then (in
+ * order) and flushes them all on `ready`. A single-slot buffer would coalesce
+ * those into only the last stage, silently dropping earlier ones — so a queue
+ * is used instead. A fresh render (theme change) resets readiness, and the
+ * reloaded script re-announces, replaying the current stage.
+ *
+ * Note: this guarantees every stage is DELIVERED, not that each is on screen
+ * long enough to perceive. On a fast warm-reuse path stages still arrive
+ * back-to-back; making transient stages legible (a per-stage dwell) is a
+ * separate product decision, intentionally out of scope here.
  */
 export class PreviewLoadingPanel {
   private readonly panel: vscode.WebviewPanel;
   /** Cached SVG markup — read once, reused across theme re-renders. */
   private readonly svgMarkup: string;
-  private lastStage?: StageState;
+  /**
+   * Stages reported while the webview wasn't ready, kept in arrival order so the
+   * `ready` handshake can flush all of them. A single slot would coalesce
+   * rapid-fire stages (warm reuse) down to the last, dropping earlier ones.
+   */
+  private pendingStages: StageState[] = [];
+  /** The last stage posted to the webview; replayed on a theme re-render. */
+  private currentStage?: StageState;
   /** True once the webview's listener has announced itself via `{type:'ready'}`. */
   private webviewReady = false;
   private readonly disposables: vscode.Disposable[] = [];
@@ -49,15 +62,13 @@ export class PreviewLoadingPanel {
     this.panel = panel;
     this.svgMarkup = svgMarkup;
 
-    // Flush the latest buffered stage as soon as the webview's listener is live,
-    // so a stage reported before the script ran (warm reuse) is never dropped.
+    // Flush buffered stages as soon as the webview's listener is live, so stages
+    // reported before the script ran (warm reuse) are delivered in order and
+    // none is dropped.
     this.disposables.push(
       this.panel.webview.onDidReceiveMessage((msg: { type?: string }) => {
         if (msg?.type === 'ready') {
-          this.webviewReady = true;
-          if (this.lastStage) {
-            this.postStage(this.lastStage);
-          }
+          this.onWebviewReady();
         }
       })
     );
@@ -91,11 +102,29 @@ export class PreviewLoadingPanel {
 
   /** Advance the stepper to `Stage {index} of {total}` with the given label. */
   updateStage(index: number, total: number, label: string): void {
-    this.lastStage = { index, total, label };
-    // Post now only if the webview listener is live; otherwise the `ready`
-    // handshake will flush this buffered stage once the script registers.
+    const stage: StageState = { index, total, label };
+    // Post now if the webview listener is live; otherwise buffer in order so the
+    // `ready` handshake flushes every queued stage (never just the latest).
     if (this.webviewReady) {
-      this.postStage(this.lastStage);
+      this.postStage(stage);
+    } else {
+      this.pendingStages.push(stage);
+    }
+  }
+
+  /**
+   * Mark the webview ready and flush any stages buffered before its listener was
+   * live, in arrival order. If nothing was buffered (e.g. a theme re-render mid
+   * pipeline), replay the current stage so the reloaded stepper isn't blank.
+   */
+  private onWebviewReady(): void {
+    this.webviewReady = true;
+    if (this.pendingStages.length > 0) {
+      const queued = this.pendingStages;
+      this.pendingStages = [];
+      queued.forEach(stage => this.postStage(stage));
+    } else if (this.currentStage) {
+      this.postStage(this.currentStage);
     }
   }
 
@@ -107,6 +136,8 @@ export class PreviewLoadingPanel {
   }
 
   private postStage(stage: StageState): void {
+    // Record the last delivered stage so a theme re-render can replay it.
+    this.currentStage = stage;
     void this.panel.webview.postMessage({ type: 'stage', index: stage.index, total: stage.total, label: stage.label });
   }
 
