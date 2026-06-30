@@ -12,9 +12,9 @@ interface StageState {
 
 /**
  * Controller for the "Agentforce Preview" loading webview. Opens immediately on
- * preview, renders a dynamic "Stage N of M" stepper that advances as the core
- * pipeline reports stages, and disposes on success (hand-off to Simple Browser)
- * or failure.
+ * preview, renders a static title with a dynamic stage message ("{label} (N/M)")
+ * and a horizontal dot-progress bar that advances as the core pipeline reports
+ * stages, and disposes on success (hand-off to Simple Browser) or failure.
  *
  * Security/theming invariants:
  *  - Strict CSP: `default-src 'none'` with a per-load `crypto.randomBytes` nonce
@@ -120,65 +120,70 @@ export class PreviewLoadingPanel {
       .illustration {
         margin-bottom: 24px;
       }
-      .stage-count {
-        font-size: 1.1rem;
-        font-weight: 600;
-        margin-bottom: 4px;
+      .title {
+        font-size: 1.6rem;
+        font-weight: 700;
+        margin: 0 0 8px;
+        text-align: center;
       }
       .stage-label {
         color: var(--vscode-descriptionForeground);
-        margin-bottom: 20px;
+        margin-bottom: 24px;
+        text-align: center;
       }
+      /* Horizontal dot-progress bar: one dot per stage joined by a connector
+         line. Completed + active dots are filled; pending dots are muted. */
       .stepper {
         list-style: none;
         margin: 0;
         padding: 0;
         display: flex;
-        flex-direction: column;
-        gap: 8px;
-        min-width: 220px;
+        align-items: center;
+        gap: 0;
       }
       .stepper li {
         display: flex;
         align-items: center;
-        gap: 8px;
-        color: var(--vscode-descriptionForeground);
       }
-      .stepper li.active {
-        color: var(--vscode-foreground);
-        font-weight: 600;
-      }
-      .stepper li.done {
-        color: var(--vscode-foreground);
-      }
-      .marker {
-        display: inline-flex;
-        align-items: center;
-        justify-content: center;
-        width: 20px;
-        height: 20px;
+      .dot {
+        width: 10px;
+        height: 10px;
         border-radius: 50%;
-        border: 1px solid var(--vscode-descriptionForeground);
-        font-size: 0.75rem;
+        background-color: var(--vscode-descriptionForeground);
+        opacity: 0.4;
+        flex: 0 0 auto;
+        transition: all 0.2s ease;
       }
-      .stepper li.active .marker {
-        border-color: var(--vscode-button-background);
+      .stepper li.done .dot,
+      .stepper li.active .dot {
         background-color: var(--vscode-button-background);
-        color: var(--vscode-button-foreground);
+        opacity: 1;
       }
-      .stepper li.done .marker {
-        border-color: var(--vscode-button-background);
-        color: var(--vscode-button-background);
+      .stepper li.active .dot {
+        width: 14px;
+        height: 14px;
+      }
+      /* Connector segment trailing each dot except the last. Filled up to and
+         including the active dot to read as "progress so far". */
+      .connector {
+        width: 48px;
+        height: 2px;
+        background-color: var(--vscode-descriptionForeground);
+        opacity: 0.4;
+        flex: 0 0 auto;
+      }
+      .stepper li.done .connector {
+        background-color: var(--vscode-button-background);
+        opacity: 1;
       }
     </style>
   </head>
   <body>
     <div class="illustration">${this.svgMarkup}</div>
-    <div class="stage-count" id="stage-count">Preparing your preview...</div>
-    <div class="stage-label" id="stage-label"></div>
+    <h1 class="title">Agentforce is creating your Preview</h1>
+    <div class="stage-label" id="stage-label">Preparing your preview...</div>
     <ol class="stepper" id="stepper"></ol>
     <script nonce="${nonce}">
-      const countEl = document.getElementById('stage-count');
       const labelEl = document.getElementById('stage-label');
       const stepperEl = document.getElementById('stepper');
 
@@ -187,27 +192,29 @@ export class PreviewLoadingPanel {
         if (!msg || msg.type !== 'stage') {
           return;
         }
-        countEl.textContent = 'Stage ' + msg.index + ' of ' + msg.total;
-        labelEl.textContent = msg.label;
+        // Message line: the bare pipeline label plus a "(N/M)" count. The label
+        // is set via textContent (inert text) — never innerHTML — so a hostile
+        // label can never execute. The count is composed from numeric fields.
+        labelEl.textContent = msg.label + ' (' + msg.index + '/' + msg.total + ')';
 
+        // Horizontal dot bar: one dot per stage, each followed by a connector
+        // (except the last). Dots/connectors up to the active index read as done.
         stepperEl.innerHTML = '';
         for (let i = 1; i <= msg.total; i++) {
           const li = document.createElement('li');
-          const marker = document.createElement('span');
-          marker.className = 'marker';
           if (i < msg.index) {
             li.className = 'done';
-            marker.textContent = '✓';
           } else if (i === msg.index) {
             li.className = 'active';
-            marker.textContent = String(i);
-          } else {
-            marker.textContent = String(i);
           }
-          li.appendChild(marker);
-          const text = document.createElement('span');
-          text.textContent = i === msg.index ? msg.label : 'Step ' + i;
-          li.appendChild(text);
+          const dot = document.createElement('span');
+          dot.className = 'dot';
+          li.appendChild(dot);
+          if (i < msg.total) {
+            const connector = document.createElement('span');
+            connector.className = 'connector';
+            li.appendChild(connector);
+          }
           stepperEl.appendChild(li);
         }
       });

@@ -377,9 +377,9 @@ describe('IUIService', () => {
         reportStage
       };
 
-      uiService.reportStage?.({ index: 2, total: 4, label: 'Deploying metadata to org...' });
+      uiService.reportStage?.({ index: 2, total: 4, label: 'Deploying metadata to org' });
 
-      expect(reportStage).toHaveBeenCalledWith({ index: 2, total: 4, label: 'Deploying metadata to org...' });
+      expect(reportStage).toHaveBeenCalledWith({ index: 2, total: 4, label: 'Deploying metadata to org' });
     });
   });
 

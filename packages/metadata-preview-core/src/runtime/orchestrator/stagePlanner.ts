@@ -1,13 +1,17 @@
 import { IUIService } from '../../sdk/uiService';
 import { PreviewOrgRecord } from '../../sdk/previewStorage';
 
-/** The stage labels surfaced to the host's progress UI (real pipeline strings). */
+/**
+ * The stage labels surfaced to the host's progress UI (real pipeline strings).
+ * No trailing ellipsis — the host composes the progress affordance (e.g. the
+ * "(N/M)" count) around the bare label, so the label stays presentation-neutral.
+ */
 export const STAGE_LABELS = {
-  orgCreate: 'Creating a new preview org...',
-  orgReuse: 'Reusing your existing preview org...',
-  deploy: 'Deploying metadata to org...',
-  perms: 'Assigning permission sets...',
-  final: 'Grabbing the metadata URL...'
+  orgCreate: 'Creating a new preview org',
+  orgReuse: 'Reusing your existing preview org',
+  deploy: 'Deploying metadata to org',
+  perms: 'Assigning permission sets',
+  final: 'Grabbing the metadata URL'
 } as const;
 
 /** The conditional roles in the dynamic stage plan, in pipeline order. */

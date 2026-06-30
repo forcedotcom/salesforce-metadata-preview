@@ -90,12 +90,10 @@ describe('PreviewLoadingPanel inline stepper script (XSS regression)', () => {
     const scriptBody = extractStepperScript(panelMock.webview.html as string);
 
     const win: { __pwned?: boolean } = {};
-    const countEl = new FakeElement('div', win);
     const labelEl = new FakeElement('div', win);
     const stepperEl = new FakeElement('ol', win);
 
     const elementsById: Record<string, FakeElement> = {
-      'stage-count': countEl,
       'stage-label': labelEl,
       stepper: stepperEl
     };
@@ -120,7 +118,7 @@ describe('PreviewLoadingPanel inline stepper script (XSS regression)', () => {
 
     messageHandler?.({ data: { type: 'stage', index: 1, total: 1, label } });
 
-    return { win: fakeWindow, countEl, labelEl, stepperEl };
+    return { win: fakeWindow, labelEl, stepperEl };
   };
 
   it('renders a hostile label as inert TEXT and never executes its markup', () => {
@@ -129,20 +127,20 @@ describe('PreviewLoadingPanel inline stepper script (XSS regression)', () => {
     // The onerror handler must never have fired.
     expect(win.__pwned).toBeUndefined();
 
-    // The label is stored verbatim as textContent (the safe sink), not parsed.
-    expect(labelEl.textContent).toBe(HOSTILE_LABEL);
+    // The label is stored verbatim as textContent (the safe sink) with the
+    // "(N/M)" count composed around it — never parsed as markup.
+    expect(labelEl.textContent).toBe(HOSTILE_LABEL + ' (1/1)');
 
-    // The active step's label span holds the raw string as text, with no child
-    // <img> element materialised from it.
+    // The dot bar carries no label text and materialises no <img> from the
+    // hostile string — only inert <li>/<span> dots.
     const allElements: FakeElement[] = [];
     const collect = (el: FakeElement) => {
       allElements.push(el);
       el.children.forEach(collect);
     };
     collect(stepperEl);
-    const activeLabelSpan = allElements.find(el => el.textContent === HOSTILE_LABEL);
-    expect(activeLabelSpan).toBeDefined();
     expect(allElements.some(el => el.tagName === 'IMG')).toBe(false);
+    expect(allElements.some(el => el.textContent.includes('onerror'))).toBe(false);
   });
 
   it('does not assign the label through any innerHTML sink', () => {

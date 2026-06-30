@@ -54,7 +54,7 @@ describe('PreviewLoadingPanel', () => {
     expect(html).toContain(`<script nonce="${nonce}">`);
   });
 
-  it('inlines the brand SVG read from media/preview-loading.svg and the Stage N of M scaffold', () => {
+  it('inlines the brand SVG read from media/preview-loading.svg, the static title, and the dot-bar scaffold', () => {
     const panelMock = createPanelMock();
     (vscode.window.createWebviewPanel as jest.Mock).mockReturnValue(panelMock);
 
@@ -64,8 +64,9 @@ describe('PreviewLoadingPanel', () => {
     // Stable markers from the real SVG asset.
     expect(html).toContain('viewBox="0 0 300 192"');
     expect(html).toContain('paint0_linear_5831_120765');
-    // The "Stage N of M" scaffold + stepper container.
-    expect(html).toContain('id="stage-count"');
+    // The big static title, the dynamic message line, and the dot-bar container.
+    expect(html).toContain('Agentforce is creating your Preview');
+    expect(html).toContain('id="stage-label"');
     expect(html).toContain('id="stepper"');
   });
 
