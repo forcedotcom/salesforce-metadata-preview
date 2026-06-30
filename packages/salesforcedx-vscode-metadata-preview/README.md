@@ -36,8 +36,9 @@ Support comes from `@salesforce/metadata-preview-core` and currently includes:
 
 ### Loading panel lifecycle
 
-Running `sf.metadata.preview` opens a dedicated **"Agentforce Preview"** webview (`PreviewLoadingPanel`,
-`viewType: sf.metadata.preview.loading`) **before** the engine runs, and wires it into `VSCodeUIService` via
+Running `sf.metadata.preview` opens a dedicated **"Preview"** webview (`PreviewLoadingPanel`,
+`viewType: sf.metadata.preview.loading`, tab branded with the built-in `play` codicon) **before** the engine runs,
+and wires it into `VSCodeUIService` via
 `setPanel`. As the core pipeline reports stages, the panel renders a dynamic **"Stage N of M"** stepper (M varies:
 a warm org that skips deploy/perms shows fewer stages). The panel uses a strict CSP (`default-src 'none'` with a
 per-load `crypto` nonce) and only `var(--vscode-*)` colors (it re-renders on theme change), and inlines the

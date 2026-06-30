@@ -12,6 +12,7 @@ const PACKAGE_ROOT = join(__dirname, '..', '..');
 const createPanelMock = () => {
   let messageHandler: ((msg: unknown) => void) | undefined;
   return {
+    iconPath: undefined as vscode.IconPath | undefined,
     webview: {
       html: '',
       postMessage: jest.fn(async () => true),
@@ -45,10 +46,20 @@ describe('PreviewLoadingPanel', () => {
 
     expect(vscode.window.createWebviewPanel).toHaveBeenCalledWith(
       'sf.metadata.preview.loading',
-      'Agentforce Preview',
+      'Preview',
       vscode.ViewColumn.One,
       { enableScripts: true, localResourceRoots: [] }
     );
+  });
+
+  it('brands the editor tab with the built-in `play` codicon (a ThemeIcon, no shipped asset)', () => {
+    const panelMock = createPanelMock();
+    (vscode.window.createWebviewPanel as jest.Mock).mockReturnValue(panelMock);
+
+    PreviewLoadingPanel.create(createContext());
+
+    expect(panelMock.iconPath).toBeInstanceOf(vscode.ThemeIcon);
+    expect((panelMock.iconPath as vscode.ThemeIcon).id).toBe('play');
   });
 
   it('renders a strict CSP with default-src none and a nonce', () => {

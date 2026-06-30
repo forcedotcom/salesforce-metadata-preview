@@ -11,7 +11,7 @@ interface StageState {
 }
 
 /**
- * Controller for the "Agentforce Preview" loading webview. Opens immediately on
+ * Controller for the "Preview" loading webview. Opens immediately on
  * preview, renders a static title with a dynamic stage message ("{label} (N/M)")
  * and a horizontal dot-progress bar that advances as the core pipeline reports
  * stages, and disposes on success (hand-off to Simple Browser) or failure.
@@ -90,12 +90,14 @@ export class PreviewLoadingPanel {
    * `media/preview-loading.svg` under the extension install path.
    */
   static create(context: vscode.ExtensionContext): PreviewLoadingPanel {
-    const panel = vscode.window.createWebviewPanel(
-      'sf.metadata.preview.loading',
-      'Agentforce Preview',
-      vscode.ViewColumn.One,
-      { enableScripts: true, localResourceRoots: [] }
-    );
+    const panel = vscode.window.createWebviewPanel('sf.metadata.preview.loading', 'Preview', vscode.ViewColumn.One, {
+      enableScripts: true,
+      localResourceRoots: []
+    });
+    // Brand the editor tab with the built-in `play` codicon (the same glyph the
+    // "Preview" action button uses) instead of the generic webview icon. A
+    // ThemeIcon follows the user's theme, so it needs no shipped asset.
+    panel.iconPath = new vscode.ThemeIcon('play');
     const svgMarkup = readFileSync(join(context.extensionPath, 'media', 'preview-loading.svg'), 'utf8');
     return new PreviewLoadingPanel(panel, svgMarkup);
   }
@@ -164,7 +166,7 @@ export class PreviewLoadingPanel {
       content="default-src 'none'; style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}';"
     />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Agentforce Preview</title>
+    <title>Preview</title>
     <style nonce="${nonce}">
       body {
         margin: 0;

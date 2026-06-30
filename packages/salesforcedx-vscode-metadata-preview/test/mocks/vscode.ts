@@ -8,6 +8,10 @@ export const ViewColumn = {
   One: 1
 };
 
+export class ThemeIcon {
+  constructor(public readonly id: string) {}
+}
+
 export class RelativePattern {
   constructor(
     public readonly base: unknown,
