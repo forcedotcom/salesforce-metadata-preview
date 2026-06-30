@@ -264,6 +264,39 @@ describe('extension', () => {
     expect(setPanelMock).toHaveBeenCalledWith(undefined);
   });
 
+  it('disposes the panel exactly once and clears the ref even if the success hand-off throws', async () => {
+    const channel = { appendLine: jest.fn(), show: jest.fn(), dispose: jest.fn() };
+    (vscode.window.createOutputChannel as jest.Mock).mockReturnValue(channel);
+    (vscode.workspace as any).workspaceFolders = undefined;
+    (vscode.window as any).activeTextEditor = {
+      document: { uri: { fsPath: '/workspace/x.cls' } }
+    };
+
+    let registered: ((uri?: vscode.Uri) => Promise<void>) | undefined;
+    (vscode.commands.registerCommand as jest.Mock).mockImplementation((_: string, handler: any) => {
+      registered = handler;
+      return { dispose: jest.fn() };
+    });
+
+    previewMock.mockResolvedValue({ status: 'ok', frontdoorUrl: 'https://x/secur/frontdoor.jsp' });
+    // simpleBrowser.show rejects AFTER the success branch already disposed + nulled
+    // the panel. The defensive dispose in `finally` must not double-dispose, and
+    // setPanel(undefined) must still run — no infinite spinner can leak.
+    (vscode.commands.executeCommand as jest.Mock).mockImplementation((cmd: string) => {
+      if (cmd === 'simpleBrowser.show') {
+        return Promise.reject(new Error('handoff blew up'));
+      }
+      return Promise.resolve(undefined);
+    });
+
+    activate(createContext());
+
+    await expect(registered?.()).rejects.toThrow('handoff blew up');
+
+    expect(createdPanels[0].dispose).toHaveBeenCalledTimes(1);
+    expect(setPanelMock).toHaveBeenLastCalledWith(undefined);
+  });
+
   it('preview command shows error when no file is selected', async () => {
     const channel = { appendLine: jest.fn(), show: jest.fn(), dispose: jest.fn() };
     (vscode.window.createOutputChannel as jest.Mock).mockReturnValue(channel);

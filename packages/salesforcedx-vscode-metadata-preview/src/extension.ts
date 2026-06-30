@@ -74,17 +74,21 @@ export function activate(context: vscode.ExtensionContext): void {
         const result = await engine.preview({ filePath });
 
         if (result.status === 'ok') {
-          // Close the loading tab, then hand off to Simple Browser (today's
-          // mechanism) showing the preview org.
+          // Close the loading tab BEFORE handing off, so it's gone by the time
+          // Simple Browser (today's mechanism) opens the preview org. Null the
+          // ref so the defensive dispose in `finally` doesn't double-dispose.
           panel.dispose();
+          panel = undefined;
           await vscode.commands.executeCommand('simpleBrowser.show', result.frontdoorUrl);
-        } else {
-          // 'no-plugin'/'failed': dispose so the panel never hangs on a spinner;
-          // the existing IUIService toasts surface the message (rich in-panel
-          // error UX is a deferred follow-up).
-          panel.dispose();
         }
+        // 'no-plugin'/'failed' (and the success branch above) are handled by the
+        // unconditional dispose in `finally`; the existing IUIService toasts
+        // surface failure messages (rich in-panel error UX is a deferred follow-up).
       } finally {
+        // Defensive single dispose: guarantees the "no infinite spinner"
+        // invariant holds even if code between setPanel(panel) and the success
+        // branch throws. No-op once the ok branch has already disposed + cleared.
+        panel?.dispose();
         uiService.setPanel(undefined);
         isExecuting = false;
       }
