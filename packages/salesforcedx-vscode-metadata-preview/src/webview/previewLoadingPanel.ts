@@ -15,51 +15,27 @@ interface StageState {
 type PanelMode = 'loading' | 'error';
 
 /**
- * Controller for the "Preview" webview. Opens immediately on preview and renders
- * one of two layouts, switched by an internal `mode`:
- *  - `loading` (default): a static title with a dynamic stage message
- *    ("{label} (N/M)") and a horizontal dot-progress bar that advances as the
- *    core pipeline reports stages. Disposes on success (hand-off to Simple
- *    Browser).
- *  - `error` (via {@link showError}): the same panel swaps IN PLACE to a polished
- *    error state — an "unplugged" brand SVG, a friendly title mapped from the
- *    failure code, the verbatim server `reason`, a "Try Again" button (only when
- *    the failure is retryable), and a collapsible "Stack Trace" section (only
- *    when diagnostic `detail` exists). "Try Again" posts `{type:'retry'}`, which
- *    invokes a host-supplied callback; the panel itself owns no pipeline
- *    knowledge. The panel is deliberately NOT disposed on failure — the host
- *    keeps it open so the user can retry.
+ * Controller for the "Preview" webview. Renders one of two layouts, switched by
+ * an internal `mode`:
+ *  - `loading` (default): a dynamic stage message ("{label} (N/M)") + a
+ *    horizontal dot bar that advances as the pipeline reports stages; disposed
+ *    on success (hand-off to Simple Browser).
+ *  - `error` (via {@link showError}): the same panel swaps IN PLACE to an error
+ *    state — brand SVG, a friendly title mapped from the failure code, the
+ *    verbatim server `reason`, a retryable-only "Try Again", and a collapsible
+ *    stack trace when `detail` exists. "Try Again" posts `{type:'retry'}` to a
+ *    host callback; the panel owns no pipeline knowledge and is deliberately NOT
+ *    disposed on failure (the host keeps it open for retry).
  *
- * Both server-influenced strings (`message`, `detail`) reach the DOM ONLY via
- * `textContent`, never `innerHTML`, and the retry/collapse controls are wired
- * via `addEventListener`, never inline `on*` — so a hostile server string can
- * never execute (see {@link getErrorHTML}).
+ * Three invariants make this correct, each documented at its site:
+ *  - XSS: server strings reach the DOM only via `textContent` — {@link getErrorHTML}.
+ *  - CSP + theming: strict `default-src 'none'` + per-load nonce, inline SVG,
+ *    `var(--vscode-*)` colors — {@link getLoadingHTML}.
+ *  - Stage-delivery race: stages buffered until the webview's `ready` handshake,
+ *    then flushed in order — {@link pendingStages} / {@link onWebviewReady}.
  *
- * Security/theming invariants:
- *  - Strict CSP: `default-src 'none'` with a per-load `crypto.randomBytes` nonce
- *    gating `<style>`/`<script>`. The brand SVG is inlined into the document so
- *    no `img-src` relaxation is needed (it is self-contained — inline gradient
- *    and filter `<defs>`, no external refs).
- *  - Theme-agnostic: every color around the illustration uses `var(--vscode-*)`;
- *    the only hard-coded colors are the SVG's own brand gradient. On a theme
- *    change the HTML is regenerated with a fresh nonce (the current stage then
- *    replays via the readiness handshake described below).
- *
- * Delivery (no dropped stage): a webview can only receive `postMessage` once
- * its inline `<script>` has run and registered the `message` listener. On the
- * warm-org reuse path several stages are reported within milliseconds of
- * creating the panel — before that listener exists — so a naive post is lost.
- * To close this race the webview posts a `{type:'ready'}` handshake the moment
- * its listener is live; the host buffers EVERY stage reported before then (in
- * order) and flushes them all on `ready`. A single-slot buffer would coalesce
- * those into only the last stage, silently dropping earlier ones — so a queue
- * is used instead. A fresh render (theme change) resets readiness, and the
- * reloaded script re-announces, replaying the current stage.
- *
- * Note: this guarantees every stage is DELIVERED, not that each is on screen
- * long enough to perceive. On a fast warm-reuse path stages still arrive
- * back-to-back; making transient stages legible (a per-stage dwell) is a
- * separate product decision, intentionally out of scope here.
+ * (Delivery guarantees every stage is DELIVERED, not that each stays on screen
+ * long enough to perceive — a per-stage dwell is a separate product decision.)
  */
 export class PreviewLoadingPanel {
   private readonly panel: vscode.WebviewPanel;
@@ -196,7 +172,6 @@ export class PreviewLoadingPanel {
   }
 
   private postStage(stage: StageState): void {
-    // Record the last delivered stage so a theme re-render can replay it.
     this.currentStage = stage;
     void this.panel.webview.postMessage({ type: 'stage', index: stage.index, total: stage.total, label: stage.label });
   }
@@ -229,11 +204,7 @@ export class PreviewLoadingPanel {
     this.panel.webview.html = this.getHTML(nonce);
   }
 
-  /**
-   * Build the document for the current `mode`. Both layouts share the same strict
-   * CSP (`default-src 'none'` + per-load `nonce`), inline their SVG (no `img-src`),
-   * and use only `var(--vscode-*)` colors so they track Light/Dark/High-Contrast.
-   */
+  /** Build the document for the current `mode`. */
   getHTML(nonce: string): string {
     return this.mode === 'error' ? this.getErrorHTML(nonce) : this.getLoadingHTML(nonce);
   }
@@ -387,8 +358,8 @@ export class PreviewLoadingPanel {
   }
 
   /**
-   * Build the error document. Same strict CSP + per-load `nonce` as the loading
-   * layout, and the error SVG is inlined (no `img-src`).
+   * Build the error document (same CSP / nonce / inline-SVG contract as
+   * {@link getLoadingHTML}).
    *
    * XSS invariant: the server-influenced strings (`message`, `detail`) — and the
    * `title` — are NOT interpolated into this HTML. The DOM shape is fixed here;
@@ -399,8 +370,7 @@ export class PreviewLoadingPanel {
    *
    * Theme deviation (deliberate): the Figma crimson title maps to
    * `var(--vscode-errorForeground)` (not a hard-coded hex) so it reads in
-   * Light/Dark/High-Contrast; the only hard-coded colors are the SVG's own brand
-   * gradient, same rule as the loading layout.
+   * Light/Dark/High-Contrast.
    */
   private getErrorHTML(nonce: string): string {
     return `<!DOCTYPE html>

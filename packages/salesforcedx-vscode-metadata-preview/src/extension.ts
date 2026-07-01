@@ -108,14 +108,11 @@ export function activate(context: vscode.ExtensionContext): void {
             return;
           }
           if (result.status === 'failed') {
-            // Rich in-panel error state: keep the panel open (do NOT dispose) and
-            // swap it in place, wiring the retry callback.
             retained = true;
             panel.showError(mapErrorView(result), onRetry);
             return;
           }
-          // 'no-plugin': the engine surfaced the message via a toast; dispose so
-          // the panel doesn't hang.
+          // 'no-plugin' falls through: the engine already toasted; dispose.
           closePanel();
         };
 
