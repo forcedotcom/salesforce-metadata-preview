@@ -195,7 +195,9 @@ export class PreviewLoadingPanel {
         text-align: center;
       }
       /* Horizontal dot-progress bar: one dot per stage joined by a connector
-         line. Completed + active dots are filled; pending dots are muted. */
+         line. Completed + active steps render as a hollow ring (blue outer,
+         background-colored inner, per the Figma); pending steps stay small
+         muted solid dots. */
       .stepper {
         list-style: none;
         margin: 0;
@@ -212,19 +214,24 @@ export class PreviewLoadingPanel {
         width: 10px;
         height: 10px;
         border-radius: 50%;
+        /* border-box so the ring's border stays inside the declared width
+           rather than inflating the dot. */
+        box-sizing: border-box;
         background-color: var(--vscode-descriptionForeground);
         opacity: 0.4;
         flex: 0 0 auto;
         transition: all 0.2s ease;
       }
+      /* Ring: a background-colored center inside a blue outer border. Tracks the
+         theme — the "white" center is the editor background, so it reads as a
+         hollow ring in light and dark alike. */
       .stepper li.done .dot,
-      .stepper li.active .dot {
-        background-color: var(--vscode-button-background);
-        opacity: 1;
-      }
       .stepper li.active .dot {
         width: 14px;
         height: 14px;
+        background-color: var(--vscode-editor-background);
+        border: 3px solid var(--vscode-button-background);
+        opacity: 1;
       }
       /* Connector segment trailing each dot except the last. Filled up to and
          including the active dot to read as "progress so far". */
