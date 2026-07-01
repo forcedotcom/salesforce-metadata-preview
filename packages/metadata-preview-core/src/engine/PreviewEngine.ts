@@ -16,18 +16,33 @@ import { OrgUtilsImpl } from '../runtime/utils/orgUtilsImpl';
  * retry) without parsing `reason`. For a generic error, only `reason` is set
  * (treat as a generic failure). `fallbackReason` is used when no error object
  * is available (e.g. a step failed without capturing a throwable).
+ *
+ * `detail` is populated ONLY in the typed-error branch and ONLY when that typed
+ * error carried an `Error` `cause` — it lifts the cause's `stack` (falling back
+ * to its `message`) as a diagnostic chain a host can show in a collapsible box.
+ * A typed error without a cause, and every generic error, leave `detail`
+ * undefined: we deliberately do NOT expose the top-level error's own JS stack
+ * (a construction-site stack is developer noise and needlessly widens the
+ * surface a hostile server string could ride in on).
  */
 const toFailedResult = (
   error: unknown,
   fallbackReason = 'Preview failed'
 ): Extract<PreviewResult, { status: 'failed' }> => {
   if (isPreviewOrgError(error)) {
+    // `cause` is stored as a property on the base class (the ES2022 `Error`
+    // `cause` option is unavailable under the es2020 lib target), so it isn't on
+    // the `Error` type here — read it through a cast. Only lift a diagnostic
+    // chain when the cause is a real `Error` (its stack, else its message).
+    const cause = (error as Error & { cause?: unknown }).cause;
+    const detail = cause instanceof Error ? (cause.stack ?? cause.message) : undefined;
     return {
       status: 'failed',
       reason: error.message,
       code: error.code,
       retryable: error.retryable,
-      errorCode: error.errorCode
+      errorCode: error.errorCode,
+      detail
     };
   }
   const reason = error instanceof Error ? error.message : error !== undefined ? String(error) : fallbackReason;

@@ -28,18 +28,39 @@ const extractStepperScript = (html: string): string => {
  * "executes" the embedded onerror by setting window.__pwned, and elements with
  * an <img> tag would be materialised — both of which the assertions catch.
  */
+class FakeClassList {
+  private readonly classes: Set<string>;
+  constructor(initial: string) {
+    this.classes = new Set(initial.split(/\s+/).filter(Boolean));
+  }
+  add(name: string): void {
+    this.classes.add(name);
+  }
+  remove(name: string): void {
+    this.classes.delete(name);
+  }
+  contains(name: string): boolean {
+    return this.classes.has(name);
+  }
+}
+
 class FakeElement {
   tagName: string;
   className = '';
   children: FakeElement[] = [];
+  readonly classList: FakeClassList;
+  private readonly listeners: Record<string, Array<() => void>> = {};
   private _textContent = '';
   private _innerHTML = '';
 
   constructor(
     tagName: string,
-    private readonly win: { __pwned?: boolean }
+    private readonly win: { __pwned?: boolean },
+    initialClass = ''
   ) {
     this.tagName = tagName.toUpperCase();
+    this.className = initialClass;
+    this.classList = new FakeClassList(initialClass);
   }
 
   set textContent(value: string) {
@@ -62,6 +83,18 @@ class FakeElement {
   }
   get innerHTML(): string {
     return this._innerHTML;
+  }
+
+  addEventListener(type: string, handler: () => void): void {
+    if (!this.listeners[type]) {
+      this.listeners[type] = [];
+    }
+    this.listeners[type].push(handler);
+  }
+
+  /** Test helper: fire a registered listener (e.g. the retry button's click). */
+  dispatch(type: string): void {
+    (this.listeners[type] ?? []).forEach(h => h());
   }
 
   appendChild(child: FakeElement): FakeElement {
@@ -122,7 +155,6 @@ describe('PreviewLoadingPanel inline stepper script (XSS regression)', () => {
 
     // Run the shipped script with window/document/acquireVsCodeApi bound to the
     // fake DOM.
-    // eslint-disable-next-line no-new-func
     new Function('window', 'document', 'acquireVsCodeApi', scriptBody)(fakeWindow, fakeDocument, acquireVsCodeApi);
 
     // Snapshot what was posted at clean load — before any stage message is
@@ -175,6 +207,133 @@ describe('PreviewLoadingPanel inline stepper script (XSS regression)', () => {
     // message handler — that would still pass a "posted eventually" check while
     // silently regressing the race fix.
     const { postedOnLoad } = runScriptWithLabel('any');
+    expect(postedOnLoad).toContainEqual({ type: 'ready' });
+  });
+});
+
+describe('PreviewLoadingPanel inline error script (XSS regression)', () => {
+  beforeEach(() => {
+    jest.clearAllMocks();
+    (vscode.window.onDidChangeActiveColorTheme as jest.Mock).mockReturnValue({ dispose: jest.fn() });
+  });
+
+  const HOSTILE = '<img src=x onerror="window.__pwned=1">';
+
+  /**
+   * Boot the REAL shipped error inline script (extracted from the panel's own
+   * generated error HTML) against a fake DOM, then dispatch an `{type:'error'}`
+   * payload. Returns the harness so tests can inspect the DOM + the posts.
+   */
+  const runErrorScript = (payload: { title: string; message: string; showRetry: boolean; detail?: string }) => {
+    const panelMock = {
+      webview: { html: '', postMessage: jest.fn(), onDidReceiveMessage: jest.fn(() => ({ dispose: jest.fn() })) },
+      dispose: jest.fn()
+    };
+    (vscode.window.createWebviewPanel as jest.Mock).mockReturnValue(panelMock);
+    const panel = PreviewLoadingPanel.create({ extensionPath: PACKAGE_ROOT } as unknown as vscode.ExtensionContext);
+    // Flip to the error layout so the shipped error HTML (and its script) is what
+    // we boot — not a copy.
+    panel.showError(
+      { title: payload.title, message: payload.message, showRetry: payload.showRetry, detail: payload.detail },
+      jest.fn()
+    );
+
+    const scriptBody = extractStepperScript(panelMock.webview.html as string);
+
+    const win: { __pwned?: boolean } = {};
+    const titleEl = new FakeElement('h1', win);
+    const messageEl = new FakeElement('p', win);
+    const retryEl = new FakeElement('button', win, 'retry hidden');
+    const stacktraceEl = new FakeElement('details', win, 'stacktrace hidden');
+    const detailEl = new FakeElement('pre', win);
+
+    const elementsById: Record<string, FakeElement> = {
+      'error-title': titleEl,
+      'error-message': messageEl,
+      'error-retry': retryEl,
+      'error-stacktrace': stacktraceEl,
+      'error-detail': detailEl
+    };
+
+    let messageHandler: ((event: { data: unknown }) => void) | undefined;
+    const fakeWindow = {
+      ...win,
+      addEventListener: (type: string, handler: (event: { data: unknown }) => void) => {
+        if (type === 'message') {
+          messageHandler = handler;
+        }
+      }
+    };
+    const fakeDocument = {
+      getElementById: (id: string) => elementsById[id],
+      createElement: (tag: string) => new FakeElement(tag, win)
+    };
+
+    const posted: unknown[] = [];
+    const acquireVsCodeApi = () => ({ postMessage: (msg: unknown) => posted.push(msg) });
+
+    new Function('window', 'document', 'acquireVsCodeApi', scriptBody)(fakeWindow, fakeDocument, acquireVsCodeApi);
+
+    const postedOnLoad = [...posted];
+    messageHandler?.({ data: { type: 'error', ...payload } });
+
+    return { win: fakeWindow, titleEl, messageEl, retryEl, stacktraceEl, detailEl, posted, postedOnLoad };
+  };
+
+  it('renders a hostile message AND hostile detail as inert TEXT and never executes their markup', () => {
+    const { win, messageEl, detailEl } = runErrorScript({
+      title: 'Failed to load Preview.',
+      message: HOSTILE,
+      showRetry: true,
+      detail: HOSTILE
+    });
+
+    // Neither the message nor the detail onerror handler ever fired.
+    expect(win.__pwned).toBeUndefined();
+
+    // Both server strings land verbatim in the safe textContent sink.
+    expect(messageEl.textContent).toBe(HOSTILE);
+    expect(detailEl.textContent).toBe(HOSTILE);
+  });
+
+  it('materialises no <img> and routes no server string through an innerHTML sink', () => {
+    const { titleEl, messageEl, detailEl, stacktraceEl, retryEl } = runErrorScript({
+      title: 'Failed to load Preview.',
+      message: HOSTILE,
+      showRetry: true,
+      detail: HOSTILE
+    });
+
+    // No element carries the hostile string through innerHTML (it is only ever
+    // written via textContent). All innerHTML sinks stay empty.
+    for (const el of [titleEl, messageEl, detailEl, stacktraceEl, retryEl]) {
+      expect(el.innerHTML).toBe('');
+    }
+    // No <img> was ever created from the payload.
+    const created = [titleEl, messageEl, detailEl, stacktraceEl, retryEl];
+    expect(created.some(el => el.tagName === 'IMG')).toBe(false);
+  });
+
+  it('un-hides the Retry button only when showRetry is true, and the stack-trace only when detail is present', () => {
+    const shown = runErrorScript({ title: 't', message: 'm', showRetry: true, detail: 'Error: boom' });
+    expect(shown.retryEl.classList.contains('hidden')).toBe(false);
+    expect(shown.stacktraceEl.classList.contains('hidden')).toBe(false);
+
+    const hidden = runErrorScript({ title: 't', message: 'm', showRetry: false });
+    expect(hidden.retryEl.classList.contains('hidden')).toBe(true);
+    expect(hidden.stacktraceEl.classList.contains('hidden')).toBe(true);
+    // With no detail, the <pre> stays empty (no server string leaked in).
+    expect(hidden.detailEl.textContent).toBe('');
+  });
+
+  it('posts {type:"retry"} when the Retry button is clicked (wired via addEventListener, no inline on*)', () => {
+    const { retryEl, posted } = runErrorScript({ title: 't', message: 'm', showRetry: true });
+    retryEl.dispatch('click');
+    expect(posted).toContainEqual({ type: 'retry' });
+  });
+
+  it('posts a {type:"ready"} handshake on load so the host re-posts the error payload', () => {
+    const { postedOnLoad } = runErrorScript({ title: 't', message: 'm', showRetry: false });
     expect(postedOnLoad).toContainEqual({ type: 'ready' });
   });
 });

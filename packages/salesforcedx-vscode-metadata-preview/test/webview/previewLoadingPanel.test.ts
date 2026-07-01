@@ -1,6 +1,7 @@
 import { join } from 'node:path';
 import * as vscode from 'vscode';
 import { PreviewLoadingPanel } from '../../src/webview/previewLoadingPanel';
+import { ErrorView } from '../../src/webview/previewErrorView';
 
 // The package root holds media/preview-loading.svg; stub extensionPath to it so
 // the panel's runtime readFileSync resolves the real asset.
@@ -22,7 +23,10 @@ const createPanelMock = () => {
       })
     },
     dispose: jest.fn(),
-    fireReady: () => messageHandler?.({ type: 'ready' })
+    fireReady: () => messageHandler?.({ type: 'ready' }),
+    // Simulate an arbitrary inbound webview message (e.g. {type:'retry'} or a
+    // bogus one) reaching the panel's single onDidReceiveMessage handler.
+    fireMessage: (msg: unknown) => messageHandler?.(msg)
   };
 };
 
@@ -268,5 +272,152 @@ describe('PreviewLoadingPanel', () => {
     expect(nonceA).toBeTruthy();
     expect(nonceB).toBeTruthy();
     expect(nonceA).not.toBe(nonceB);
+  });
+
+  describe('showError (error render mode)', () => {
+    const view = (overrides: Partial<ErrorView> = {}): ErrorView => ({
+      title: 'Server Time-out! Failed to load Preview Org.',
+      message: 'Preview is temporarily unavailable',
+      showRetry: false,
+      ...overrides
+    });
+
+    it('swaps the panel to the error layout: error SVG, mapped title, and reason body', () => {
+      const panelMock = createPanelMock();
+      (vscode.window.createWebviewPanel as jest.Mock).mockReturnValue(panelMock);
+
+      const panel = PreviewLoadingPanel.create(createContext());
+      panel.showError(view(), jest.fn());
+
+      const html = panelMock.webview.html as string;
+      // Stable marker from the real error SVG asset (distinct from the loading SVG).
+      expect(html).toContain('paint0_linear_5931_132117');
+      // The layout scaffold carries the title/message/detail element ids; the
+      // actual strings arrive via the posted payload (textContent), not the HTML.
+      expect(html).toContain('id="error-title"');
+      expect(html).toContain('id="error-message"');
+      expect(html).toContain('id="error-detail"');
+      // The loading stepper scaffold is gone.
+      expect(html).not.toContain('id="stepper"');
+    });
+
+    it('keeps the strict CSP and mints a fresh nonce for the error layout', () => {
+      const panelMock = createPanelMock();
+      (vscode.window.createWebviewPanel as jest.Mock).mockReturnValue(panelMock);
+
+      const panel = PreviewLoadingPanel.create(createContext());
+      const loadingNonce = (panelMock.webview.html as string).match(/script-src 'nonce-([^']+)'/)?.[1];
+
+      panel.showError(view(), jest.fn());
+      const html = panelMock.webview.html as string;
+      expect(html).toContain("default-src 'none'");
+      const errorNonce = html.match(/script-src 'nonce-([^']+)'/)?.[1];
+      expect(errorNonce).toBeTruthy();
+      expect(errorNonce).not.toBe(loadingNonce);
+      expect(html).toContain(`<style nonce="${errorNonce}">`);
+      expect(html).toContain(`<script nonce="${errorNonce}">`);
+    });
+
+    it('maps the Figma crimson title to the theme token (var(--vscode-errorForeground))', () => {
+      const panelMock = createPanelMock();
+      (vscode.window.createWebviewPanel as jest.Mock).mockReturnValue(panelMock);
+
+      const panel = PreviewLoadingPanel.create(createContext());
+      panel.showError(view(), jest.fn());
+
+      expect(panelMock.webview.html as string).toContain('var(--vscode-errorForeground)');
+    });
+
+    it('posts the full error payload on the ready handshake in error mode', () => {
+      const panelMock = createPanelMock();
+      (vscode.window.createWebviewPanel as jest.Mock).mockReturnValue(panelMock);
+
+      const panel = PreviewLoadingPanel.create(createContext());
+      panel.showError(view({ showRetry: true, detail: 'Error: boom' }), jest.fn());
+      panelMock.fireReady();
+
+      expect(panelMock.webview.postMessage).toHaveBeenCalledWith({
+        type: 'error',
+        title: 'Server Time-out! Failed to load Preview Org.',
+        message: 'Preview is temporarily unavailable',
+        showRetry: true,
+        detail: 'Error: boom'
+      });
+    });
+
+    it('renders a Retry button and stack-trace section in the DOM scaffold regardless of flags (visibility is toggled by the script)', () => {
+      const panelMock = createPanelMock();
+      (vscode.window.createWebviewPanel as jest.Mock).mockReturnValue(panelMock);
+
+      const panel = PreviewLoadingPanel.create(createContext());
+      // Both controls exist in markup and default to the `hidden` class; the
+      // inline script un-hides them from the payload (asserted in the script test).
+      panel.showError(view({ showRetry: false }), jest.fn());
+      const html = panelMock.webview.html as string;
+      expect(html).toContain('id="error-retry"');
+      expect(html).toContain('class="retry hidden"');
+      expect(html).toContain('id="error-stacktrace"');
+      expect(html).toContain('class="stacktrace hidden"');
+    });
+
+    it('invokes the onRetry callback on a {type:"retry"} message but NOT on an unknown message', () => {
+      const panelMock = createPanelMock();
+      (vscode.window.createWebviewPanel as jest.Mock).mockReturnValue(panelMock);
+
+      const onRetry = jest.fn();
+      const panel = PreviewLoadingPanel.create(createContext());
+      panel.showError(view(), onRetry);
+
+      panelMock.fireMessage({ type: 'bogus' });
+      expect(onRetry).not.toHaveBeenCalled();
+
+      panelMock.fireMessage({ type: 'retry' });
+      expect(onRetry).toHaveBeenCalledTimes(1);
+    });
+
+    it('ignores a {type:"retry"} message while still in loading mode (whitelist guard)', () => {
+      const panelMock = createPanelMock();
+      (vscode.window.createWebviewPanel as jest.Mock).mockReturnValue(panelMock);
+
+      const panel = PreviewLoadingPanel.create(createContext());
+      // No showError yet — the panel is in loading mode. A stray retry must be a
+      // no-op (there is no callback and mode !== 'error').
+      panel.updateStage(1, 1, 'x');
+      // Registering an onRetry only happens via showError; fire retry before that.
+      expect(() => panelMock.fireMessage({ type: 'retry' })).not.toThrow();
+    });
+
+    it('error view survives a theme re-render: fresh nonce, error HTML re-emitted, payload re-posted on re-announced ready', () => {
+      const panelMock = createPanelMock();
+      (vscode.window.createWebviewPanel as jest.Mock).mockReturnValue(panelMock);
+
+      const panel = PreviewLoadingPanel.create(createContext());
+      panel.showError(view({ detail: 'Error: boom' }), jest.fn());
+      const firstNonce = (panelMock.webview.html as string).match(/script-src 'nonce-([^']+)'/)?.[1];
+      panelMock.fireReady();
+      (panelMock.webview.postMessage as jest.Mock).mockClear();
+
+      // Fire the theme handler: the error HTML re-renders with a fresh nonce and
+      // readiness resets — nothing is posted until the reloaded script announces.
+      themeHandlers.forEach(h => h());
+      const secondHtml = panelMock.webview.html as string;
+      const secondNonce = secondHtml.match(/script-src 'nonce-([^']+)'/)?.[1];
+      expect(secondNonce).toBeTruthy();
+      expect(secondNonce).not.toBe(firstNonce);
+      // Still the error layout (not loading).
+      expect(secondHtml).toContain('id="error-title"');
+      expect(secondHtml).not.toContain('id="stepper"');
+      expect(panelMock.webview.postMessage).not.toHaveBeenCalled();
+
+      // The reloaded error script re-announces; the error payload is re-posted.
+      panelMock.fireReady();
+      expect(panelMock.webview.postMessage).toHaveBeenCalledWith({
+        type: 'error',
+        title: 'Server Time-out! Failed to load Preview Org.',
+        message: 'Preview is temporarily unavailable',
+        showRetry: false,
+        detail: 'Error: boom'
+      });
+    });
   });
 });

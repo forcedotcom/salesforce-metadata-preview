@@ -43,10 +43,11 @@ jest.mock('../src/adapters/vscodeUIService', () => ({
 }));
 
 // Mock the loading panel so activate() doesn't read the SVG / touch vscode
-// webview APIs; each create() yields a fresh disposable stub.
-const createdPanels: Array<{ dispose: jest.Mock }> = [];
+// webview APIs; each create() yields a fresh disposable stub with the
+// error-render surface (`showError`) the failed path now drives.
+const createdPanels: Array<{ dispose: jest.Mock; updateStage: jest.Mock; showError: jest.Mock }> = [];
 const panelCreateMock = jest.fn(() => {
-  const panel = { dispose: jest.fn(), updateStage: jest.fn() };
+  const panel = { dispose: jest.fn(), updateStage: jest.fn(), showError: jest.fn() };
   createdPanels.push(panel);
   return panel;
 });
@@ -210,7 +211,7 @@ describe('extension', () => {
     expect(vscode.commands.executeCommand).not.toHaveBeenCalledWith('simpleBrowser.show', expect.anything());
   });
 
-  it('preview command does not open simpleBrowser when engine returns failed', async () => {
+  it('preview command swaps the panel to the error state (not dispose) when engine returns failed', async () => {
     const channel = { appendLine: jest.fn(), show: jest.fn(), dispose: jest.fn() };
     (vscode.window.createOutputChannel as jest.Mock).mockReturnValue(channel);
     (vscode.workspace as any).workspaceFolders = undefined;
@@ -224,15 +225,237 @@ describe('extension', () => {
       return { dispose: jest.fn() };
     });
 
-    previewMock.mockResolvedValue({ status: 'failed', reason: 'org-setup-failed' });
+    previewMock.mockResolvedValue({
+      status: 'failed',
+      reason: 'Preview is temporarily unavailable',
+      code: 'PREVIEW_ORG_TEMPORARILY_UNAVAILABLE',
+      retryable: true
+    });
 
     activate(createContext());
     await registered?.();
 
     expect(previewMock).toHaveBeenCalledWith({ filePath: '/workspace/x.cls' });
-    // The panel disposes on failure (toasts handle messaging; no infinite spinner).
-    expect(createdPanels[0].dispose).toHaveBeenCalledTimes(1);
+    // The panel is NOT disposed on failure — it swaps in place to the error state.
+    expect(createdPanels[0].dispose).not.toHaveBeenCalled();
+    expect(createdPanels[0].showError).toHaveBeenCalledTimes(1);
+    // showError receives the mapped view (title from code, verbatim reason,
+    // retry flag) and a retry callback.
+    const [view, onRetry] = createdPanels[0].showError.mock.calls[0];
+    expect(view).toEqual({
+      title: 'Server Time-out! Failed to load Preview Org.',
+      message: 'Preview is temporarily unavailable',
+      showRetry: true,
+      detail: undefined
+    });
+    expect(typeof onRetry).toBe('function');
+    // No hand-off to Simple Browser on failure.
     expect(vscode.commands.executeCommand).not.toHaveBeenCalledWith('simpleBrowser.show', expect.anything());
+  });
+
+  it('resets isExecuting after a failed preview so a subsequent invocation proceeds', async () => {
+    const channel = { appendLine: jest.fn(), show: jest.fn(), dispose: jest.fn() };
+    (vscode.window.createOutputChannel as jest.Mock).mockReturnValue(channel);
+    (vscode.workspace as any).workspaceFolders = undefined;
+    (vscode.window as any).activeTextEditor = {
+      document: { uri: { fsPath: '/workspace/x.cls' } }
+    };
+
+    let registered: ((uri?: vscode.Uri) => Promise<void>) | undefined;
+    (vscode.commands.registerCommand as jest.Mock).mockImplementation((_: string, handler: any) => {
+      registered = handler;
+      return { dispose: jest.fn() };
+    });
+
+    previewMock.mockResolvedValue({ status: 'failed', reason: 'boom' });
+
+    activate(createContext());
+    // First invocation fails and keeps the panel open — but must not wedge the
+    // command: the second invocation runs the pipeline again (not the "already
+    // in progress" early-return).
+    await registered?.();
+    await registered?.();
+
+    expect(previewMock).toHaveBeenCalledTimes(2);
+    expect(vscode.window.showInformationMessage).not.toHaveBeenCalledWith('Preview is already in progress');
+    // The prior error panel is disposed when the fresh invocation clears the UI
+    // service ref and opens a new panel.
+    expect(createdPanels[0].dispose).toHaveBeenCalled();
+  });
+
+  it('retry callback re-runs the preview: on ok it disposes the panel and opens Simple Browser', async () => {
+    const channel = { appendLine: jest.fn(), show: jest.fn(), dispose: jest.fn() };
+    (vscode.window.createOutputChannel as jest.Mock).mockReturnValue(channel);
+    (vscode.workspace as any).workspaceFolders = undefined;
+    (vscode.window as any).activeTextEditor = {
+      document: { uri: { fsPath: '/workspace/x.cls' } }
+    };
+
+    let registered: ((uri?: vscode.Uri) => Promise<void>) | undefined;
+    (vscode.commands.registerCommand as jest.Mock).mockImplementation((_: string, handler: any) => {
+      registered = handler;
+      return { dispose: jest.fn() };
+    });
+
+    previewMock.mockResolvedValueOnce({ status: 'failed', reason: 'boom', retryable: true });
+
+    activate(createContext());
+    await registered?.();
+
+    // Grab the retry callback handed to the (retained) error panel.
+    const onRetry = createdPanels[0].showError.mock.calls[0][1] as () => void;
+
+    // The retry succeeds this time.
+    previewMock.mockResolvedValueOnce({ status: 'ok', frontdoorUrl: 'https://x/secur/frontdoor.jsp' });
+    onRetry();
+    // Let the async retry body settle.
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(previewMock).toHaveBeenCalledTimes(2);
+    expect(previewMock).toHaveBeenLastCalledWith({ filePath: '/workspace/x.cls' });
+    // On retry success the SAME panel disposes and Simple Browser opens.
+    expect(createdPanels[0].dispose).toHaveBeenCalledTimes(1);
+    expect(vscode.commands.executeCommand).toHaveBeenCalledWith('simpleBrowser.show', 'https://x/secur/frontdoor.jsp');
+    // No second panel was created — retry reuses the existing one.
+    expect(panelCreateMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('retry that succeeds but whose Simple Browser hand-off rejects surfaces the failure and does not wedge', async () => {
+    const channel = { appendLine: jest.fn(), show: jest.fn(), dispose: jest.fn() };
+    (vscode.window.createOutputChannel as jest.Mock).mockReturnValue(channel);
+    (vscode.workspace as any).workspaceFolders = undefined;
+    (vscode.window as any).activeTextEditor = {
+      document: { uri: { fsPath: '/workspace/x.cls' } }
+    };
+
+    let registered: ((uri?: vscode.Uri) => Promise<void>) | undefined;
+    (vscode.commands.registerCommand as jest.Mock).mockImplementation((_: string, handler: any) => {
+      registered = handler;
+      return { dispose: jest.fn() };
+    });
+
+    previewMock.mockResolvedValueOnce({ status: 'failed', reason: 'boom', retryable: true });
+
+    activate(createContext());
+    await registered?.();
+
+    const onRetry = createdPanels[0].showError.mock.calls[0][1] as () => void;
+
+    // The retry pipeline succeeds, but opening Simple Browser rejects AFTER the
+    // panel was disposed. Because onRetry runs in a void IIFE, this rejection
+    // would float unobserved without the catch: the panel is gone and the user
+    // would get nothing. Assert it is logged + toasted, and isExecuting resets.
+    previewMock.mockResolvedValueOnce({ status: 'ok', frontdoorUrl: 'https://x/secur/frontdoor.jsp' });
+    (vscode.commands.executeCommand as jest.Mock).mockImplementation((cmd: string) => {
+      if (cmd === 'simpleBrowser.show') {
+        return Promise.reject(new Error('handoff blew up'));
+      }
+      return Promise.resolve(undefined);
+    });
+
+    onRetry();
+    // Deterministically flush the void-invoked retry body (preview →
+    // handleResult → rejecting hand-off → catch → finally) rather than counting
+    // microtask hops, which is brittle to an added await in the chain.
+    await new Promise(resolve => setTimeout(resolve, 0));
+
+    // The failure was surfaced, not swallowed.
+    expect(channel.appendLine).toHaveBeenCalledWith(expect.stringContaining('handoff blew up'));
+    expect(vscode.window.showErrorMessage).toHaveBeenCalledWith('Preview could not be opened. Please try again.');
+    // The panel was still disposed by the ok branch before the hand-off threw.
+    expect(createdPanels[0].dispose).toHaveBeenCalledTimes(1);
+
+    // isExecuting must have reset (the toast is fire-and-forget, not awaited, so
+    // it can't hold the flag): a fresh command invocation proceeds rather than
+    // hitting the "already in progress" early-return.
+    (vscode.window.showInformationMessage as jest.Mock).mockClear();
+    previewMock.mockResolvedValueOnce({ status: 'no-plugin' });
+    await registered?.();
+    expect(vscode.window.showInformationMessage).not.toHaveBeenCalledWith('Preview is already in progress');
+  });
+
+  it('retry callback on a repeated failure re-shows the error on the SAME panel (no new panel)', async () => {
+    const channel = { appendLine: jest.fn(), show: jest.fn(), dispose: jest.fn() };
+    (vscode.window.createOutputChannel as jest.Mock).mockReturnValue(channel);
+    (vscode.workspace as any).workspaceFolders = undefined;
+    (vscode.window as any).activeTextEditor = {
+      document: { uri: { fsPath: '/workspace/x.cls' } }
+    };
+
+    let registered: ((uri?: vscode.Uri) => Promise<void>) | undefined;
+    (vscode.commands.registerCommand as jest.Mock).mockImplementation((_: string, handler: any) => {
+      registered = handler;
+      return { dispose: jest.fn() };
+    });
+
+    previewMock.mockResolvedValueOnce({ status: 'failed', reason: 'boom', retryable: true });
+
+    activate(createContext());
+    await registered?.();
+
+    const onRetry = createdPanels[0].showError.mock.calls[0][1] as () => void;
+
+    previewMock.mockResolvedValueOnce({ status: 'failed', reason: 'still boom', retryable: true });
+    onRetry();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(previewMock).toHaveBeenCalledTimes(2);
+    // The panel is re-shown (second showError) on the SAME panel; never disposed.
+    expect(createdPanels[0].showError).toHaveBeenCalledTimes(2);
+    expect(createdPanels[0].dispose).not.toHaveBeenCalled();
+    expect(panelCreateMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('retry callback is a no-op while a preview is already executing (reentrancy guard)', async () => {
+    const channel = { appendLine: jest.fn(), show: jest.fn(), dispose: jest.fn() };
+    (vscode.window.createOutputChannel as jest.Mock).mockReturnValue(channel);
+    (vscode.workspace as any).workspaceFolders = undefined;
+    (vscode.window as any).activeTextEditor = {
+      document: { uri: { fsPath: '/workspace/x.cls' } }
+    };
+
+    let registered: ((uri?: vscode.Uri) => Promise<void>) | undefined;
+    (vscode.commands.registerCommand as jest.Mock).mockImplementation((_: string, handler: any) => {
+      registered = handler;
+      return { dispose: jest.fn() };
+    });
+
+    // Hold the FIRST preview open so isExecuting is still true when we fire retry.
+    let resolveFirst: ((value: unknown) => void) | undefined;
+    previewMock.mockImplementationOnce(() => new Promise(res => (resolveFirst = res)));
+    // Capture the onRetry the command wires BEFORE the pipeline resolves.
+    let capturedRetry: (() => void) | undefined;
+    createdPanels.length = 0;
+    panelCreateMock.mockImplementationOnce(() => {
+      const panel = { dispose: jest.fn(), updateStage: jest.fn(), showError: jest.fn() };
+      createdPanels.push(panel);
+      return panel;
+    });
+
+    activate(createContext());
+    const inflight = registered?.();
+    await Promise.resolve();
+
+    // The command is mid-flight (isExecuting true). We can't get onRetry from the
+    // panel yet (showError only fires on failure), so exercise the guard directly
+    // by firing a second command invocation — it must early-return.
+    await registered?.();
+    expect(vscode.window.showInformationMessage).toHaveBeenCalledWith('Preview is already in progress');
+    // The second invocation did NOT start a second pipeline run.
+    expect(previewMock).toHaveBeenCalledTimes(1);
+
+    // Let the first invocation finish so the test doesn't leak a pending promise.
+    resolveFirst?.({ status: 'failed', reason: 'boom', retryable: true });
+    await inflight;
+    // After it settles, a retry now runs (guard released).
+    capturedRetry = createdPanels[0].showError.mock.calls[0][1] as () => void;
+    previewMock.mockResolvedValueOnce({ status: 'failed', reason: 'again', retryable: true });
+    capturedRetry();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(previewMock).toHaveBeenCalledTimes(2);
   });
 
   it('preview command disposes the prior panel and clears the panel ref on concurrent preview', async () => {

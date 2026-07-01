@@ -2,6 +2,7 @@ import * as vscode from 'vscode';
 import { randomBytes } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { ErrorView } from './previewErrorView';
 
 /** The last stage reported, replayed when the theme changes and the HTML re-renders. */
 interface StageState {
@@ -10,11 +11,29 @@ interface StageState {
   label: string;
 }
 
+/** Which layout the panel is currently rendering. */
+type PanelMode = 'loading' | 'error';
+
 /**
- * Controller for the "Preview" loading webview. Opens immediately on
- * preview, renders a static title with a dynamic stage message ("{label} (N/M)")
- * and a horizontal dot-progress bar that advances as the core pipeline reports
- * stages, and disposes on success (hand-off to Simple Browser) or failure.
+ * Controller for the "Preview" webview. Opens immediately on preview and renders
+ * one of two layouts, switched by an internal `mode`:
+ *  - `loading` (default): a static title with a dynamic stage message
+ *    ("{label} (N/M)") and a horizontal dot-progress bar that advances as the
+ *    core pipeline reports stages. Disposes on success (hand-off to Simple
+ *    Browser).
+ *  - `error` (via {@link showError}): the same panel swaps IN PLACE to a polished
+ *    error state — an "unplugged" brand SVG, a friendly title mapped from the
+ *    failure code, the verbatim server `reason`, a "Try Again" button (only when
+ *    the failure is retryable), and a collapsible "Stack Trace" section (only
+ *    when diagnostic `detail` exists). "Try Again" posts `{type:'retry'}`, which
+ *    invokes a host-supplied callback; the panel itself owns no pipeline
+ *    knowledge. The panel is deliberately NOT disposed on failure — the host
+ *    keeps it open so the user can retry.
+ *
+ * Both server-influenced strings (`message`, `detail`) reach the DOM ONLY via
+ * `textContent`, never `innerHTML`, and the retry/collapse controls are wired
+ * via `addEventListener`, never inline `on*` — so a hostile server string can
+ * never execute (see {@link getErrorHTML}).
  *
  * Security/theming invariants:
  *  - Strict CSP: `default-src 'none'` with a per-load `crypto.randomBytes` nonce
@@ -44,8 +63,16 @@ interface StageState {
  */
 export class PreviewLoadingPanel {
   private readonly panel: vscode.WebviewPanel;
-  /** Cached SVG markup — read once, reused across theme re-renders. */
+  /** Cached loading-illustration SVG markup — read once, reused across re-renders. */
   private readonly svgMarkup: string;
+  /** Cached error-illustration ("unplugged") SVG markup — read once, reused. */
+  private readonly errorSvgMarkup: string;
+  /** Which layout the panel renders. Starts on `loading`; {@link showError} flips it. */
+  private mode: PanelMode = 'loading';
+  /** The error view currently displayed; re-posted on the `ready` handshake in error mode. */
+  private errorView?: ErrorView;
+  /** Host callback invoked when the webview posts `{type:'retry'}` (only in error mode). */
+  private onRetry?: () => void;
   /**
    * Stages reported while the webview wasn't ready, kept in arrival order so the
    * `ready` handshake can flush all of them. A single slot would coalesce
@@ -58,17 +85,24 @@ export class PreviewLoadingPanel {
   private webviewReady = false;
   private readonly disposables: vscode.Disposable[] = [];
 
-  private constructor(panel: vscode.WebviewPanel, svgMarkup: string) {
+  private constructor(panel: vscode.WebviewPanel, svgMarkup: string, errorSvgMarkup: string) {
     this.panel = panel;
     this.svgMarkup = svgMarkup;
+    this.errorSvgMarkup = errorSvgMarkup;
 
-    // Flush buffered stages as soon as the webview's listener is live, so stages
-    // reported before the script ran (warm reuse) are delivered in order and
-    // none is dropped.
+    // Single inbound-message handler, whitelist-validated so an unexpected
+    // message can never drive host behavior:
+    //  - `ready`: the readiness handshake — flush buffered stages (loading), or
+    //    (re)post the current error payload (error), so state survives a re-render.
+    //  - `retry`: invoke the host-supplied callback, but ONLY in error mode and
+    //    only when a callback is registered.
+    // Any other `type` is ignored.
     this.disposables.push(
       this.panel.webview.onDidReceiveMessage((msg: { type?: string }) => {
         if (msg?.type === 'ready') {
           this.onWebviewReady();
+        } else if (msg?.type === 'retry' && this.mode === 'error' && this.onRetry) {
+          this.onRetry();
         }
       })
     );
@@ -86,8 +120,10 @@ export class PreviewLoadingPanel {
   }
 
   /**
-   * Create the loading panel. Reads and caches the brand SVG from
-   * `media/preview-loading.svg` under the extension install path.
+   * Create the panel. Reads and caches both brand SVGs from `media/` under the
+   * extension install path (`preview-loading.svg` for the loading layout,
+   * `preview-error.svg` for the error layout) — read once here, reused across
+   * theme re-renders and a loading→error swap.
    */
   static create(context: vscode.ExtensionContext): PreviewLoadingPanel {
     const panel = vscode.window.createWebviewPanel('sf.metadata.preview.loading', 'Preview', vscode.ViewColumn.One, {
@@ -99,7 +135,8 @@ export class PreviewLoadingPanel {
     // ThemeIcon follows the user's theme, so it needs no shipped asset.
     panel.iconPath = new vscode.ThemeIcon('play');
     const svgMarkup = readFileSync(join(context.extensionPath, 'media', 'preview-loading.svg'), 'utf8');
-    return new PreviewLoadingPanel(panel, svgMarkup);
+    const errorSvgMarkup = readFileSync(join(context.extensionPath, 'media', 'preview-error.svg'), 'utf8');
+    return new PreviewLoadingPanel(panel, svgMarkup, errorSvgMarkup);
   }
 
   /** Advance the stepper to `Stage {index} of {total}` with the given label. */
@@ -115,12 +152,33 @@ export class PreviewLoadingPanel {
   }
 
   /**
-   * Mark the webview ready and flush any stages buffered before its listener was
-   * live, in arrival order. If nothing was buffered (e.g. a theme re-render mid
-   * pipeline), replay the current stage so the reloaded stepper isn't blank.
+   * Swap the panel IN PLACE to the error layout: store the view + retry callback,
+   * flip `mode`, and re-render (fresh nonce + readiness reset, exactly like a
+   * theme re-render). The reloaded error script re-announces `ready`, and the
+   * host re-posts the error payload — the same handshake the stepper uses — so
+   * the message/detail/retry state survives the swap. The panel is intentionally
+   * NOT disposed here (the host keeps it open for retry).
+   */
+  showError(view: ErrorView, onRetry: () => void): void {
+    this.mode = 'error';
+    this.errorView = view;
+    this.onRetry = onRetry;
+    this.render();
+  }
+
+  /**
+   * Mark the webview ready. In loading mode, flush any stages buffered before the
+   * listener was live (in arrival order), else replay the current stage so a
+   * theme re-render mid-pipeline isn't blank. In error mode, (re)post the current
+   * error payload — mirroring the `currentStage` replay — so a re-render keeps
+   * the error visible.
    */
   private onWebviewReady(): void {
     this.webviewReady = true;
+    if (this.mode === 'error') {
+      this.postError();
+      return;
+    }
     if (this.pendingStages.length > 0) {
       const queued = this.pendingStages;
       this.pendingStages = [];
@@ -143,6 +201,26 @@ export class PreviewLoadingPanel {
     void this.panel.webview.postMessage({ type: 'stage', index: stage.index, total: stage.total, label: stage.label });
   }
 
+  /**
+   * Post the current error view to the webview. The `message` and `detail` are
+   * server-influenced strings; the inline script sets them via `textContent`
+   * only (see {@link getErrorHTML}), so posting them as data is safe. `showRetry`
+   * gates the button and `detail` presence gates the collapsible section — the
+   * DOM shape is fixed in the HTML, the script only toggles visibility + text.
+   */
+  private postError(): void {
+    if (!this.errorView) {
+      return;
+    }
+    void this.panel.webview.postMessage({
+      type: 'error',
+      title: this.errorView.title,
+      message: this.errorView.message,
+      showRetry: this.errorView.showRetry,
+      detail: this.errorView.detail
+    });
+  }
+
   private render(): void {
     // A new HTML document means a new listener that hasn't registered yet, so
     // readiness resets until the reloaded script re-announces `ready`.
@@ -152,11 +230,20 @@ export class PreviewLoadingPanel {
   }
 
   /**
-   * Build the document. The CSP locks everything to the per-load `nonce`; the
-   * SVG is inlined directly so it needs no `img-src`. Colors around the
-   * illustration come from `var(--vscode-*)` so it tracks Light/Dark/High-Contrast.
+   * Build the document for the current `mode`. Both layouts share the same strict
+   * CSP (`default-src 'none'` + per-load `nonce`), inline their SVG (no `img-src`),
+   * and use only `var(--vscode-*)` colors so they track Light/Dark/High-Contrast.
    */
   getHTML(nonce: string): string {
+    return this.mode === 'error' ? this.getErrorHTML(nonce) : this.getLoadingHTML(nonce);
+  }
+
+  /**
+   * Build the loading document. The CSP locks everything to the per-load `nonce`;
+   * the SVG is inlined directly so it needs no `img-src`. Colors around the
+   * illustration come from `var(--vscode-*)` so it tracks Light/Dark/High-Contrast.
+   */
+  private getLoadingHTML(nonce: string): string {
     return `<!DOCTYPE html>
 <html lang="en">
   <head>
@@ -293,6 +380,167 @@ export class PreviewLoadingPanel {
       // Announce that the listener above is live so the host flushes the latest
       // stage. This closes the race where a stage reported before this script
       // ran (warm-org reuse) would otherwise be dropped.
+      vscode.postMessage({ type: 'ready' });
+    </script>
+  </body>
+</html>`;
+  }
+
+  /**
+   * Build the error document. Same strict CSP + per-load `nonce` as the loading
+   * layout, and the error SVG is inlined (no `img-src`).
+   *
+   * XSS invariant: the server-influenced strings (`message`, `detail`) — and the
+   * `title` — are NOT interpolated into this HTML. The DOM shape is fixed here;
+   * the inline script sets every text via `textContent` from the posted `error`
+   * payload and toggles the Retry button / collapsible section via `classList`
+   * only. No server value ever reaches an `innerHTML` sink, and the Retry /
+   * collapse controls are wired with `addEventListener`, never inline `on*`.
+   *
+   * Theme deviation (deliberate): the Figma crimson title maps to
+   * `var(--vscode-errorForeground)` (not a hard-coded hex) so it reads in
+   * Light/Dark/High-Contrast; the only hard-coded colors are the SVG's own brand
+   * gradient, same rule as the loading layout.
+   */
+  private getErrorHTML(nonce: string): string {
+    return `<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}';"
+    />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Preview</title>
+    <style nonce="${nonce}">
+      body {
+        margin: 0;
+        padding: 0 24px;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        min-height: 100vh;
+        color: var(--vscode-foreground);
+        background-color: var(--vscode-editor-background);
+        font-family: var(--vscode-font-family);
+      }
+      .illustration {
+        margin-bottom: 24px;
+      }
+      /* Figma crimson mapped to the theme token so it reads in every theme. */
+      .title {
+        font-size: 1.6rem;
+        font-weight: 700;
+        margin: 0 0 8px;
+        text-align: center;
+        color: var(--vscode-errorForeground);
+      }
+      .message {
+        color: var(--vscode-descriptionForeground);
+        margin: 0 0 24px;
+        text-align: center;
+        max-width: 560px;
+        /* Preserve server line breaks without allowing markup — this element is
+           only ever written via textContent. */
+        white-space: pre-wrap;
+        word-break: break-word;
+      }
+      .retry {
+        font-family: inherit;
+        font-size: 0.9rem;
+        padding: 6px 14px;
+        border: none;
+        border-radius: 2px;
+        cursor: pointer;
+        color: var(--vscode-button-foreground);
+        background-color: var(--vscode-button-background);
+      }
+      .retry:hover {
+        background-color: var(--vscode-button-hoverBackground);
+      }
+      .stacktrace {
+        margin-top: 20px;
+        width: 100%;
+        max-width: 560px;
+      }
+      .stacktrace summary {
+        cursor: pointer;
+        color: var(--vscode-descriptionForeground);
+      }
+      .stacktrace pre {
+        white-space: pre-wrap;
+        word-break: break-word;
+        margin: 8px 0 0;
+        padding: 8px;
+        border-radius: 2px;
+        background-color: var(--vscode-textCodeBlock-background);
+        color: var(--vscode-foreground);
+        font-family: var(--vscode-editor-font-family, monospace);
+        font-size: 0.85rem;
+      }
+      /* Class toggle (not a server string in an HTML sink) hides the Retry
+         button and the stack-trace section until the payload enables them. */
+      .hidden {
+        display: none;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="illustration">${this.errorSvgMarkup}</div>
+    <h1 class="title" id="error-title"></h1>
+    <p class="message" id="error-message"></p>
+    <button class="retry hidden" id="error-retry" type="button">Try Again</button>
+    <details class="stacktrace hidden" id="error-stacktrace">
+      <summary>Stack Trace</summary>
+      <pre id="error-detail"></pre>
+    </details>
+    <script nonce="${nonce}">
+      const vscode = acquireVsCodeApi();
+      const titleEl = document.getElementById('error-title');
+      const messageEl = document.getElementById('error-message');
+      const retryEl = document.getElementById('error-retry');
+      const stacktraceEl = document.getElementById('error-stacktrace');
+      const detailEl = document.getElementById('error-detail');
+
+      // Retry is wired via addEventListener (never an inline on* attribute); the
+      // host owns the actual re-run behind the {type:'retry'} message.
+      retryEl.addEventListener('click', () => {
+        vscode.postMessage({ type: 'retry' });
+      });
+
+      window.addEventListener('message', event => {
+        const msg = event.data;
+        if (!msg || msg.type !== 'error') {
+          return;
+        }
+        // Every server-influenced string is written via textContent (inert text)
+        // — never innerHTML — so a hostile message/detail can never execute.
+        titleEl.textContent = msg.title;
+        messageEl.textContent = msg.message;
+
+        // Retry button: shown only when the failure is retryable. classList
+        // toggle carries no server string into an HTML sink.
+        if (msg.showRetry) {
+          retryEl.classList.remove('hidden');
+        } else {
+          retryEl.classList.add('hidden');
+        }
+
+        // Collapsible stack-trace: shown only when diagnostic detail exists. The
+        // detail text lands in a <pre> via textContent, inside a native <details>.
+        if (msg.detail) {
+          detailEl.textContent = msg.detail;
+          stacktraceEl.classList.remove('hidden');
+        } else {
+          detailEl.textContent = '';
+          stacktraceEl.classList.add('hidden');
+        }
+      });
+
+      // Announce the listener is live so the host (re)posts the error payload —
+      // the same handshake the stepper uses, so the error survives a re-render.
       vscode.postMessage({ type: 'ready' });
     </script>
   </body>

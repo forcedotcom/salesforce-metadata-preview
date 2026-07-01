@@ -43,9 +43,34 @@ and wires it into `VSCodeUIService` via
 a warm org that skips deploy/perms shows fewer stages). The panel uses a strict CSP (`default-src 'none'` with a
 per-load `crypto` nonce) and only `var(--vscode-*)` colors (it re-renders on theme change), and inlines the
 self-contained brand SVG from `media/preview-loading.svg` — so `media/` must ship in the `.vsix` (see
-`.vscodeignore`). On success the panel disposes and hands off to the Simple Browser showing the org; on
-failure/no-plugin it disposes (existing toasts surface the message). A concurrent preview disposes the prior panel
-and clears the panel reference so panels don't leak.
+`.vscodeignore`). On success the panel disposes and hands off to the Simple Browser showing the org; on `no-plugin`
+it disposes (the existing toast surfaces the message). A concurrent preview disposes the prior panel and clears the
+panel reference so panels don't leak.
+
+On a pipeline **`failed`** result the panel is **not** disposed: it switches to an in-place **error render mode**
+(`showError`) that swaps to a polished error layout — the "unplugged" brand SVG from `media/preview-error.svg`, a
+friendly title mapped from the failure `code` (see `previewErrorView.ts`), the engine's verbatim `reason` as the
+body, a **"Try Again"** button shown only when the failure is `retryable`, and a collapsible **"Stack Trace"**
+`<details>` section shown only when the result carries diagnostic `detail`. The error layout reuses the same strict
+CSP + fresh per-load nonce and re-renders (with its payload re-posted on the readiness handshake) on theme change,
+exactly like the loading layout.
+
+- **Protocol:** the error webview posts a new `{ type: 'retry' }` message (joining `{ type: 'ready' }` and
+  `{ type: 'stage' }`). The panel's single `onDidReceiveMessage` handler is **whitelist-validated** — `ready` drives
+  the handshake, `retry` invokes a host-supplied callback **only** while in error mode with a callback registered, and
+  any other message is ignored — so an unexpected inbound message can never drive host behavior.
+- **XSS:** the server-influenced strings (`reason`/`message` and `detail`) are never interpolated into the error HTML;
+  the inline script writes them via `textContent` only and toggles the Retry button / stack-trace visibility via
+  `classList`, and the controls are wired with `addEventListener` (never inline `on*`) — no server value reaches an
+  `innerHTML` sink.
+- **Retry lifecycle:** "Try Again" re-runs `engine.preview({ filePath })` on the **same** panel via the host callback,
+  reentrancy-guarded on the command's `isExecuting`. Retry-to-success disposes the panel and hands off to Simple
+  Browser; a repeated failure re-shows the error on the same panel (no new panel). `isExecuting` is always reset even
+  though the error panel stays open, so retry and a fresh invocation are never wedged; a fresh invocation still
+  disposes the retained error panel.
+- **Theme-token deviation (deliberate):** the error title maps the Figma crimson to `var(--vscode-errorForeground)`
+  (not a hard-coded hex) so it reads in Light/Dark/High-Contrast; the only hard-coded colors remain the SVG's own
+  brand gradient.
 
 ## Development
 

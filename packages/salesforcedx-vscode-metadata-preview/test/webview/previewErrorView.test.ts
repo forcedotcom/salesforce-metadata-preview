@@ -1,0 +1,75 @@
+import { PreviewResult } from '@salesforce/metadata-preview-core';
+import { mapErrorView } from '../../src/webview/previewErrorView';
+
+type FailedResult = Extract<PreviewResult, { status: 'failed' }>;
+
+const failed = (overrides: Partial<FailedResult> = {}): FailedResult => ({
+  status: 'failed',
+  reason: 'something went wrong',
+  ...overrides
+});
+
+describe('mapErrorView', () => {
+  describe('title mapping (one case per code branch)', () => {
+    it('maps PREVIEW_ORG_TEMPORARILY_UNAVAILABLE to the server time-out title', () => {
+      expect(mapErrorView(failed({ code: 'PREVIEW_ORG_TEMPORARILY_UNAVAILABLE' })).title).toBe(
+        'Server Time-out! Failed to load Preview Org.'
+      );
+    });
+
+    it('maps PREVIEW_ORG_INELIGIBLE to the sandbox-unavailable title', () => {
+      expect(mapErrorView(failed({ code: 'PREVIEW_ORG_INELIGIBLE' })).title).toBe(
+        'Preview Org unavailable for this sandbox.'
+      );
+    });
+
+    it('maps PREVIEW_ORG_CREATION_FAILED to the creation-failed title', () => {
+      expect(mapErrorView(failed({ code: 'PREVIEW_ORG_CREATION_FAILED' })).title).toBe(
+        'Failed to create your Preview Org.'
+      );
+    });
+
+    it('maps PREVIEW_ORG_EXPIRED to the no-longer-available title', () => {
+      expect(mapErrorView(failed({ code: 'PREVIEW_ORG_EXPIRED' })).title).toBe(
+        'Your Preview Org is no longer available.'
+      );
+    });
+
+    it('falls back to the generic title when there is no code', () => {
+      expect(mapErrorView(failed({ code: undefined })).title).toBe('Failed to load Preview.');
+    });
+
+    it('falls back to the generic title for an unknown code', () => {
+      expect(mapErrorView(failed({ code: 'SOMETHING_ELSE' })).title).toBe('Failed to load Preview.');
+    });
+  });
+
+  it('passes the server reason through as the message verbatim', () => {
+    const result = failed({ reason: 'Preview functionality is only available for Hyperforce sandboxes' });
+    expect(mapErrorView(result).message).toBe('Preview functionality is only available for Hyperforce sandboxes');
+  });
+
+  describe('showRetry (keyed strictly off the retryable flag)', () => {
+    it('is true only when retryable === true', () => {
+      expect(mapErrorView(failed({ retryable: true })).showRetry).toBe(true);
+    });
+
+    it('is false when retryable === false', () => {
+      expect(mapErrorView(failed({ retryable: false })).showRetry).toBe(false);
+    });
+
+    it('is false when retryable is absent', () => {
+      expect(mapErrorView(failed()).showRetry).toBe(false);
+    });
+  });
+
+  describe('detail passthrough', () => {
+    it('passes detail through when present', () => {
+      expect(mapErrorView(failed({ detail: 'Error: boom\n    at x' })).detail).toBe('Error: boom\n    at x');
+    });
+
+    it('leaves detail undefined when absent', () => {
+      expect(mapErrorView(failed()).detail).toBeUndefined();
+    });
+  });
+});

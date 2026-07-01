@@ -7,6 +7,7 @@ import { VSCodeProjectFiles } from './adapters/vscodeProjectFiles';
 import { VSCodeLogger } from './adapters/vscodeLogger';
 import { VSCodeUIService } from './adapters/vscodeUIService';
 import { PreviewLoadingPanel } from './webview/previewLoadingPanel';
+import { mapErrorView } from './webview/previewErrorView';
 import { DEFAULT_PROJECT_SOURCE } from './constants/constants';
 
 let outputChannel: vscode.OutputChannel | undefined;
@@ -45,10 +46,28 @@ export function activate(context: vscode.ExtensionContext): void {
   const uiService = new VSCodeUIService();
   const engine = new PreviewEngine(buildVSCodeContext(outputChannel, uiService));
 
+  // The single owning reference to the currently-live preview panel, kept across
+  // command invocations (per the error-state lifecycle plan). It survives the
+  // failed path — where the panel is intentionally NOT disposed so the user can
+  // retry — so a fresh invocation (or a retry-to-success) can still dispose it.
+  // Kept in sync with `uiService.setPanel` (which the core uses for `reportStage`).
+  let currentPanel: PreviewLoadingPanel | undefined;
+
+  // Tear down the live panel and clear both owning references. Idempotent and a
+  // no-op when nothing is live — safe to call from the command top, the terminal
+  // ok/no-plugin branches, and the defensive `finally`.
+  const closePanel = (): void => {
+    currentPanel?.dispose();
+    currentPanel = undefined;
+    uiService.setPanel(undefined);
+  };
+
   // Register the preview command. Engine.preview() handles plugin lookup,
   // org setup (or creation), deploy, permset assignment, and frontdoor URL
   // resolution; we open a loading panel that renders the pipeline's dynamic
-  // "Stage N of M" progress, then hand off to Simple Browser on success.
+  // "Stage N of M" progress, then hand off to Simple Browser on success. On a
+  // pipeline `failed` we transition that SAME panel in place to a rich error
+  // state with a "Try Again" button, rather than tearing it down into a toast.
   context.subscriptions.push(
     vscode.commands.registerCommand('sf.metadata.preview', async (uri?: vscode.Uri) => {
       if (isExecuting) {
@@ -56,10 +75,13 @@ export function activate(context: vscode.ExtensionContext): void {
         return;
       }
       isExecuting = true;
-      // Concurrency safety: dispose any prior loading panel and clear the UI
-      // service's reference before starting a new preview so panels don't leak.
-      uiService.setPanel(undefined);
-      let panel: PreviewLoadingPanel | undefined;
+      // Concurrency safety: dispose any prior loading/error panel and clear the
+      // owning references before starting a new preview so panels don't leak.
+      // (An error panel retained from a previous invocation is disposed here.)
+      closePanel();
+      // Whether the retained-error path claimed the panel; when true the
+      // defensive `finally` must NOT tear it down.
+      let retained = false;
       try {
         const filePath = getActiveFilePath(uri);
         if (!filePath) {
@@ -68,28 +90,81 @@ export function activate(context: vscode.ExtensionContext): void {
         }
         // Open the loading panel BEFORE running the pipeline so the user sees
         // immediate, structured progress (the core reports stages into it).
-        panel = PreviewLoadingPanel.create(context);
+        const panel = PreviewLoadingPanel.create(context);
+        currentPanel = panel;
         uiService.setPanel(panel);
 
-        const result = await engine.preview({ filePath });
+        // Route a PreviewResult onto the panel:
+        //  - ok:        dispose + clear (BEFORE the async Simple Browser handoff,
+        //               so a rejecting handoff can't double-dispose), then hand off.
+        //  - failed:    keep the panel open and swap it to the error state; leave
+        //               it as the live `currentPanel` so a fresh invocation (or a
+        //               retry-to-success) still disposes it.
+        //  - no-plugin: dispose + clear (the engine already toasted the message).
+        const handleResult = async (result: Awaited<ReturnType<typeof engine.preview>>): Promise<void> => {
+          if (result.status === 'ok') {
+            closePanel();
+            await vscode.commands.executeCommand('simpleBrowser.show', result.frontdoorUrl);
+            return;
+          }
+          if (result.status === 'failed') {
+            // Rich in-panel error state: keep the panel open (do NOT dispose) and
+            // swap it in place, wiring the retry callback.
+            retained = true;
+            panel.showError(mapErrorView(result), onRetry);
+            return;
+          }
+          // 'no-plugin': the engine surfaced the message via a toast; dispose so
+          // the panel doesn't hang.
+          closePanel();
+        };
 
-        if (result.status === 'ok') {
-          // Close the loading tab BEFORE handing off, so it's gone by the time
-          // Simple Browser (today's mechanism) opens the preview org. Null the
-          // ref so the defensive dispose in `finally` doesn't double-dispose.
-          panel.dispose();
-          panel = undefined;
-          await vscode.commands.executeCommand('simpleBrowser.show', result.frontdoorUrl);
-        }
-        // 'no-plugin'/'failed' (and the success branch above) are handled by the
-        // unconditional dispose in `finally`; the existing IUIService toasts
-        // surface failure messages (rich in-panel error UX is a deferred follow-up).
+        // Re-run the SAME preview end-to-end when the user clicks "Try Again".
+        // Reentrancy-guarded on `isExecuting` (mirroring the command) so a click
+        // while a preview is in flight is a no-op; re-enters the identical
+        // ok/failed/no-plugin handling on the SAME panel.
+        const onRetry = (): void => {
+          if (isExecuting) {
+            return;
+          }
+          isExecuting = true;
+          void (async () => {
+            try {
+              const retryResult = await engine.preview({ filePath });
+              await handleResult(retryResult);
+            } catch (error) {
+              // This retry runs in a void-invoked IIFE, so — unlike the command
+              // path, whose rejection reaches VS Code's dispatcher — a throw here
+              // would float unobserved. `engine.preview` maps its own failures to
+              // a PreviewResult; the realistic throw is the ok-branch Simple
+              // Browser hand-off rejecting AFTER the panel was already disposed.
+              // Log the detail and surface a toast so a failed retry is never
+              // silent (the panel is gone; the user would otherwise get nothing).
+              // Fire-and-forget the toast: it resolves only on user dismissal, so
+              // awaiting it would hold `isExecuting` true until then and wedge the
+              // next preview.
+              outputChannel?.appendLine(
+                `Preview retry failed to open: ${error instanceof Error ? (error.stack ?? error.message) : String(error)}`
+              );
+              void vscode.window.showErrorMessage('Preview could not be opened. Please try again.');
+            } finally {
+              isExecuting = false;
+            }
+          })();
+        };
+
+        const result = await engine.preview({ filePath });
+        await handleResult(result);
       } finally {
         // Defensive single dispose: guarantees the "no infinite spinner"
-        // invariant holds even if code between setPanel(panel) and the success
-        // branch throws. No-op once the ok branch has already disposed + cleared.
-        panel?.dispose();
-        uiService.setPanel(undefined);
+        // invariant holds even if `engine.preview` (or code before result
+        // handling) throws. Skipped on the retained-error path so the error state
+        // survives; a no-op once a terminal branch already closed the panel.
+        // `isExecuting` is ALWAYS reset — even when the error panel stays open —
+        // so Retry and a fresh invocation aren't wedged.
+        if (!retained) {
+          closePanel();
+        }
         isExecuting = false;
       }
     })

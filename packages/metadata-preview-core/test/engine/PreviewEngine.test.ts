@@ -3,11 +3,12 @@ import { PreviewEngine } from '../../src/engine/PreviewEngine';
 import { IUIService } from '../../src/sdk/uiService';
 import { IPreviewStorage, PreviewOrgRecord } from '../../src/sdk/previewStorage';
 import { IProjectFiles } from '../../src/sdk/projectFiles';
+import { PreviewResult } from '../../src/sdk/previewResult';
 import { OrgManager } from '../../src/runtime/orgManager/orgManager';
 import { PreviewOrchestrator } from '../../src/runtime/orchestrator/previewOrchestrator';
 import { PluginManager } from '../../src/runtime/pluginManager';
 import { OrgUtilsImpl } from '../../src/runtime/utils/orgUtilsImpl';
-import { PreviewOrgTemporarilyUnavailableError } from '../../src/sdk/previewOrgErrors';
+import { PreviewOrgTemporarilyUnavailableError, PreviewOrgIneligibleError } from '../../src/sdk/previewOrgErrors';
 import { createStubLogger } from '../helpers/loggerTestUtils';
 
 jest.mock('../../src/runtime/orgManager/orgManager');
@@ -190,7 +191,59 @@ describe('PreviewEngine', () => {
       retryable: true,
       errorCode: 'TEMPORARILY_UNAVAILABLE'
     });
+    // No `cause` on this typed error → `detail` is left undefined (the host then
+    // omits the collapsible stack-trace section).
+    expect((result as Extract<PreviewResult, { status: 'failed' }>).detail).toBeUndefined();
     expect(plugin.getMetadataUIURL).not.toHaveBeenCalled();
+  });
+
+  it('populates `detail` from a typed error cause (stack, else message) so the host can show a stack trace', async () => {
+    const plugin = {
+      metadata: { id: 'p', assignPermsets: false },
+      getMetadataUIURL: jest.fn()
+    } as any;
+    MockedPluginManager.prototype.findPluginForFile = jest.fn().mockReturnValue(plugin);
+    // A typed error WITH an Error cause (e.g. ineligible wrapping the jsforce
+    // error). `detail` lifts the cause's stack.
+    const cause = new Error('boom');
+    cause.stack = 'Error: boom\n    at somewhere';
+    const typed = new PreviewOrgIneligibleError('Preview Org unavailable for this sandbox', { cause });
+    MockedOrchestrator.prototype.setupPreviewOrg = jest.fn().mockResolvedValue({ ok: false, error: typed });
+
+    const engine = new PreviewEngine({
+      storage: createStorage(),
+      projectFiles: createProjectFiles(),
+      getSourceConnection: async () => ({}) as Connection,
+      ui: createUI()
+    });
+
+    const result = (await engine.preview({ filePath: '/foo.cls' })) as Extract<PreviewResult, { status: 'failed' }>;
+    expect(result.code).toBe('PREVIEW_ORG_INELIGIBLE');
+    expect(result.detail).toBe('Error: boom\n    at somewhere');
+  });
+
+  it('falls back to the cause message for `detail` when the cause carries no stack', async () => {
+    const plugin = {
+      metadata: { id: 'p', assignPermsets: false },
+      getMetadataUIURL: jest.fn()
+    } as any;
+    MockedPluginManager.prototype.findPluginForFile = jest.fn().mockReturnValue(plugin);
+    const cause = new Error('no-stack cause');
+    // A stackless Error (some hosts/environments produce these) still yields a
+    // meaningful `detail` via the message fallback.
+    delete (cause as { stack?: string }).stack;
+    const typed = new PreviewOrgIneligibleError('Preview Org unavailable for this sandbox', { cause });
+    MockedOrchestrator.prototype.setupPreviewOrg = jest.fn().mockResolvedValue({ ok: false, error: typed });
+
+    const engine = new PreviewEngine({
+      storage: createStorage(),
+      projectFiles: createProjectFiles(),
+      getSourceConnection: async () => ({}) as Connection,
+      ui: createUI()
+    });
+
+    const result = (await engine.preview({ filePath: '/foo.cls' })) as Extract<PreviewResult, { status: 'failed' }>;
+    expect(result.detail).toBe('no-stack cause');
   });
 
   it('preview happy path returns {status: "ok", frontdoorUrl} after orchestrator setup', async () => {
@@ -301,6 +354,9 @@ describe('PreviewEngine', () => {
 
     const result = await engine.preview({ filePath: '/foo.cls' });
     expect(result).toEqual({ status: 'failed', reason: 'plugin blew up' });
+    // A generic (non-PreviewOrg) error never populates `detail` — we do not
+    // expose a raw top-level JS stack.
+    expect((result as Extract<PreviewResult, { status: 'failed' }>).detail).toBeUndefined();
     expect(ui.showError).toHaveBeenCalledWith('Preview failed: plugin blew up');
   });
 
