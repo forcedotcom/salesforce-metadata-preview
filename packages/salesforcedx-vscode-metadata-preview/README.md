@@ -40,11 +40,15 @@ Running `sf.metadata.preview` opens a dedicated **"Preview"** webview (`PreviewL
 `viewType: sf.metadata.preview.loading`, tab branded with the built-in `play` codicon) **before** the engine runs,
 and wires it into `VSCodeUIService` via
 `setPanel`. As the core pipeline reports stages, the panel renders a dynamic **"Stage N of M"** stepper (M varies:
-a warm org that skips deploy/perms shows fewer stages). The panel uses a strict CSP (`default-src 'none'` with a
+a warm org that skips deploy/perms shows fewer stages). Because this host renders **progress and failures in-panel**,
+`VSCodeUIService` sets `rendersPreviewFailures = true`, which makes core skip its native failure toasts and makes the
+adapter's own `withProgress` run the task **without** a native notification spinner (the stepper is the progress
+surface). The panel uses a strict CSP (`default-src 'none'` with a
 per-load `crypto` nonce) and only `var(--vscode-*)` colors (it re-renders on theme change), and inlines the
 self-contained brand SVG from `media/preview-loading.svg` — so `media/` must ship in the `.vsix` (see
 `.vscodeignore`). On success the panel disposes and hands off to the Simple Browser showing the org; on `no-plugin`
-it disposes (the existing toast surfaces the message). A concurrent preview disposes the prior panel and clears the
+it disposes (that message is **un-gated** — the extension relies on the toast since there is no in-panel `no-plugin`
+state). A concurrent preview disposes the prior panel and clears the
 panel reference so panels don't leak.
 
 On a pipeline **`failed`** result the panel is **not** disposed: it switches to an in-place **error render mode**

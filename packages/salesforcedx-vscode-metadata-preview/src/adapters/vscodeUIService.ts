@@ -10,6 +10,14 @@ export class VSCodeUIService implements IUIService {
   private panel?: PreviewLoadingPanel;
 
   /**
+   * VS Code renders preview progress and failures in-panel (the "Stage N of M"
+   * stepper + the in-panel error state), so it opts out of core's failure toasts
+   * AND of its own native progress spinner — see {@link withProgress}. The
+   * stepper's stage labels are the progress surface in the interim.
+   */
+  readonly rendersPreviewFailures = true;
+
+  /**
    * Attach (or detach with `undefined`) the loading panel that `reportStage`
    * forwards to. Set before `engine.preview()` and cleared after the panel is
    * disposed so stale references don't leak.
@@ -40,6 +48,15 @@ export class VSCodeUIService implements IUIService {
   }
 
   async withProgress<T>(title: string, task: () => Promise<T>): Promise<T> {
+    // In-panel host: the stepper is the progress surface, so run the task WITHOUT
+    // a native notification spinner (no double progress chrome). Rejections still
+    // propagate to the caller unchanged.
+    if (this.rendersPreviewFailures) {
+      return task();
+    }
+
+    // Flag-off path (not the VS Code case today; kept honest for a host that
+    // does not render in-panel): show the native spinner as before.
     return vscode.window.withProgress(
       {
         location: vscode.ProgressLocation.Notification,
