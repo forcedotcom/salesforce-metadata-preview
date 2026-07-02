@@ -304,6 +304,34 @@ export class PreviewLoadingPanel {
         background-color: var(--vscode-button-background);
         opacity: 1;
       }
+      /* Ambient "still working" ring: a continuous spin reassures the user the
+         preview is live between the stepper's discrete stage transitions, filling
+         the gap left by the native progress spinner the host suppresses. Pure CSS
+         (no shipped asset) so the strict CSP needs no img-src, and it reuses the
+         stepper rings' button token to track the theme. */
+      .spinner {
+        width: 50px;
+        height: 50px;
+        margin-top: 32px;
+        box-sizing: border-box;
+        border: 4px solid var(--vscode-button-background);
+        border-top-color: transparent;
+        border-radius: 50%;
+        animation: spin 1s linear infinite;
+      }
+      @keyframes spin {
+        to {
+          transform: rotate(360deg);
+        }
+      }
+      /* Respect reduced-motion: drop the spin and complete the ring so it reads
+         as a calm static indicator rather than a frozen arc. */
+      @media (prefers-reduced-motion: reduce) {
+        .spinner {
+          animation: none;
+          border-top-color: var(--vscode-button-background);
+        }
+      }
     </style>
   </head>
   <body>
@@ -311,6 +339,9 @@ export class PreviewLoadingPanel {
     <h1 class="title">Agentforce is creating your Preview</h1>
     <div class="stage-label" id="stage-label">Preparing your preview...</div>
     <ol class="stepper" id="stepper"></ol>
+    <!-- Decorative: #stage-label already announces live progress to a screen
+         reader, so the spinner is aria-hidden to avoid a redundant "Loading". -->
+    <div class="spinner" aria-hidden="true"></div>
     <script nonce="${nonce}">
       const vscode = acquireVsCodeApi();
       const labelEl = document.getElementById('stage-label');

@@ -99,6 +99,24 @@ describe('PreviewLoadingPanel', () => {
     expect(html).toContain('id="stepper"');
   });
 
+  it('renders the ambient loading spinner (pure-CSS ring, no shipped asset, theme-tokened)', () => {
+    const panelMock = createPanelMock();
+    (vscode.window.createWebviewPanel as jest.Mock).mockReturnValue(panelMock);
+
+    PreviewLoadingPanel.create(createContext());
+
+    const html = panelMock.webview.html as string;
+    // The spin element + its keyframes animation live inline (no img-src needed).
+    // Decorative (aria-hidden): #stage-label carries progress to assistive tech.
+    expect(html).toContain('class="spinner" aria-hidden="true"');
+    expect(html).toContain('@keyframes spin');
+    expect(html).toContain('animation: spin 1s linear infinite');
+    // Honors reduced-motion: the ring stops spinning and closes to a static dot.
+    expect(html).toContain('@media (prefers-reduced-motion: reduce)');
+    // Tracks the theme via the same button token the stepper rings use.
+    expect(html).toContain('border: 4px solid var(--vscode-button-background)');
+  });
+
   it('uses only var(--vscode-*) colors around the illustration (theme-agnostic)', () => {
     const panelMock = createPanelMock();
     (vscode.window.createWebviewPanel as jest.Mock).mockReturnValue(panelMock);
@@ -297,8 +315,10 @@ describe('PreviewLoadingPanel', () => {
       expect(html).toContain('id="error-title"');
       expect(html).toContain('id="error-message"');
       expect(html).toContain('id="error-detail"');
-      // The loading stepper scaffold is gone.
+      // The loading stepper scaffold AND the ambient spinner are gone — the
+      // error state is static (a spinning ring next to a failure would misread).
       expect(html).not.toContain('id="stepper"');
+      expect(html).not.toContain('class="spinner"');
     });
 
     it('keeps the strict CSP and mints a fresh nonce for the error layout', () => {
