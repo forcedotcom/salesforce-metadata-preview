@@ -32,8 +32,15 @@ export interface PreviewSetupHandle {
  * preserves the originating error so the engine can surface its typed
  * classification (e.g. a {@link PreviewOrgError}'s code/retryable) instead of
  * flattening every org-setup failure to one opaque sentinel.
+ *
+ * `reason` carries the failing step's human-readable message so the engine has a
+ * usable fallback even when the captured `error` is not an `Error` instance
+ * (e.g. the deploy step captures the raw deploy-response object) — this keeps the
+ * in-panel `reason` from degrading to `"[object Object]"` or a leaked sentinel.
  */
-export type PreviewSetupOutcome = { ok: true; handle: PreviewSetupHandle } | { ok: false; error?: unknown };
+export type PreviewSetupOutcome =
+  | { ok: true; handle: PreviewSetupHandle }
+  | { ok: false; error?: unknown; reason?: string };
 
 export class PreviewOrchestrator {
   private readonly orgManager: OrgManager;
@@ -70,9 +77,10 @@ export class PreviewOrchestrator {
    *
    * @param assignPermsets Whether to assign permission sets.
    * @param stepConfigs Optional per-step configuration.
-   * @returns `{ ok: true, handle }` on success, or `{ ok: false, error }`
-   *   carrying the failing step's captured error so the engine can surface a
-   *   typed `PreviewOrgError`'s classification.
+   * @returns `{ ok: true, handle }` on success, or `{ ok: false, error?, reason? }`
+   *   carrying the failing step's captured error (so the engine can surface a
+   *   typed `PreviewOrgError`'s classification) and its message as `reason` (a
+   *   human-usable fallback when the error is not an `Error` instance).
    */
   async setupPreviewOrg(assignPermsets: boolean = false, stepConfigs?: StepConfigMap): Promise<PreviewSetupOutcome> {
     this.logger.info('Starting preview org setup', { assignPermsets });
@@ -108,8 +116,10 @@ export class PreviewOrchestrator {
       if (!result.success) {
         this.logger.error(`Step '${step.name}' failed: ${result.message}`);
         // Carry the captured error out so the engine can read a typed
-        // PreviewOrgError's code/retryable rather than a flat sentinel.
-        return { ok: false, error: result.error };
+        // PreviewOrgError's code/retryable rather than a flat sentinel; carry the
+        // step's message as `reason` so the engine has a usable fallback when the
+        // captured error is not an Error (e.g. a raw deploy-response object).
+        return { ok: false, error: result.error, reason: result.message };
       }
 
       this.logger.info(`Step '${step.name}' completed successfully`);
@@ -117,7 +127,11 @@ export class PreviewOrchestrator {
 
     if (!context.connection || !context.record) {
       this.logger.error('Setup completed without a connection or record');
-      return { ok: false };
+      // Carry a human-usable reason even on this safety-net path: a step-less
+      // failure here would otherwise let the engine fall back to the
+      // 'org-setup-failed' sentinel, breaking the "reason is always usable"
+      // contract on the one branch that doesn't originate from a step message.
+      return { ok: false, reason: 'Preview setup did not produce a usable org connection' };
     }
 
     this.logger.info('Preview org setup completed successfully');

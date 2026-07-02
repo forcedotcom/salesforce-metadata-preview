@@ -61,8 +61,12 @@ export class DeployMetadataStep extends BaseSetupStep {
     const isSuccess = deployResult?.response?.success ?? false;
 
     if (!isSuccess) {
-      context.uiService.showError('Deployment failed. Preview will not be opened.');
-      return this.createFailureResult('Deployment failed', deployResult);
+      // Log and return the failure result carrying the human-usable message; the
+      // engine surfaces it once (gated on the host's rendersPreviewFailures). The
+      // raw deploy-response object rides along as `error` for diagnostics, but
+      // `message` (not the object) becomes the surfaced `reason`.
+      log.error('Deployment failed. Preview will not be opened.', { deployResult });
+      return this.createFailureResult('Deployment failed. Preview will not be opened.', deployResult);
     }
 
     log.info('Deployment successful');

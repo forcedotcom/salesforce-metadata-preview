@@ -24,6 +24,12 @@ import { OrgUtilsImpl } from '../runtime/utils/orgUtilsImpl';
  * undefined: we deliberately do NOT expose the top-level error's own JS stack
  * (a construction-site stack is developer noise and needlessly widens the
  * surface a hostile server string could ride in on).
+ *
+ * For an error that is neither a typed nor an `Error` instance (e.g. the raw
+ * deploy-response object a failing step captures), we prefer `fallbackReason`
+ * over `String(error)` so the surfaced `reason` never degrades to
+ * `"[object Object]"`. Callers pass a human-usable fallback (the failing step's
+ * message via `outcome.reason`); `reason` is thus always human-usable.
  */
 const toFailedResult = (
   error: unknown,
@@ -45,7 +51,7 @@ const toFailedResult = (
       detail
     };
   }
-  const reason = error instanceof Error ? error.message : error !== undefined ? String(error) : fallbackReason;
+  const reason = error instanceof Error ? error.message : fallbackReason;
   return { status: 'failed', reason };
 };
 
@@ -140,8 +146,11 @@ export class PreviewEngine {
       const outcome = await this.orchestrator.setupPreviewOrg(plugin.metadata.assignPermsets ?? false);
       if (!outcome.ok) {
         // Carry the typed classification out so the host can route on
-        // code/retryable; falls back to a sentinel when no error was captured.
-        return toFailedResult(outcome.error, 'org-setup-failed');
+        // code/retryable; falls back to the failing step's message (`reason`) so
+        // the surfaced reason is human-usable even for a non-Error capture.
+        const result = toFailedResult(outcome.error, outcome.reason ?? 'org-setup-failed');
+        this.surfaceFailure(result);
+        return result;
       }
 
       // Final dynamic stage — always runs once org setup succeeds. The planner
@@ -158,9 +167,29 @@ export class PreviewEngine {
       );
       return { status: 'ok', frontdoorUrl };
     } catch (error) {
+      // Log the original throwable before mapping: a step-originated failure
+      // already logged itself, but an unexpected throw here (or a non-Error
+      // value) would otherwise leave the cause recorded nowhere.
+      this.logger.error('Preview pipeline threw', error);
       const result = toFailedResult(error);
-      this.ui.showError(`Preview failed: ${result.reason}`);
+      this.surfaceFailure(result);
       return result;
+    }
+  }
+
+  /**
+   * Surface a pipeline failure through the host's error channel — but ONLY when
+   * the host does not render failures in its own surface. A host that advertises
+   * {@link IUIService.rendersPreviewFailures} (e.g. VS Code's in-panel error
+   * state) opts out here so the failure isn't double-surfaced; a host that omits
+   * the flag (web/server) still gets the toast so it never goes dark. This is the
+   * single, centralized failure-surfacing point — steps only log and return their
+   * failure result; the `no-plugin` message is surfaced separately and un-gated
+   * (it has no in-panel equivalent).
+   */
+  private surfaceFailure(result: Extract<PreviewResult, { status: 'failed' }>): void {
+    if (!this.ui.rendersPreviewFailures) {
+      this.ui.showError(result.reason);
     }
   }
 

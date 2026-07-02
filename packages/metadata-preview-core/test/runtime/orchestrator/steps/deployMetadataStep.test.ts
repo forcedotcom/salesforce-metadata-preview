@@ -105,19 +105,21 @@ describe('DeployMetadataStep', () => {
     expect(result.message).toContain('requires a connection');
   });
 
-  it('returns failure and shows UI error when deployment fails', async () => {
-    mockDeployMetadata.mockResolvedValue({
-      response: {
-        success: false
-      }
-    } as any);
+  it('returns a failure result with a human-usable message WITHOUT toasting when deployment fails', async () => {
+    const deployResponse = { response: { success: false } };
+    mockDeployMetadata.mockResolvedValue(deployResponse as any);
     const step = new DeployMetadataStep();
     const context = createContext();
 
     const result = await step.execute(context);
 
     expect(result.success).toBe(false);
-    expect(context.uiService.showError).toHaveBeenCalledWith('Deployment failed. Preview will not be opened.');
+    // The failure result carries the human message (which becomes the engine's
+    // `reason`) and the raw deploy-response object for diagnostics — but the step
+    // no longer toasts; the engine surfaces the failure once (gated).
+    expect(result.message).toBe('Deployment failed. Preview will not be opened.');
+    expect(result.error).toBe(deployResponse);
+    expect(context.uiService.showError).not.toHaveBeenCalled();
   });
 
   it('returns success and persists isDeploymentDone=true via storage when deployment succeeds', async () => {

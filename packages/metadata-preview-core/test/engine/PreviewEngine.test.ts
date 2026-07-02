@@ -140,6 +140,7 @@ describe('PreviewEngine', () => {
     const result = await engine.preview({ filePath: '/no-plugin-file.txt' });
     expect(result).toEqual({ status: 'no-plugin' });
     expect(ui.showError).toHaveBeenCalledWith('No preview plugin handles this file');
+    expect(ui.showError).toHaveBeenCalledTimes(1);
   });
 
   it('preview returns {status: "failed", reason: "org-setup-failed"} when org setup fails with no captured error', async () => {
@@ -148,19 +149,25 @@ describe('PreviewEngine', () => {
       getMetadataUIURL: jest.fn()
     } as any;
     MockedPluginManager.prototype.findPluginForFile = jest.fn().mockReturnValue(plugin);
-    // ok:false with no error (e.g. setup completed without a connection/record).
+    // Engine backstop: a reasonless ok:false (the real orchestrator no longer
+    // emits one, but the engine still defends against it) falls back to the
+    // 'org-setup-failed' sentinel.
     MockedOrchestrator.prototype.setupPreviewOrg = jest.fn().mockResolvedValue({ ok: false });
 
+    const ui = createUI();
     const engine = new PreviewEngine({
       storage: createStorage(),
       projectFiles: createProjectFiles(),
       getSourceConnection: async () => ({}) as Connection,
-      ui: createUI()
+      ui
     });
 
     const result = await engine.preview({ filePath: '/foo.cls' });
     expect(result).toEqual({ status: 'failed', reason: 'org-setup-failed' });
     expect(plugin.getMetadataUIURL).not.toHaveBeenCalled();
+    // Even the sentinel backstop is surfaced once on a web host (flag absent).
+    expect(ui.showError).toHaveBeenCalledTimes(1);
+    expect(ui.showError).toHaveBeenCalledWith('org-setup-failed');
   });
 
   it('preview threads a typed PreviewOrgError out of org setup so the host can route on code/retryable', async () => {
@@ -327,9 +334,10 @@ describe('PreviewEngine', () => {
   });
 
   it('preview returns {status: "failed", reason: <Error.message>} when a pipeline step throws', async () => {
+    const thrown = new Error('plugin blew up');
     const plugin = {
       metadata: { id: 'p', assignPermsets: false },
-      getMetadataUIURL: jest.fn().mockRejectedValue(new Error('plugin blew up'))
+      getMetadataUIURL: jest.fn().mockRejectedValue(thrown)
     } as any;
     MockedPluginManager.prototype.findPluginForFile = jest.fn().mockReturnValue(plugin);
 
@@ -345,11 +353,13 @@ describe('PreviewEngine', () => {
       .mockResolvedValue({ ok: true, handle: { connection, record, stagePlanner: { reportFinal: jest.fn() } } });
 
     const ui = createUI();
+    const logger = createStubLogger();
     const engine = new PreviewEngine({
       storage: createStorage(),
       projectFiles: createProjectFiles(),
       getSourceConnection: async () => ({}) as Connection,
-      ui
+      ui,
+      logger
     });
 
     const result = await engine.preview({ filePath: '/foo.cls' });
@@ -357,13 +367,20 @@ describe('PreviewEngine', () => {
     // A generic (non-PreviewOrg) error never populates `detail` — we do not
     // expose a raw top-level JS stack.
     expect((result as Extract<PreviewResult, { status: 'failed' }>).detail).toBeUndefined();
-    expect(ui.showError).toHaveBeenCalledWith('Preview failed: plugin blew up');
+    // The engine surfaces the failure once, using the verbatim `reason` (no
+    // "Preview failed:" prefix) — the host without rendersPreviewFailures toasts.
+    expect(ui.showError).toHaveBeenCalledWith('plugin blew up');
+    expect(ui.showError).toHaveBeenCalledTimes(1);
+    // The catch path logs the original throwable before mapping, so a thrown
+    // cause is never recorded nowhere.
+    expect(logger.error).toHaveBeenCalledWith('Preview pipeline threw', thrown);
   });
 
-  it('preview maps non-Error throws to {status: "failed", reason: <stringified>}', async () => {
+  it('preview maps a non-Error throw to the fallback reason (never String(obj) → "[object Object]")', async () => {
     const plugin = {
       metadata: { id: 'p', assignPermsets: false },
-      // Throw a non-Error value to exercise the String(error) branch.
+      // Throw a non-Error value. toFailedResult now prefers the fallback reason
+      // over String(error), so a non-Error can never surface as "[object Object]".
       getMetadataUIURL: jest.fn().mockImplementation(async () => {
         throw 'something weird';
       })
@@ -382,16 +399,174 @@ describe('PreviewEngine', () => {
       .mockResolvedValue({ ok: true, handle: { connection, record, stagePlanner: { reportFinal: jest.fn() } } });
 
     const ui = createUI();
+    // Stub logger: the catch path logs the (non-Error) throwable, so a real
+    // console logger would leak the value to stderr during the test run.
     const engine = new PreviewEngine({
       storage: createStorage(),
       projectFiles: createProjectFiles(),
       getSourceConnection: async () => ({}) as Connection,
-      ui
+      ui,
+      logger: createStubLogger()
     });
 
+    // The catch path uses the default fallback ('Preview failed') for a non-Error
+    // throw; the surfaced reason is human-usable, not the raw stringified value.
     const result = await engine.preview({ filePath: '/foo.cls' });
-    expect(result).toEqual({ status: 'failed', reason: 'something weird' });
-    expect(ui.showError).toHaveBeenCalledWith('Preview failed: something weird');
+    expect(result).toEqual({ status: 'failed', reason: 'Preview failed' });
+    expect(ui.showError).toHaveBeenCalledWith('Preview failed');
+  });
+
+  describe('failure surfacing (rendersPreviewFailures capability + reason propagation)', () => {
+    // A UI that advertises the in-panel capability (VS Code); the engine must NOT
+    // toast failures through such a host.
+    const createInPanelUI = (): IUIService & { reportStage: jest.Mock } => ({
+      ...createUI(),
+      rendersPreviewFailures: true
+    });
+
+    const okHandle = () => {
+      const connection = {} as Connection;
+      const record: PreviewOrgRecord = { orgId: 'org', username: 'u', recordId: 'rec', instanceUrl: 'i' };
+      return { ok: true, handle: { connection, record, stagePlanner: { reportFinal: jest.fn() } } };
+    };
+
+    it('deploy-object failure: reason is the step message, NOT "[object Object]"', async () => {
+      const plugin = { metadata: { id: 'p', assignPermsets: false }, getMetadataUIURL: jest.fn() } as any;
+      MockedPluginManager.prototype.findPluginForFile = jest.fn().mockReturnValue(plugin);
+      // The deploy step captures the raw deploy-response OBJECT as `error` and its
+      // human message as `reason`. String(obj) would be "[object Object]"; the
+      // engine must use the fallback `reason` instead.
+      MockedOrchestrator.prototype.setupPreviewOrg = jest.fn().mockResolvedValue({
+        ok: false,
+        error: { response: { success: false } },
+        reason: 'Deployment failed. Preview will not be opened.'
+      });
+
+      const ui = createUI();
+      const engine = new PreviewEngine({
+        storage: createStorage(),
+        projectFiles: createProjectFiles(),
+        getSourceConnection: async () => ({}) as Connection,
+        ui
+      });
+
+      const result = await engine.preview({ filePath: '/foo.cls' });
+      expect(result).toEqual({ status: 'failed', reason: 'Deployment failed. Preview will not be opened.' });
+      expect((result as Extract<PreviewResult, { status: 'failed' }>).reason).not.toBe('[object Object]');
+      // Flag absent → the failure is toasted (web-host guarantee), with the reason.
+      expect(ui.showError).toHaveBeenCalledWith('Deployment failed. Preview will not be opened.');
+    });
+
+    it('no-org failure: reason is the real message, NOT the "org-setup-failed" sentinel', async () => {
+      const plugin = { metadata: { id: 'p', assignPermsets: false }, getMetadataUIURL: jest.fn() } as any;
+      MockedPluginManager.prototype.findPluginForFile = jest.fn().mockReturnValue(plugin);
+      // The get-or-create step returns a failure with a human `reason` but no
+      // captured error (there was no throwable). The engine must surface that
+      // message, not fall back to the sentinel.
+      MockedOrchestrator.prototype.setupPreviewOrg = jest
+        .fn()
+        .mockResolvedValue({ ok: false, reason: 'No org selected for preview' });
+
+      const ui = createUI();
+      const engine = new PreviewEngine({
+        storage: createStorage(),
+        projectFiles: createProjectFiles(),
+        getSourceConnection: async () => ({}) as Connection,
+        ui
+      });
+
+      const result = await engine.preview({ filePath: '/foo.cls' });
+      expect(result).toEqual({ status: 'failed', reason: 'No org selected for preview' });
+      expect((result as Extract<PreviewResult, { status: 'failed' }>).reason).not.toBe('org-setup-failed');
+    });
+
+    it('WEB-HOST GUARANTEE: with the flag ABSENT, a failed preview toasts exactly once', async () => {
+      const plugin = {
+        metadata: { id: 'p', assignPermsets: false },
+        getMetadataUIURL: jest.fn().mockRejectedValue(new Error('kaboom'))
+      } as any;
+      MockedPluginManager.prototype.findPluginForFile = jest.fn().mockReturnValue(plugin);
+      MockedOrchestrator.prototype.setupPreviewOrg = jest.fn().mockResolvedValue(okHandle());
+      MockedOrgUtilsImpl.prototype.getFrontdoorUrl = jest.fn();
+
+      const ui = createUI();
+      expect(ui.rendersPreviewFailures).toBeUndefined();
+      const engine = new PreviewEngine({
+        storage: createStorage(),
+        projectFiles: createProjectFiles(),
+        getSourceConnection: async () => ({}) as Connection,
+        ui,
+        // Stub logger: the catch path logs the thrown error; keep it off stderr.
+        logger: createStubLogger()
+      });
+
+      const result = await engine.preview({ filePath: '/foo.cls' });
+      expect(result).toEqual({ status: 'failed', reason: 'kaboom' });
+      expect(ui.showError).toHaveBeenCalledTimes(1);
+      expect(ui.showError).toHaveBeenCalledWith('kaboom');
+    });
+
+    it('IN-PANEL HOST: with rendersPreviewFailures=true, a failed preview does NOT toast but returns the failed result', async () => {
+      const plugin = {
+        metadata: { id: 'p', assignPermsets: false },
+        getMetadataUIURL: jest.fn().mockRejectedValue(new Error('kaboom'))
+      } as any;
+      MockedPluginManager.prototype.findPluginForFile = jest.fn().mockReturnValue(plugin);
+      MockedOrchestrator.prototype.setupPreviewOrg = jest.fn().mockResolvedValue(okHandle());
+      MockedOrgUtilsImpl.prototype.getFrontdoorUrl = jest.fn();
+
+      const ui = createInPanelUI();
+      const engine = new PreviewEngine({
+        storage: createStorage(),
+        projectFiles: createProjectFiles(),
+        getSourceConnection: async () => ({}) as Connection,
+        ui,
+        // Stub logger: the catch path logs the thrown error; keep it off stderr.
+        logger: createStubLogger()
+      });
+
+      const result = await engine.preview({ filePath: '/foo.cls' });
+      // The result is still returned so the host can render its in-panel error…
+      expect(result).toEqual({ status: 'failed', reason: 'kaboom' });
+      // …but the engine does NOT toast (the host owns the failure surface).
+      expect(ui.showError).not.toHaveBeenCalled();
+    });
+
+    it('IN-PANEL HOST: an org-setup failure also does NOT toast', async () => {
+      const plugin = { metadata: { id: 'p', assignPermsets: false }, getMetadataUIURL: jest.fn() } as any;
+      MockedPluginManager.prototype.findPluginForFile = jest.fn().mockReturnValue(plugin);
+      MockedOrchestrator.prototype.setupPreviewOrg = jest
+        .fn()
+        .mockResolvedValue({ ok: false, reason: 'No org selected for preview' });
+
+      const ui = createInPanelUI();
+      const engine = new PreviewEngine({
+        storage: createStorage(),
+        projectFiles: createProjectFiles(),
+        getSourceConnection: async () => ({}) as Connection,
+        ui
+      });
+
+      const result = await engine.preview({ filePath: '/foo.cls' });
+      expect(result).toEqual({ status: 'failed', reason: 'No org selected for preview' });
+      expect(ui.showError).not.toHaveBeenCalled();
+    });
+
+    it('no-plugin ALWAYS toasts, regardless of rendersPreviewFailures (no in-panel equivalent)', async () => {
+      MockedPluginManager.prototype.findPluginForFile = jest.fn().mockReturnValue(undefined);
+      const ui = createInPanelUI();
+      const engine = new PreviewEngine({
+        storage: createStorage(),
+        projectFiles: createProjectFiles(),
+        getSourceConnection: async () => ({}) as Connection,
+        ui
+      });
+
+      const result = await engine.preview({ filePath: '/no-plugin-file.txt' });
+      expect(result).toEqual({ status: 'no-plugin' });
+      // The no-plugin message is un-gated: it toasts even for an in-panel host.
+      expect(ui.showError).toHaveBeenCalledWith('No preview plugin handles this file');
+    });
   });
 
   it('markDirty delegates to OrgManager.markPreviewOrgDirty', async () => {

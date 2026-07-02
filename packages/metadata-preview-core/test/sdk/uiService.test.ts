@@ -383,6 +383,33 @@ describe('IUIService', () => {
     });
   });
 
+  describe('rendersPreviewFailures (optional)', () => {
+    it('a service WITHOUT rendersPreviewFailures stays valid (undefined → core toasts failures)', () => {
+      // Additive, non-breaking: omitting the flag is a valid IUIService and keeps
+      // today's behavior (core surfaces failures for such web/server hosts).
+      const uiService: IUIService = {
+        showError: jest.fn(),
+        showWarning: jest.fn(),
+        showInfo: jest.fn(),
+        withProgress: jest.fn()
+      };
+
+      expect(uiService.rendersPreviewFailures).toBeUndefined();
+    });
+
+    it('a service MAY advertise rendersPreviewFailures = true (in-panel host opts out of core toasts)', () => {
+      const uiService: IUIService = {
+        showError: jest.fn(),
+        showWarning: jest.fn(),
+        showInfo: jest.fn(),
+        withProgress: jest.fn(),
+        rendersPreviewFailures: true
+      };
+
+      expect(uiService.rendersPreviewFailures).toBe(true);
+    });
+  });
+
   describe('multiple method calls', () => {
     it('should support chaining multiple UI operations', async () => {
       const mockShowError = jest.fn();

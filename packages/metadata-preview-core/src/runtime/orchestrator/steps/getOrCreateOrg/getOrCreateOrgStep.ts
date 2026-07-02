@@ -58,9 +58,11 @@ export class GetOrCreateOrgStep extends BaseSetupStep {
     );
 
     if (!handle) {
+      // Log and return the failure result carrying the human-usable message; the
+      // engine surfaces it once (gated on rendersPreviewFailures) and uses this
+      // `message` as the `reason`, so the sentinel never leaks into the UI.
       const errorMessage = 'No org selected for preview';
       log.warn(errorMessage);
-      context.uiService.showError(errorMessage);
       return this.createFailureResult(errorMessage);
     }
 

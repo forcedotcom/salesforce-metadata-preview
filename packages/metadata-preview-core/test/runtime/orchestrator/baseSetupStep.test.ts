@@ -205,7 +205,7 @@ describe('BaseSetupStep', () => {
     expect(delays.every(d => (d ?? 0) <= 60000)).toBe(true);
   });
 
-  it('returns failure result on unhandled error and shows UI error', async () => {
+  it('returns the failure result on an unhandled error WITHOUT toasting (surfacing is centralized in the engine)', async () => {
     const step = new TestStep({ maxRetries: 0, timeout: 0 });
     const context = createContext();
     const error = new Error('boom');
@@ -214,8 +214,11 @@ describe('BaseSetupStep', () => {
     const result = await step.execute(context);
 
     expect(result.success).toBe(false);
+    // The human-usable message rides on the result; the engine surfaces it once
+    // (gated on the host's rendersPreviewFailures), so the step must NOT toast.
     expect(result.message).toBe('boom');
-    expect((context.uiService.showError as jest.Mock).mock.calls[0][0]).toContain("Step 'testStep' failed: boom");
+    expect(result.error).toBe(error);
+    expect(context.uiService.showError).not.toHaveBeenCalled();
   });
 
   it('fails with timeout error when execution exceeds timeout', async () => {
