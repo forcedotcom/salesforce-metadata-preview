@@ -23,9 +23,19 @@
       {
         "command": "sf.metadata.preview",
         "title": "Preview in Org"
+      },
+      {
+        "command": "sf.metadata.preview.isSupported",
+        "title": "Is Metadata Preview Supported"
       }
     ],
     "menus": {
+      "commandPalette": [
+        {
+          "command": "sf.metadata.preview.isSupported",
+          "when": "false"
+        }
+      ],
       "editor/title": [
         {
           "command": "sf.metadata.preview",

@@ -11,6 +11,13 @@ The package exposes:
 - The plugin-author surface: `PreviewPlugin`, `PluginMetadata`, `PluginOrgContext`, `SObjectRecord`, `SalesforceError` / `isSalesforceError`. (Plugins log via `orgContext.logger` — the engine-supplied, per-plugin-tagged `ILogger` on `PluginOrgContext`.)
 - The typed preview-org error hierarchy and helpers: `PreviewOrgError` (abstract base), `PreviewOrgIneligibleError`, `PreviewOrgTemporarilyUnavailableError`, `PreviewOrgCreationFailedError`, `PreviewOrgExpiredError`, the guards `isPreviewOrgError` / `isRetryablePreviewOrgError`, and the constants `PREVIEW_TEMPORARILY_UNAVAILABLE_CODE`, `PREVIEW_TEMPORARILY_UNAVAILABLE_MESSAGE`, `PREVIEW_ELIGIBILITY_MESSAGES`. (`preview()` itself returns `{ status: 'failed', reason }`; these let hosts `instanceof`-check to map failures to specific HTTP statuses.)
   - The `failed` result variant is `{ status: 'failed'; reason: string; code?: string; retryable?: boolean; errorCode?: string; detail?: string }`. `reason` is **always human-usable** — for a failure whose captured error is not an `Error` instance (e.g. the raw deploy-response object) the engine prefers the failing step's message over `String(error)`, so `reason` never degrades to `"[object Object]"` or leaks an internal sentinel. `code`/`retryable`/`errorCode` carry the typed classification when the failure came from a `PreviewOrgError` (absent for generic failures). `detail?` is an optional diagnostic detail chain lifted from that typed error's `cause` — its `stack`, falling back to its `message` — present **only** when the `PreviewOrgError` carried a `cause`, and absent otherwise (generic errors and typed errors with no cause). It is diagnostic detail (never a raw top-level JS stack); hosts render it in an optional collapsible section.
-- The seven built-in metadata plugins and `getAllPlugins()`.
+- The seven file-backed built-in metadata plugins, a home plugin (`salesforce.home`, empty `filePatterns` so it never
+  matches a file — selected only by the engine's no-file branch), and `getAllPlugins()`.
+
+`PreviewEngine.preview({ filePath })` takes an **optional** `filePath` (`{ filePath?: string }`). When present, the
+engine resolves the file-backed plugin (returning `{ status: 'no-plugin' }` when none matches). When **omitted** (a
+no-file invocation), the engine selects the home plugin explicitly and runs the same provision→frontdoor path, opening
+the org's home page (`/lightning/page/home`). Widening a required parameter to optional is non-breaking for callers
+that always pass `filePath`.
 
 The runtime classes (`OrgManager`, `PreviewOrchestrator`, the steps, `OrgUtilsImpl`, `createOrg`, `PluginManager`) are intentionally not part of the public surface — hosts only need the `PreviewEngine` constructor and the interfaces above.

@@ -569,6 +569,94 @@ describe('PreviewEngine', () => {
     });
   });
 
+  describe('no-file (home-page) invocation', () => {
+    const homePlugin = {
+      metadata: { id: 'salesforce.home', assignPermsets: false },
+      getMetadataUIURL: jest.fn().mockResolvedValue('/lightning/page/home')
+    } as any;
+
+    it('selects the home plugin BY ID (not findPlugin) and returns {status:"ok"} for the home frontdoor', async () => {
+      const getPluginById = jest.fn().mockReturnValue(homePlugin);
+      MockedPluginManager.prototype.getPluginById = getPluginById;
+      const findPluginForFile = jest.fn();
+      MockedPluginManager.prototype.findPluginForFile = findPluginForFile;
+
+      const connection = {} as Connection;
+      const record: PreviewOrgRecord = { orgId: 'org', username: 'u', recordId: 'rec', instanceUrl: 'i' };
+      const reportFinal = jest.fn();
+      MockedOrchestrator.prototype.setupPreviewOrg = jest
+        .fn()
+        .mockResolvedValue({ ok: true, handle: { connection, record, stagePlanner: { reportFinal } } });
+      MockedOrgUtilsImpl.prototype.getFrontdoorUrl = jest
+        .fn()
+        .mockResolvedValue('https://x.salesforce.com/secur/frontdoor.jsp?retURL=/lightning/page/home');
+
+      const engine = new PreviewEngine({
+        storage: createStorage(),
+        projectFiles: createProjectFiles(),
+        getSourceConnection: async () => ({}) as Connection,
+        ui: createUI()
+      });
+
+      const result = await engine.preview({});
+      expect(getPluginById).toHaveBeenCalledWith('salesforce.home');
+      // The home plugin is selected explicitly — never via glob matching.
+      expect(findPluginForFile).not.toHaveBeenCalled();
+      // The home plugin ignores its file argument; the engine passes ''.
+      expect(homePlugin.getMetadataUIURL).toHaveBeenCalledWith(expect.any(OrgUtilsImpl), '');
+      expect(result).toEqual({
+        status: 'ok',
+        frontdoorUrl: 'https://x.salesforce.com/secur/frontdoor.jsp?retURL=/lightning/page/home'
+      });
+    });
+
+    it('preview({filePath: undefined}) is equivalent to the no-file invocation', async () => {
+      const getPluginById = jest.fn().mockReturnValue(homePlugin);
+      MockedPluginManager.prototype.getPluginById = getPluginById;
+      MockedPluginManager.prototype.findPluginForFile = jest.fn();
+
+      const connection = {} as Connection;
+      const record: PreviewOrgRecord = { orgId: 'org', username: 'u', recordId: 'rec', instanceUrl: 'i' };
+      MockedOrchestrator.prototype.setupPreviewOrg = jest
+        .fn()
+        .mockResolvedValue({ ok: true, handle: { connection, record, stagePlanner: { reportFinal: jest.fn() } } });
+      MockedOrgUtilsImpl.prototype.getFrontdoorUrl = jest.fn().mockResolvedValue('https://x/secur/frontdoor.jsp');
+
+      const engine = new PreviewEngine({
+        storage: createStorage(),
+        projectFiles: createProjectFiles(),
+        getSourceConnection: async () => ({}) as Connection,
+        ui: createUI()
+      });
+
+      const result = await engine.preview({ filePath: undefined });
+      expect(getPluginById).toHaveBeenCalledWith('salesforce.home');
+      expect(result).toEqual({ status: 'ok', frontdoorUrl: 'https://x/secur/frontdoor.jsp' });
+    });
+
+    it('defensively returns {status:"no-plugin"} if the home plugin is missing from the registry', async () => {
+      // Guards a misconfigured registry (home plugin not registered) rather than
+      // a reachable user path — but the branch must be covered.
+      MockedPluginManager.prototype.getPluginById = jest.fn().mockReturnValue(undefined);
+      const ui = createUI();
+      const logger = createStubLogger();
+      const engine = new PreviewEngine({
+        storage: createStorage(),
+        projectFiles: createProjectFiles(),
+        getSourceConnection: async () => ({}) as Connection,
+        logger,
+        ui
+      });
+
+      const result = await engine.preview({});
+      expect(result).toEqual({ status: 'no-plugin' });
+      // Surfaces a home-specific message (not the file-oriented one) and logs
+      // the misconfiguration so it is diagnosable.
+      expect(ui.showError).toHaveBeenCalledWith('Preview is unavailable: the home-page plugin is not registered');
+      expect(logger.error).toHaveBeenCalledWith('Home preview plugin (salesforce.home) is not registered');
+    });
+  });
+
   it('markDirty delegates to OrgManager.markPreviewOrgDirty', async () => {
     const markPreviewOrgDirty = jest.fn().mockResolvedValue(undefined);
     MockedOrgManager.prototype.markPreviewOrgDirty = markPreviewOrgDirty;

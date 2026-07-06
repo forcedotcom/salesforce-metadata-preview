@@ -124,7 +124,7 @@ export class PreviewEngine {
   }
 
   /**
-   * Run the preview pipeline for a single file.
+   * Run the preview pipeline.
    *
    * Returns a {@link PreviewResult} discriminated union the host can map to
    * its surface (an HTTP status for a web/server host, `simpleBrowser.show`
@@ -134,14 +134,48 @@ export class PreviewEngine {
    *  - `{ status: 'ok', frontdoorUrl }` — pipeline succeeded; open the URL.
    *  - `{ status: 'no-plugin' }` — no plugin handles the file (404 / 422).
    *  - `{ status: 'failed', reason }` — pipeline threw or a step failed (5xx).
+   *
+   * `filePath` is optional: when omitted (a no-file invocation, e.g. the
+   * Agentforce Vibes "Create preview org" home-page entry point), the engine
+   * selects the home plugin EXPLICITLY by id — NOT via `findPlugin`'s glob
+   * matching, since the home plugin's `filePatterns` is empty and never matches
+   * a file — and runs the same provision→frontdoor path, opening the org's
+   * home page. When `filePath` is present, behavior is unchanged: `findPlugin`
+   * resolves the file-backed plugin, guarding `no-plugin` when none matches.
    */
-  async preview({ filePath }: { filePath: string }): Promise<PreviewResult> {
+  async preview({ filePath }: { filePath?: string }): Promise<PreviewResult> {
+    if (filePath === undefined) {
+      // No-file invocation → home-page preview. The home plugin ignores the
+      // file argument, so pass an empty string; the shared runner provisions
+      // the org and frontdoors '/lightning/page/home'.
+      const homePlugin = this.pluginManager.getPluginById('salesforce.home');
+      if (!homePlugin) {
+        // Defensive: the home plugin is registered in getAllPlugins(); reaching
+        // here means a misconfigured registry, not a user action. Log it so the
+        // misconfiguration is diagnosable rather than silently surfacing a
+        // file-oriented error for a no-file request.
+        this.logger.error('Home preview plugin (salesforce.home) is not registered');
+        this.ui.showError('Preview is unavailable: the home-page plugin is not registered');
+        return { status: 'no-plugin' };
+      }
+      return this.runPreview(homePlugin, '');
+    }
+
     const plugin = this.findPlugin(filePath);
     if (!plugin) {
       this.ui.showError('No preview plugin handles this file');
       return { status: 'no-plugin' };
     }
 
+    return this.runPreview(plugin, filePath);
+  }
+
+  /**
+   * Shared provision→frontdoor pipeline for an already-selected plugin. Both
+   * the file-backed path and the no-file home path route here so the org
+   * setup, stage reporting, URL resolution, and failure mapping stay identical.
+   */
+  private async runPreview(plugin: PreviewPlugin, filePath: string): Promise<PreviewResult> {
     try {
       const outcome = await this.orchestrator.setupPreviewOrg(plugin.metadata.assignPermsets ?? false);
       if (!outcome.ok) {
