@@ -323,6 +323,47 @@ describe('createOrg', () => {
     expect(save).not.toHaveBeenCalled();
   });
 
+  it('translates a sandbox-ineligibility rejection (FUNCTIONALITY_DISABLED) into a non-retryable PreviewOrgIneligibleError', async () => {
+    // The real create() rejection when the source org is not an eligible
+    // sandbox: the server's validateEnvironment() throws HTTP 400 with
+    // errorCode FUNCTIONALITY_DISABLED and one of the "only available for..."
+    // messages. It must surface verbatim, never retryable — a different sandbox
+    // is required, so a retry with the same identity would fail identically.
+    const serverMessage = 'Preview functionality is only available for Hyperforce sandboxes';
+    const sfError = Object.assign(new Error(serverMessage), {
+      errorCode: 'FUNCTIONALITY_DISABLED',
+      name: 'FUNCTIONALITY_DISABLED'
+    });
+
+    const sourceConnection = {
+      getAuthInfoFields: jest.fn(() => ({ orgId: '00Dsrc000000000AAA' })),
+      identity: jest.fn(async () => ({ organization_id: '00Dsrc000000000AAA', user_id: '005src000000000AAA' })),
+      tooling: {
+        sobject: jest.fn(() => ({
+          create: jest.fn(async () => {
+            throw sfError;
+          })
+        }))
+      }
+    } as unknown as Connection;
+
+    const { storage, save } = createStorage();
+    let caught: unknown;
+    try {
+      await createOrg(sourceConnection, storage, logger);
+    } catch (e) {
+      caught = e;
+    }
+
+    expect(caught).toBeInstanceOf(PreviewOrgIneligibleError);
+    const e = caught as PreviewOrgIneligibleError;
+    expect(e.message).toBe(serverMessage);
+    expect(e.errorCode).toBe('FUNCTIONALITY_DISABLED');
+    expect(e.retryable).toBe(false);
+    // A rejected create never provisions an org, so nothing is persisted.
+    expect(save).not.toHaveBeenCalled();
+  });
+
   it('rethrows non-Salesforce create() errors unchanged', async () => {
     const generic = new Error('network down');
     const sourceConnection = {
@@ -768,18 +809,15 @@ describe('createOrg', () => {
     });
 
     it('swallows ECONNRESET and continues polling', async () => {
-      const retrieve = jest
-        .fn()
-        .mockRejectedValueOnce(new Error('read ECONNRESET'))
-        .mockResolvedValueOnce({
-          Status: 'CREATED',
-          PreviewOrg: '00Dprv000000000',
-          User: '005src000000000AAA',
-          Username: 'u@example.com',
-          LoginUrl: 'https://x.salesforce.com',
-          AccessToken: 'tok',
-          ExpirationDate: '2027-01-01T00:00:00.000Z'
-        });
+      const retrieve = jest.fn().mockRejectedValueOnce(new Error('read ECONNRESET')).mockResolvedValueOnce({
+        Status: 'CREATED',
+        PreviewOrg: '00Dprv000000000',
+        User: '005src000000000AAA',
+        Username: 'u@example.com',
+        LoginUrl: 'https://x.salesforce.com',
+        AccessToken: 'tok',
+        ExpirationDate: '2027-01-01T00:00:00.000Z'
+      });
       const sourceConnection = networkPollerConnection(retrieve);
 
       (jest.spyOn(PollingClient, 'create') as any).mockImplementation(async (options: any) => ({
