@@ -236,4 +236,13 @@ export class PreviewEngine {
   async deleteAll(): Promise<void> {
     await this.orgManager.deleteAllPreviewOrgs();
   }
+
+  /**
+   * Whether a non-expired preview org already exists for the current source org +
+   * project (expiry-only; no network round-trip). See
+   * {@link OrgManager.hasValidPreviewOrg} for the false-positive tradeoff.
+   */
+  async hasValidPreviewOrg(): Promise<boolean> {
+    return this.orgManager.hasValidPreviewOrg();
+  }
 }

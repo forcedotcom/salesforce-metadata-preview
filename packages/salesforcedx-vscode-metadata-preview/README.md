@@ -47,6 +47,12 @@ Support comes from `@salesforce/metadata-preview-core` and currently includes:
   `filePath` and returns `boolean` — whether any plugin handles that path (a thin wrapper over the engine's plugin
   lookup). An empty or non-string argument returns `false`. Intended for callers (e.g. Agentforce Vibes) to gate a
   per-file "preview in an org" action; not a human-facing action.
+- `sf.metadata.preview.hasValidOrg` - a **programmatic-only** probe (palette-hidden via `when: false`) that takes **no
+  arguments** and returns `{ hasValidOrg: boolean }` — whether a non-expired preview org already exists for the current
+  source org + project, judged expiry-only with no network round-trip (a thin wrapper over
+  `PreviewEngine.hasValidPreviewOrg`). The return is an **object**, not a bare boolean, so the contract can gain fields
+  later without breaking a caller's type narrowing. Intended for cross-repo callers (e.g. Agentforce Vibes) to seed
+  their preview-org state as "openable"; not a human-facing action.
 
 ### Loading panel lifecycle
 

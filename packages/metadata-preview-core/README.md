@@ -20,4 +20,10 @@ no-file invocation), the engine selects the home plugin explicitly and runs the 
 the org's home page (`/lightning/page/home`). Widening a required parameter to optional is non-breaking for callers
 that always pass `filePath`.
 
-The runtime classes (`OrgManager`, `PreviewOrchestrator`, the steps, `OrgUtilsImpl`, `createOrg`, `PluginManager`) are intentionally not part of the public surface — hosts only need the `PreviewEngine` constructor and the interfaces above.
+`PreviewEngine.hasValidPreviewOrg(): Promise<boolean>` answers whether a non-expired preview org already exists for the
+current source org + project **without a network round-trip** (expiry-only). It reuses the cheap reuse pre-filter but
+deliberately stops before the authoritative Tooling liveness probe — a rare, self-healing false positive (record fresh
+by the clock, token rotated server-side) is corrected transparently on the actual open path (`preview()`). Callers use
+it to seed preview-org UI as "openable" cheaply; it sits alongside `markDirty()` and `deleteAll()`.
+
+The runtime classes (`OrgManager`, `PreviewOrchestrator`, the steps, `OrgUtilsImpl`, `createOrg`, `PluginManager`) are intentionally not part of the public surface — hosts only need the `PreviewEngine` constructor and the interfaces above. `OrgManager` now exposes `hasValidPreviewOrg()` as a network-free query backing the engine method above.

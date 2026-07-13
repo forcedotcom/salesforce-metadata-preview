@@ -684,4 +684,18 @@ describe('PreviewEngine', () => {
     await engine.deleteAll();
     expect(deleteAllPreviewOrgs).toHaveBeenCalled();
   });
+
+  it('hasValidPreviewOrg delegates to OrgManager.hasValidPreviewOrg', async () => {
+    const hasValidPreviewOrg = jest.fn().mockResolvedValue(true);
+    MockedOrgManager.prototype.hasValidPreviewOrg = hasValidPreviewOrg;
+
+    const engine = new PreviewEngine({
+      storage: createStorage(),
+      projectFiles: createProjectFiles(),
+      getSourceConnection: async () => ({}) as Connection
+    });
+
+    await expect(engine.hasValidPreviewOrg()).resolves.toBe(true);
+    expect(hasValidPreviewOrg).toHaveBeenCalled();
+  });
 });

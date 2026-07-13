@@ -7,13 +7,15 @@ const previewMock = jest.fn();
 const findPluginMock = jest.fn();
 const markDirtyMock = jest.fn();
 const deleteAllMock = jest.fn();
+const hasValidPreviewOrgMock = jest.fn();
 
 jest.mock('@salesforce/metadata-preview-core', () => ({
   PreviewEngine: jest.fn().mockImplementation(() => ({
     preview: previewMock,
     findPlugin: findPluginMock,
     markDirty: markDirtyMock,
-    deleteAll: deleteAllMock
+    deleteAll: deleteAllMock,
+    hasValidPreviewOrg: hasValidPreviewOrgMock
   }))
 }));
 
@@ -60,15 +62,17 @@ const createContext = () =>
     subscriptions: []
   }) as any;
 
-// The extension registers TWO commands (sf.metadata.preview and
-// sf.metadata.preview.isSupported). Key captured handlers by command id so a
-// test can drive each independently — capturing "the last registered handler"
-// would otherwise return the isSupported probe for a preview-command test.
+// The extension registers several commands (sf.metadata.preview,
+// sf.metadata.preview.isSupported, sf.metadata.preview.hasValidOrg). Key captured
+// handlers by command id so a test can drive each independently — capturing "the
+// last registered handler" would otherwise return the wrong probe for a test.
 const commandHandlers = new Map<string, (...args: any[]) => any>();
 const getPreviewHandler = (): ((uri?: vscode.Uri) => Promise<any>) =>
   commandHandlers.get('sf.metadata.preview') as (uri?: vscode.Uri) => Promise<any>;
 const getIsSupportedHandler = (): ((filePath: string) => boolean) =>
   commandHandlers.get('sf.metadata.preview.isSupported') as (filePath: string) => boolean;
+const getHasValidOrgHandler = (): (() => Promise<{ hasValidOrg: boolean }>) =>
+  commandHandlers.get('sf.metadata.preview.hasValidOrg') as () => Promise<{ hasValidOrg: boolean }>;
 
 describe('extension', () => {
   beforeEach(() => {
@@ -83,6 +87,7 @@ describe('extension', () => {
     previewMock.mockResolvedValue({ status: 'no-plugin' });
     markDirtyMock.mockResolvedValue(undefined);
     deleteAllMock.mockResolvedValue(undefined);
+    hasValidPreviewOrgMock.mockResolvedValue(false);
     (vscode.commands.executeCommand as jest.Mock).mockResolvedValue(undefined);
     (vscode.window.onDidChangeActiveTextEditor as jest.Mock).mockImplementation(() => ({
       dispose: jest.fn()
@@ -631,6 +636,20 @@ describe('extension', () => {
     expect(findPluginMock).not.toHaveBeenCalled();
     // A bad call site leaves a breadcrumb rather than failing silently.
     expect(channel.appendLine).toHaveBeenCalledWith(expect.stringContaining('non-usable path argument'));
+  });
+
+  it('hasValidOrg returns { hasValidOrg } from engine.hasValidPreviewOrg', async () => {
+    const channel = { appendLine: jest.fn(), show: jest.fn(), dispose: jest.fn() };
+    (vscode.window.createOutputChannel as jest.Mock).mockReturnValue(channel);
+    (vscode.workspace as any).workspaceFolders = undefined;
+    (vscode.window as any).activeTextEditor = undefined;
+    hasValidPreviewOrgMock.mockResolvedValue(true);
+
+    activate(createContext());
+    const hasValidOrg = getHasValidOrgHandler();
+
+    await expect(hasValidOrg()).resolves.toEqual({ hasValidOrg: true });
+    expect(hasValidPreviewOrgMock).toHaveBeenCalled();
   });
 
   it('projectId is sha256 hex of workspace root path', () => {

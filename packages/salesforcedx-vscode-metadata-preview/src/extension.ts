@@ -195,6 +195,18 @@ export function activate(context: vscode.ExtensionContext): void {
     })
   );
 
+  // A programmatic-only probe (no palette entry — `when: false` in package.json)
+  // so a caller can seed its own preview-org UI as "openable" when a reusable org
+  // already exists, without a network round-trip. Returns an OBJECT, not a bare
+  // boolean, so the wire contract can grow (e.g. `expiresAt?`, `orgId?`) later
+  // without breaking a consumer's `typeof result.hasValidOrg === 'boolean'`.
+  context.subscriptions.push(
+    vscode.commands.registerCommand(
+      'sf.metadata.preview.hasValidOrg',
+      async (): Promise<{ hasValidOrg: boolean }> => ({ hasValidOrg: await engine.hasValidPreviewOrg() })
+    )
+  );
+
   // Editor-button context key — controls when the "Preview in Org" title
   // button appears.
   const updateContext = (editor: vscode.TextEditor | undefined): void => {
