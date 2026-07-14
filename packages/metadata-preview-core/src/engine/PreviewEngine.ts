@@ -30,10 +30,19 @@ import { OrgUtilsImpl } from '../runtime/utils/orgUtilsImpl';
  * over `String(error)` so the surfaced `reason` never degrades to
  * `"[object Object]"`. Callers pass a human-usable fallback (the failing step's
  * message via `outcome.reason`); `reason` is thus always human-usable.
+ *
+ * `detail` and `fixable` come from the orchestrator outcome (a step's formatted
+ * diagnostic chain and its agent-repairable flag). For a typed error the cause's
+ * own stack takes precedence for `detail` (falling back to the orchestrator
+ * detail); `fixable` is threaded straight through — it's set only by the deploy
+ * step, so typed preview-org lifecycle errors leave it undefined (correct: those
+ * are not user-code errors an agent can repair).
  */
 const toFailedResult = (
   error: unknown,
-  fallbackReason = 'Preview failed'
+  fallbackReason = 'Preview failed',
+  detail?: string,
+  fixable?: boolean
 ): Extract<PreviewResult, { status: 'failed' }> => {
   if (isPreviewOrgError(error)) {
     // `cause` is stored as a property on the base class (the ES2022 `Error`
@@ -41,18 +50,19 @@ const toFailedResult = (
     // the `Error` type here — read it through a cast. Only lift a diagnostic
     // chain when the cause is a real `Error` (its stack, else its message).
     const cause = (error as Error & { cause?: unknown }).cause;
-    const detail = cause instanceof Error ? (cause.stack ?? cause.message) : undefined;
+    const errorDetail = cause instanceof Error ? (cause.stack ?? cause.message) : undefined;
     return {
       status: 'failed',
       reason: error.message,
       code: error.code,
       retryable: error.retryable,
       errorCode: error.errorCode,
-      detail
+      detail: errorDetail ?? detail,
+      fixable
     };
   }
   const reason = error instanceof Error ? error.message : fallbackReason;
-  return { status: 'failed', reason };
+  return { status: 'failed', reason, detail, fixable };
 };
 
 /**
@@ -182,7 +192,12 @@ export class PreviewEngine {
         // Carry the typed classification out so the host can route on
         // code/retryable; falls back to the failing step's message (`reason`) so
         // the surfaced reason is human-usable even for a non-Error capture.
-        const result = toFailedResult(outcome.error, outcome.reason ?? 'org-setup-failed');
+        const result = toFailedResult(
+          outcome.error,
+          outcome.reason ?? 'org-setup-failed',
+          outcome.detail,
+          outcome.fixable
+        );
         this.surfaceFailure(result);
         return result;
       }

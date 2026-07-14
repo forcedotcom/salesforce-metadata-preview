@@ -224,7 +224,13 @@ describe('PreviewLoadingPanel inline error script (XSS regression)', () => {
    * generated error HTML) against a fake DOM, then dispatch an `{type:'error'}`
    * payload. Returns the harness so tests can inspect the DOM + the posts.
    */
-  const runErrorScript = (payload: { title: string; message: string; showRetry: boolean; detail?: string }) => {
+  const runErrorScript = (payload: {
+    title: string;
+    message: string;
+    showRetry: boolean;
+    detail?: string;
+    showFixWithVibes?: boolean;
+  }) => {
     const panelMock = {
       webview: { html: '', postMessage: jest.fn(), onDidReceiveMessage: jest.fn(() => ({ dispose: jest.fn() })) },
       dispose: jest.fn()
@@ -234,7 +240,13 @@ describe('PreviewLoadingPanel inline error script (XSS regression)', () => {
     // Flip to the error layout so the shipped error HTML (and its script) is what
     // we boot — not a copy.
     panel.showError(
-      { title: payload.title, message: payload.message, showRetry: payload.showRetry, detail: payload.detail },
+      {
+        title: payload.title,
+        message: payload.message,
+        showRetry: payload.showRetry,
+        detail: payload.detail,
+        showFixWithVibes: payload.showFixWithVibes
+      },
       jest.fn()
     );
 
@@ -244,6 +256,7 @@ describe('PreviewLoadingPanel inline error script (XSS regression)', () => {
     const titleEl = new FakeElement('h1', win);
     const messageEl = new FakeElement('p', win);
     const retryEl = new FakeElement('button', win, 'retry hidden');
+    const fixVibesEl = new FakeElement('button', win, 'retry hidden');
     const stacktraceEl = new FakeElement('details', win, 'stacktrace hidden');
     const detailEl = new FakeElement('pre', win);
 
@@ -251,6 +264,7 @@ describe('PreviewLoadingPanel inline error script (XSS regression)', () => {
       'error-title': titleEl,
       'error-message': messageEl,
       'error-retry': retryEl,
+      'error-fix-vibes': fixVibesEl,
       'error-stacktrace': stacktraceEl,
       'error-detail': detailEl
     };
@@ -277,7 +291,7 @@ describe('PreviewLoadingPanel inline error script (XSS regression)', () => {
     const postedOnLoad = [...posted];
     messageHandler?.({ data: { type: 'error', ...payload } });
 
-    return { win: fakeWindow, titleEl, messageEl, retryEl, stacktraceEl, detailEl, posted, postedOnLoad };
+    return { win: fakeWindow, titleEl, messageEl, retryEl, fixVibesEl, stacktraceEl, detailEl, posted, postedOnLoad };
   };
 
   it('renders a hostile message AND hostile detail as inert TEXT and never executes their markup', () => {
@@ -335,5 +349,50 @@ describe('PreviewLoadingPanel inline error script (XSS regression)', () => {
   it('posts a {type:"ready"} handshake on load so the host re-posts the error payload', () => {
     const { postedOnLoad } = runErrorScript({ title: 't', message: 'm', showRetry: false });
     expect(postedOnLoad).toContainEqual({ type: 'ready' });
+  });
+
+  it('un-hides the Fix with Vibes button ONLY when showFixWithVibes is true', () => {
+    const { fixVibesEl } = runErrorScript({
+      title: 't',
+      message: 'm',
+      showRetry: false,
+      detail: 'MyClass.cls: Unexpected token (42:0)',
+      showFixWithVibes: true
+    });
+    expect(fixVibesEl.classList.contains('hidden')).toBe(false);
+  });
+
+  it('keeps the Fix with Vibes button hidden for a non-deploy failure that carries detail but no flag', () => {
+    // A preview-org lifecycle failure surfaces `detail` (its cause stack) but is
+    // not agent-repairable, so the button must stay hidden — gated on the flag,
+    // not on `detail` presence.
+    const { fixVibesEl, stacktraceEl } = runErrorScript({
+      title: 't',
+      message: 'm',
+      showRetry: false,
+      detail: 'Error: org expired\n    at somewhere',
+      showFixWithVibes: undefined
+    });
+    // The stack trace is shown (detail present) but the button is not.
+    expect(stacktraceEl.classList.contains('hidden')).toBe(false);
+    expect(fixVibesEl.classList.contains('hidden')).toBe(true);
+  });
+
+  it('keeps the Fix with Vibes button hidden when there is no detail', () => {
+    const { fixVibesEl } = runErrorScript({ title: 't', message: 'm', showRetry: false, showFixWithVibes: false });
+    expect(fixVibesEl.classList.contains('hidden')).toBe(true);
+  });
+
+  it('posts {type:"fix-with-vibes", text} with the detail text when the button is clicked', () => {
+    const detail = 'MyClass.cls: Unexpected token (42:0)';
+    const { fixVibesEl, posted } = runErrorScript({
+      title: 't',
+      message: 'm',
+      showRetry: false,
+      detail,
+      showFixWithVibes: true
+    });
+    fixVibesEl.dispatch('click');
+    expect(posted).toContainEqual({ type: 'fix-with-vibes', text: detail });
   });
 });

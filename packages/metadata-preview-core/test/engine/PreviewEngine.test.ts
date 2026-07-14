@@ -253,6 +253,90 @@ describe('PreviewEngine', () => {
     expect(result.detail).toBe('no-stack cause');
   });
 
+  it('lifts orchestrator detail and fixable into a deploy failure result', async () => {
+    const plugin = {
+      metadata: { id: 'p', assignPermsets: false },
+      getMetadataUIURL: jest.fn()
+    } as any;
+    MockedPluginManager.prototype.findPluginForFile = jest.fn().mockReturnValue(plugin);
+    // A deploy failure carries a formatted summary as `detail` and `fixable`.
+    MockedOrchestrator.prototype.setupPreviewOrg = jest.fn().mockResolvedValue({
+      ok: false,
+      error: { response: { success: false } },
+      reason: 'Deployment failed. Preview will not be opened.',
+      detail: 'MyClass.cls: Unexpected token (42:0)',
+      fixable: true
+    });
+
+    const engine = new PreviewEngine({
+      storage: createStorage(),
+      projectFiles: createProjectFiles(),
+      getSourceConnection: async () => ({}) as Connection,
+      ui: createUI()
+    });
+
+    const result = (await engine.preview({ filePath: '/foo.cls' })) as Extract<PreviewResult, { status: 'failed' }>;
+    expect(result.detail).toBe('MyClass.cls: Unexpected token (42:0)');
+    expect(result.fixable).toBe(true);
+  });
+
+  it('lifts orchestrator detail but leaves fixable unset for a non-deploy failure', async () => {
+    const plugin = {
+      metadata: { id: 'p', assignPermsets: false },
+      getMetadataUIURL: jest.fn()
+    } as any;
+    MockedPluginManager.prototype.findPluginForFile = jest.fn().mockReturnValue(plugin);
+    // A non-deploy failure whose captured error is not a typed PreviewOrgError
+    // still carries `detail` from the orchestrator, but never sets `fixable` —
+    // this keeps the host's "Fix with Vibes" button off for it.
+    MockedOrchestrator.prototype.setupPreviewOrg = jest.fn().mockResolvedValue({
+      ok: false,
+      reason: 'Org creation failed',
+      detail: 'some lifecycle diagnostic'
+    });
+
+    const engine = new PreviewEngine({
+      storage: createStorage(),
+      projectFiles: createProjectFiles(),
+      getSourceConnection: async () => ({}) as Connection,
+      ui: createUI()
+    });
+
+    const result = (await engine.preview({ filePath: '/foo.cls' })) as Extract<PreviewResult, { status: 'failed' }>;
+    expect(result.detail).toBe('some lifecycle diagnostic');
+    expect(result.fixable).toBeUndefined();
+  });
+
+  it('prefers a typed error cause for detail over orchestrator detail, and threads fixable', async () => {
+    const plugin = {
+      metadata: { id: 'p', assignPermsets: false },
+      getMetadataUIURL: jest.fn()
+    } as any;
+    MockedPluginManager.prototype.findPluginForFile = jest.fn().mockReturnValue(plugin);
+    const cause = new Error('boom');
+    cause.stack = 'Error: boom\n    at somewhere';
+    const typed = new PreviewOrgIneligibleError('Preview Org unavailable for this sandbox', { cause });
+    // Even when the orchestrator supplies its own detail + fixable, the typed
+    // error's cause stack wins for `detail`; `fixable` is threaded through.
+    MockedOrchestrator.prototype.setupPreviewOrg = jest.fn().mockResolvedValue({
+      ok: false,
+      error: typed,
+      detail: 'orchestrator detail (should be ignored)',
+      fixable: true
+    });
+
+    const engine = new PreviewEngine({
+      storage: createStorage(),
+      projectFiles: createProjectFiles(),
+      getSourceConnection: async () => ({}) as Connection,
+      ui: createUI()
+    });
+
+    const result = (await engine.preview({ filePath: '/foo.cls' })) as Extract<PreviewResult, { status: 'failed' }>;
+    expect(result.detail).toBe('Error: boom\n    at somewhere');
+    expect(result.fixable).toBe(true);
+  });
+
   it('preview happy path returns {status: "ok", frontdoorUrl} after orchestrator setup', async () => {
     const plugin = {
       metadata: { id: 'p', assignPermsets: true },

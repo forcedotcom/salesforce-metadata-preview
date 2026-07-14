@@ -40,6 +40,38 @@ const buildVSCodeContext = (channel: vscode.OutputChannel, ui: VSCodeUIService):
 const getActiveFilePath = (uri?: vscode.Uri): string | undefined =>
   uri?.fsPath ?? vscode.window.activeTextEditor?.document.uri.fsPath;
 
+/** Agentforce Vibes caps the composer payload; truncate host-side to fit. */
+const AFV_COMPOSER_MAX_CHARS = 100000;
+
+/**
+ * Hand a deploy error to Agentforce Vibes' chat composer. AFV reveals its
+ * sidebar and pre-fills the composer; the user presses Send. The command is
+ * only present once AFV is installed AND past its own setup — proving "ready"
+ * up front is not possible (`getExtension` only proves installed), so the
+ * try/catch is the authoritative readiness check: a missing / not-yet-ready AFV
+ * degrades gracefully to an info toast rather than a thrown preview error.
+ */
+async function fixWithVibes(errorText: string): Promise<void> {
+  const truncated =
+    errorText.length > AFV_COMPOSER_MAX_CHARS
+      ? errorText.slice(0, AFV_COMPOSER_MAX_CHARS) + '\n\n[Truncated]'
+      : errorText;
+  try {
+    await vscode.commands.executeCommand('agentforce.populateComposer', { text: truncated });
+  } catch (error) {
+    // A missing / not-yet-ready AFV is the likely cause (the command isn't
+    // registered), but the command could also throw internally with AFV
+    // installed and ready. Log the real error so that case is diagnosable
+    // (rather than swallowed) before showing the most-likely-cause toast.
+    outputChannel?.appendLine(
+      `Fix with Vibes failed to invoke agentforce.populateComposer: ${error instanceof Error ? (error.stack ?? error.message) : String(error)}`
+    );
+    void vscode.window.showInformationMessage(
+      'Agentforce Vibes is not available. Install and set it up to use "Fix with Vibes".'
+    );
+  }
+}
+
 export function activate(context: vscode.ExtensionContext): void {
   outputChannel = vscode.window.createOutputChannel('Metadata Preview');
 
@@ -112,7 +144,11 @@ export function activate(context: vscode.ExtensionContext): void {
             }
             if (result.status === 'failed') {
               retained = true;
-              panel.showError(mapErrorView(result), onRetry);
+              // The AFV callback is wired unconditionally; the button that posts
+              // `fix-with-vibes` only renders for a fixable deploy failure
+              // (gated in the webview off `showFixWithVibes`), so the callback is
+              // unreachable for non-deploy failures.
+              panel.showError(mapErrorView(result), onRetry, text => void fixWithVibes(text));
               return;
             }
             // 'no-plugin' falls through: the engine already toasted; dispose.

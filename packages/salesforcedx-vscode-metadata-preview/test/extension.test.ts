@@ -248,11 +248,90 @@ describe('extension', () => {
       title: 'Server Time-out! Failed to load Preview Org.',
       message: 'Preview is temporarily unavailable',
       showRetry: true,
-      detail: undefined
+      detail: undefined,
+      // A preview-org lifecycle failure is not agent-repairable — no button.
+      showFixWithVibes: false
     });
     expect(typeof onRetry).toBe('function');
     // No hand-off to Simple Browser on failure.
     expect(vscode.commands.executeCommand).not.toHaveBeenCalledWith('simpleBrowser.show', expect.anything());
+  });
+
+  describe('Fix with Vibes callback wired into the error panel', () => {
+    // Drive a failed preview so showError is called, then pull the onFixWithVibes
+    // callback (the 3rd showError arg) the panel would invoke on a button click.
+    // Returns the callback plus the output-channel mock so a test can assert the
+    // AFV-failure diagnostic is logged.
+    const runFailedAndGetFixCallback = async (): Promise<{
+      onFixWithVibes: (text: string) => void;
+      channel: { appendLine: jest.Mock };
+    }> => {
+      const channel = { appendLine: jest.fn(), show: jest.fn(), dispose: jest.fn() };
+      (vscode.window.createOutputChannel as jest.Mock).mockReturnValue(channel);
+      (vscode.workspace as any).workspaceFolders = undefined;
+      (vscode.window as any).activeTextEditor = { document: { uri: { fsPath: '/workspace/x.cls' } } };
+      previewMock.mockResolvedValue({
+        status: 'failed',
+        reason: 'Deployment failed. Preview will not be opened.',
+        detail: 'MyClass.cls: Unexpected token (42:0)',
+        fixable: true
+      });
+      activate(createContext());
+      await getPreviewHandler()();
+      return { onFixWithVibes: createdPanels[0].showError.mock.calls[0][2] as (text: string) => void, channel };
+    };
+
+    it('invokes agentforce.populateComposer with the error text', async () => {
+      const { onFixWithVibes } = await runFailedAndGetFixCallback();
+      (vscode.commands.executeCommand as jest.Mock).mockClear();
+      (vscode.commands.executeCommand as jest.Mock).mockResolvedValue(undefined);
+
+      onFixWithVibes('deploy error log');
+      await Promise.resolve();
+
+      expect(vscode.commands.executeCommand).toHaveBeenCalledWith('agentforce.populateComposer', {
+        text: 'deploy error log'
+      });
+    });
+
+    it('logs the real error and shows an info toast, without throwing, when AFV rejects', async () => {
+      const { onFixWithVibes, channel } = await runFailedAndGetFixCallback();
+      (vscode.commands.executeCommand as jest.Mock).mockImplementation((cmd: string) =>
+        cmd === 'agentforce.populateComposer'
+          ? Promise.reject(new Error('AFV internal boom'))
+          : Promise.resolve(undefined)
+      );
+      (vscode.window.showInformationMessage as jest.Mock).mockClear();
+      channel.appendLine.mockClear();
+
+      expect(() => onFixWithVibes('deploy error log')).not.toThrow();
+      // Let the async body settle (executeCommand rejection → catch → log + toast).
+      await Promise.resolve();
+      await Promise.resolve();
+
+      // The real error is logged (diagnosable), not swallowed by a bare catch.
+      expect(channel.appendLine).toHaveBeenCalledWith(expect.stringContaining('AFV internal boom'));
+      // The most-likely-cause toast is still shown, wording unchanged.
+      expect(vscode.window.showInformationMessage).toHaveBeenCalledWith(
+        'Agentforce Vibes is not available. Install and set it up to use "Fix with Vibes".'
+      );
+    });
+
+    it('truncates error text longer than 100k chars with a [Truncated] marker', async () => {
+      const { onFixWithVibes } = await runFailedAndGetFixCallback();
+      (vscode.commands.executeCommand as jest.Mock).mockClear();
+      (vscode.commands.executeCommand as jest.Mock).mockResolvedValue(undefined);
+
+      const huge = 'x'.repeat(100001);
+      onFixWithVibes(huge);
+      await Promise.resolve();
+
+      const [, arg] = (vscode.commands.executeCommand as jest.Mock).mock.calls.find(
+        c => c[0] === 'agentforce.populateComposer'
+      )!;
+      expect(arg.text.length).toBe(100000 + '\n\n[Truncated]'.length);
+      expect(arg.text.endsWith('\n\n[Truncated]')).toBe(true);
+    });
   });
 
   it('resets isExecuting after a failed preview so a subsequent invocation proceeds', async () => {

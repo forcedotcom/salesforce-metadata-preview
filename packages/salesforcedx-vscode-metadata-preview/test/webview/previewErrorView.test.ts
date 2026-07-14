@@ -72,4 +72,27 @@ describe('mapErrorView', () => {
       expect(mapErrorView(failed()).detail).toBeUndefined();
     });
   });
+
+  describe('showFixWithVibes (keyed strictly off the fixable flag, never detail)', () => {
+    it('is true when fixable === true', () => {
+      expect(mapErrorView(failed({ fixable: true })).showFixWithVibes).toBe(true);
+    });
+
+    it('is false when fixable === false', () => {
+      expect(mapErrorView(failed({ fixable: false })).showFixWithVibes).toBe(false);
+    });
+
+    it('is false when fixable is absent', () => {
+      expect(mapErrorView(failed()).showFixWithVibes).toBe(false);
+    });
+
+    it('stays false for a non-deploy failure that carries detail but no fixable', () => {
+      // A preview-org lifecycle failure (e.g. expiry) surfaces `detail` from its
+      // typed error's cause but is not agent-repairable, so the button must not
+      // appear. This is the key guard: gate on `fixable`, never on `detail`.
+      const view = mapErrorView(failed({ detail: 'Error: org expired\n    at x' }));
+      expect(view.detail).toBe('Error: org expired\n    at x');
+      expect(view.showFixWithVibes).toBe(false);
+    });
+  });
 });

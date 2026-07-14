@@ -37,10 +37,15 @@ export interface PreviewSetupHandle {
  * usable fallback even when the captured `error` is not an `Error` instance
  * (e.g. the deploy step captures the raw deploy-response object) — this keeps the
  * in-panel `reason` from degrading to `"[object Object]"` or a leaked sentinel.
+ *
+ * `detail` carries the failing step's optional formatted diagnostic chain (a
+ * deploy component-failure summary), and `fixable` marks a user-code error an
+ * agent can repair — both threaded straight from the step result so the engine
+ * can lift them into `PreviewResult`.
  */
 export type PreviewSetupOutcome =
   | { ok: true; handle: PreviewSetupHandle }
-  | { ok: false; error?: unknown; reason?: string };
+  | { ok: false; error?: unknown; reason?: string; detail?: string; fixable?: boolean };
 
 export class PreviewOrchestrator {
   private readonly orgManager: OrgManager;
@@ -119,7 +124,15 @@ export class PreviewOrchestrator {
         // PreviewOrgError's code/retryable rather than a flat sentinel; carry the
         // step's message as `reason` so the engine has a usable fallback when the
         // captured error is not an Error (e.g. a raw deploy-response object).
-        return { ok: false, error: result.error, reason: result.message };
+        // `detail`/`fixable` ride along so a deploy failure's component summary
+        // and agent-repairable flag reach the engine unchanged.
+        return {
+          ok: false,
+          error: result.error,
+          reason: result.message,
+          detail: result.detail,
+          fixable: result.fixable
+        };
       }
 
       this.logger.info(`Step '${step.name}' completed successfully`);
