@@ -54,5 +54,26 @@ module.exports = [
       header: headerPlugin
     },
     rules: baseTsRules
+  },
+  {
+    // Host-agnostic boundary (Critical Invariant): the core package MUST NOT
+    // import `vscode`. All VS Code / @salesforce/core wiring lives in the host's
+    // src/adapters/ behind the SDK interfaces. This makes the architectural rule
+    // mechanically enforced — a `vscode` import here fails `npm run lint`.
+    files: ['packages/metadata-preview-core/**/*.ts'],
+    rules: {
+      'no-restricted-imports': [
+        'error',
+        {
+          paths: [
+            {
+              name: 'vscode',
+              message:
+                'metadata-preview-core is host-agnostic: never import `vscode`. Put VS Code wiring in the host adapters behind an SDK interface.'
+            }
+          ]
+        }
+      ]
+    }
   }
 ];
