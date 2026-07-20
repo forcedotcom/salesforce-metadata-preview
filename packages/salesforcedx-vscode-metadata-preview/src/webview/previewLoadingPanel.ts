@@ -476,6 +476,66 @@ export class PreviewLoadingPanel {
       .retry:hover {
         background-color: var(--vscode-button-hoverBackground);
       }
+      /* "Fix with Vibes" is a distinct, agentic affordance: a fixed AI-brand
+         gradient (theme-independent by design, like the crimson title) with a
+         sparkle glyph, a soft glow, and a shimmer that sweeps on hover so the
+         button reads as "hand this to an agent" rather than a plain action. */
+      .fix-vibes {
+        font-family: inherit;
+        font-size: 0.9rem;
+        font-weight: 600;
+        margin-top: 10px;
+        padding: 8px 18px;
+        border: none;
+        border-radius: 6px;
+        cursor: pointer;
+        color: #ffffff;
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        background-image: linear-gradient(100deg, #8a5cf6 0%, #4b6ef5 45%, #12b5c9 100%);
+        background-size: 200% auto;
+        background-position: left center;
+        box-shadow: 0 1px 8px rgba(110, 90, 240, 0.35);
+        transition:
+          background-position 0.5s ease,
+          box-shadow 0.2s ease,
+          transform 0.08s ease;
+      }
+      .fix-vibes:hover {
+        background-position: right center;
+        box-shadow: 0 3px 16px rgba(110, 90, 240, 0.55);
+      }
+      .fix-vibes:active {
+        transform: translateY(1px);
+      }
+      .fix-vibes .sparkle {
+        width: 15px;
+        height: 15px;
+        flex: none;
+        /* A gentle twinkle keeps the affordance feeling "alive" / AI-driven. */
+        animation: sparkle-twinkle 2.4s ease-in-out infinite;
+      }
+      @keyframes sparkle-twinkle {
+        0%,
+        100% {
+          opacity: 1;
+          transform: scale(1);
+        }
+        50% {
+          opacity: 0.6;
+          transform: scale(0.82);
+        }
+      }
+      /* Respect reduced-motion: drop the shimmer sweep and the twinkle. */
+      @media (prefers-reduced-motion: reduce) {
+        .fix-vibes {
+          transition: box-shadow 0.2s ease;
+        }
+        .fix-vibes .sparkle {
+          animation: none;
+        }
+      }
       .stacktrace {
         margin-top: 20px;
         width: 100%;
@@ -512,7 +572,13 @@ export class PreviewLoadingPanel {
     <h1 class="title" id="error-title"></h1>
     <p class="message" id="error-message"></p>
     <button class="retry hidden" id="error-retry" type="button">Try Again</button>
-    <button class="retry hidden" id="error-fix-vibes" type="button">Fix with Vibes</button>
+    <button class="fix-vibes hidden" id="error-fix-vibes" type="button">
+      <svg class="sparkle" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false">
+        <path d="M12 0l2.4 6.9L21 9.3l-6.6 2.4L12 18l-2.4-6.3L3 9.3l6.6-2.4z" />
+        <path d="M19 14l1 2.8L23 18l-2.8 1L19 22l-1.2-3L15 18l2.8-1.2z" opacity="0.75" />
+      </svg>
+      <span>Fix with Vibes</span>
+    </button>
     <details class="stacktrace hidden" id="error-stacktrace">
       <summary>Stack Trace</summary>
       <pre id="error-detail"></pre>
