@@ -19,7 +19,7 @@ export function extractComponentErrors(deployResult: DeployResult | undefined): 
   try {
     const fileResponses = typeof deployResult.getFileResponses === 'function' ? deployResult.getFileResponses() : [];
     const fromFiles = (fileResponses ?? [])
-      .filter(f => (f as { error?: string }).error)
+      .filter(f => f && (f as { error?: string }).error)
       .map(f => {
         const r = f as { fullName: string; type: string; error?: string };
         return `${r.fullName} (${r.type}): ${r.error}`;

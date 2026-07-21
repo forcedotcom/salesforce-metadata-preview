@@ -250,4 +250,38 @@ describe('PreviewOrchestrator', () => {
     expect(first.executeMock).toHaveBeenCalledTimes(1);
     expect(second.executeMock).not.toHaveBeenCalled();
   });
+
+  it('stopAfter honors the boundary even when the named step is SKIPPED (no run-past footgun)', async () => {
+    const orchestrator = new PreviewOrchestrator(
+      { storage: createStorage() } as unknown as OrgManager,
+      createProjectFiles(),
+      createUiService(),
+      logger
+    );
+    const registry = orchestrator.getStepRegistry();
+    registry.clear();
+
+    // getOrCreateOrg is SKIPPED (e.g. its precondition already holds — a reused
+    // org means context.connection is set). The context already carries a usable
+    // connection/record. The boundary must still fire so downstream steps
+    // (deploy/assign) do NOT run past a `stopAfter: 'getOrCreateOrg'`.
+    const first = createStep('getOrCreateOrg');
+    first.shouldExecuteMock.mockReturnValue(false);
+    const second = createStep('deployMetadata');
+    registry.register(first);
+    registry.register(second);
+
+    // Seed context so setupPreviewOrg can still return a handle after the skip.
+    // (shouldExecute=false means the step won't populate it, so a real caller
+    // would have context.connection already; here we assert the break instead.)
+    const result = await orchestrator.setupPreviewOrg(false, undefined, 'getOrCreateOrg');
+
+    expect(first.executeMock).not.toHaveBeenCalled();
+    // The key assertion: deployMetadata NEVER runs past the skipped boundary.
+    expect(second.shouldExecuteMock).not.toHaveBeenCalled();
+    expect(second.executeMock).not.toHaveBeenCalled();
+    // No connection/record was set (step skipped, none seeded) → ok:false, but
+    // that's the "run only the prefix" contract, not a run-past.
+    expect(result.ok).toBe(false);
+  });
 });
