@@ -48,4 +48,17 @@ export class PluginManager {
     }
     return undefined;
   }
+
+  /**
+   * Look up a registered plugin by its metadata id.
+   *
+   * Used by the engine to select a plugin explicitly rather than by file-pattern
+   * matching — notably the home plugin (`salesforce.home`), whose empty
+   * `filePatterns` means it is never reachable via `findPluginForFile`.
+   * @param id - The plugin's `metadata.id`
+   * @returns The matching plugin or undefined
+   */
+  getPluginById(id: string): PreviewPlugin | undefined {
+    return this.plugins.get(id);
+  }
 }

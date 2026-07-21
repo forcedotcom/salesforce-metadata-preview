@@ -1,7 +1,7 @@
 import * as vscode from 'vscode';
 import { createHash } from 'node:crypto';
 import { Org } from '@salesforce/core';
-import { PreviewEngine, type PreviewContext } from '@salesforce/metadata-preview-core';
+import { PreviewEngine, type PreviewContext, type PreviewResult } from '@salesforce/metadata-preview-core';
 import { VSCodePreviewStorage } from './adapters/vscodePreviewStorage';
 import { VSCodeProjectFiles } from './adapters/vscodeProjectFiles';
 import { VSCodeLogger } from './adapters/vscodeLogger';
@@ -40,6 +40,38 @@ const buildVSCodeContext = (channel: vscode.OutputChannel, ui: VSCodeUIService):
 const getActiveFilePath = (uri?: vscode.Uri): string | undefined =>
   uri?.fsPath ?? vscode.window.activeTextEditor?.document.uri.fsPath;
 
+/** Agentforce Vibes caps the composer payload; truncate host-side to fit. */
+const AFV_COMPOSER_MAX_CHARS = 100000;
+
+/**
+ * Hand a deploy error to Agentforce Vibes' chat composer. AFV reveals its
+ * sidebar and pre-fills the composer; the user presses Send. The command is
+ * only present once AFV is installed AND past its own setup — proving "ready"
+ * up front is not possible (`getExtension` only proves installed), so the
+ * try/catch is the authoritative readiness check: a missing / not-yet-ready AFV
+ * degrades gracefully to an info toast rather than a thrown preview error.
+ */
+async function fixWithVibes(errorText: string): Promise<void> {
+  const truncated =
+    errorText.length > AFV_COMPOSER_MAX_CHARS
+      ? errorText.slice(0, AFV_COMPOSER_MAX_CHARS) + '\n\n[Truncated]'
+      : errorText;
+  try {
+    await vscode.commands.executeCommand('agentforce.populateComposer', { text: truncated });
+  } catch (error) {
+    // A missing / not-yet-ready AFV is the likely cause (the command isn't
+    // registered), but the command could also throw internally with AFV
+    // installed and ready. Log the real error so that case is diagnosable
+    // (rather than swallowed) before showing the most-likely-cause toast.
+    outputChannel?.appendLine(
+      `Fix with Vibes failed to invoke agentforce.populateComposer: ${error instanceof Error ? (error.stack ?? error.message) : String(error)}`
+    );
+    void vscode.window.showInformationMessage(
+      'Agentforce Vibes is not available. Install and set it up to use "Fix with Vibes".'
+    );
+  }
+}
+
 export function activate(context: vscode.ExtensionContext): void {
   outputChannel = vscode.window.createOutputChannel('Metadata Preview');
 
@@ -68,103 +100,147 @@ export function activate(context: vscode.ExtensionContext): void {
   // "Stage N of M" progress, then hand off to Simple Browser on success. On a
   // pipeline `failed` we transition that SAME panel in place to a rich error
   // state with a "Try Again" button, rather than tearing it down into a toast.
+  // A no-file invocation (no URI, no active editor) is NOT an error: the engine
+  // selects the home plugin and opens the org's home page. The callback returns
+  // its first PreviewResult so a programmatic caller learns the outcome.
   context.subscriptions.push(
-    vscode.commands.registerCommand('sf.metadata.preview', async (uri?: vscode.Uri) => {
-      if (isExecuting) {
-        await vscode.window.showInformationMessage('Preview is already in progress');
-        return;
-      }
-      isExecuting = true;
-      // Concurrency safety: dispose any prior loading/error panel and clear the
-      // owning references before starting a new preview so panels don't leak.
-      // (An error panel retained from a previous invocation is disposed here.)
-      closePanel();
-      // Whether the retained-error path claimed the panel; when true the
-      // defensive `finally` must NOT tear it down.
-      let retained = false;
-      try {
-        const filePath = getActiveFilePath(uri);
-        if (!filePath) {
-          await vscode.window.showErrorMessage('No file selected for preview');
+    vscode.commands.registerCommand(
+      'sf.metadata.preview',
+      async (uri?: vscode.Uri): Promise<PreviewResult | undefined> => {
+        if (isExecuting) {
+          await vscode.window.showInformationMessage('Preview is already in progress');
+          // The ONLY undefined return: a concurrent invocation is refused before
+          // any preview runs, so there is no PreviewResult to hand back.
           return;
         }
-        // Open the loading panel BEFORE running the pipeline so the user sees
-        // immediate, structured progress (the core reports stages into it).
-        const panel = PreviewLoadingPanel.create(context);
-        currentPanel = panel;
-        uiService.setPanel(panel);
+        isExecuting = true;
+        // Concurrency safety: dispose any prior loading/error panel and clear the
+        // owning references before starting a new preview so panels don't leak.
+        // (An error panel retained from a previous invocation is disposed here.)
+        closePanel();
+        // Whether the retained-error path claimed the panel; when true the
+        // defensive `finally` must NOT tear it down.
+        let retained = false;
+        try {
+          const filePath = getActiveFilePath(uri);
+          // Open the loading panel BEFORE running the pipeline so the user sees
+          // immediate, structured progress (the core reports stages into it).
+          const panel = PreviewLoadingPanel.create(context);
+          currentPanel = panel;
+          uiService.setPanel(panel);
 
-        // Route a PreviewResult onto the panel:
-        //  - ok:        dispose + clear (BEFORE the async Simple Browser handoff,
-        //               so a rejecting handoff can't double-dispose), then hand off.
-        //  - failed:    keep the panel open and swap it to the error state; leave
-        //               it as the live `currentPanel` so a fresh invocation (or a
-        //               retry-to-success) still disposes it.
-        //  - no-plugin: dispose + clear (the engine already toasted the message).
-        const handleResult = async (result: Awaited<ReturnType<typeof engine.preview>>): Promise<void> => {
-          if (result.status === 'ok') {
-            closePanel();
-            await vscode.commands.executeCommand('simpleBrowser.show', result.frontdoorUrl);
-            return;
-          }
-          if (result.status === 'failed') {
-            retained = true;
-            panel.showError(mapErrorView(result), onRetry);
-            return;
-          }
-          // 'no-plugin' falls through: the engine already toasted; dispose.
-          closePanel();
-        };
-
-        // Re-run the SAME preview end-to-end when the user clicks "Try Again".
-        // Reentrancy-guarded on `isExecuting` (mirroring the command) so a click
-        // while a preview is in flight is a no-op; re-enters the identical
-        // ok/failed/no-plugin handling on the SAME panel.
-        const onRetry = (): void => {
-          if (isExecuting) {
-            return;
-          }
-          isExecuting = true;
-          void (async () => {
-            try {
-              const retryResult = await engine.preview({ filePath });
-              await handleResult(retryResult);
-            } catch (error) {
-              // This retry runs in a void-invoked IIFE, so — unlike the command
-              // path, whose rejection reaches VS Code's dispatcher — a throw here
-              // would float unobserved. `engine.preview` maps its own failures to
-              // a PreviewResult; the realistic throw is the ok-branch Simple
-              // Browser hand-off rejecting AFTER the panel was already disposed.
-              // Log the detail and surface a toast so a failed retry is never
-              // silent (the panel is gone; the user would otherwise get nothing).
-              // Fire-and-forget the toast: it resolves only on user dismissal, so
-              // awaiting it would hold `isExecuting` true until then and wedge the
-              // next preview.
-              outputChannel?.appendLine(
-                `Preview retry failed to open: ${error instanceof Error ? (error.stack ?? error.message) : String(error)}`
-              );
-              void vscode.window.showErrorMessage('Preview could not be opened. Please try again.');
-            } finally {
-              isExecuting = false;
+          // Route a PreviewResult onto the panel:
+          //  - ok:        dispose + clear (BEFORE the async Simple Browser handoff,
+          //               so a rejecting handoff can't double-dispose), then hand off.
+          //  - failed:    keep the panel open and swap it to the error state; leave
+          //               it as the live `currentPanel` so a fresh invocation (or a
+          //               retry-to-success) still disposes it.
+          //  - no-plugin: dispose + clear (the engine already toasted the message).
+          const handleResult = async (result: Awaited<ReturnType<typeof engine.preview>>): Promise<void> => {
+            if (result.status === 'ok') {
+              closePanel();
+              await vscode.commands.executeCommand('simpleBrowser.show', result.frontdoorUrl);
+              return;
             }
-          })();
-        };
+            if (result.status === 'failed') {
+              retained = true;
+              // The AFV callback is wired unconditionally; the button that posts
+              // `fix-with-vibes` only renders for a fixable deploy failure
+              // (gated in the webview off `showFixWithVibes`), so the callback is
+              // unreachable for non-deploy failures.
+              panel.showError(mapErrorView(result), onRetry, text => void fixWithVibes(text));
+              return;
+            }
+            // 'no-plugin' falls through: the engine already toasted; dispose.
+            closePanel();
+          };
 
-        const result = await engine.preview({ filePath });
-        await handleResult(result);
-      } finally {
-        // Defensive single dispose: guarantees the "no infinite spinner"
-        // invariant holds even if `engine.preview` (or code before result
-        // handling) throws. Skipped on the retained-error path so the error state
-        // survives; a no-op once a terminal branch already closed the panel.
-        // `isExecuting` is ALWAYS reset — even when the error panel stays open —
-        // so Retry and a fresh invocation aren't wedged.
-        if (!retained) {
-          closePanel();
+          // Re-run the SAME preview end-to-end when the user clicks "Try Again".
+          // Reentrancy-guarded on `isExecuting` (mirroring the command) so a click
+          // while a preview is in flight is a no-op; re-enters the identical
+          // ok/failed/no-plugin handling on the SAME panel.
+          const onRetry = (): void => {
+            if (isExecuting) {
+              return;
+            }
+            isExecuting = true;
+            void (async () => {
+              try {
+                const retryResult = await engine.preview({ filePath });
+                await handleResult(retryResult);
+              } catch (error) {
+                // This retry runs in a void-invoked IIFE, so — unlike the command
+                // path, whose rejection reaches VS Code's dispatcher — a throw here
+                // would float unobserved. `engine.preview` maps its own failures to
+                // a PreviewResult; the realistic throw is the ok-branch Simple
+                // Browser hand-off rejecting AFTER the panel was already disposed.
+                // Log the detail and surface a toast so a failed retry is never
+                // silent (the panel is gone; the user would otherwise get nothing).
+                // Fire-and-forget the toast: it resolves only on user dismissal, so
+                // awaiting it would hold `isExecuting` true until then and wedge the
+                // next preview.
+                outputChannel?.appendLine(
+                  `Preview retry failed to open: ${error instanceof Error ? (error.stack ?? error.message) : String(error)}`
+                );
+                void vscode.window.showErrorMessage('Preview could not be opened. Please try again.');
+              } finally {
+                isExecuting = false;
+              }
+            })();
+          };
+
+          const result = await engine.preview({ filePath });
+          await handleResult(result);
+          // Hand the first PreviewResult back to a programmatic caller (e.g. an
+          // executeCommand<PreviewResult> consumer) alongside the UI side effects.
+          // The returned promise carries the FIRST result only; a later onRetry
+          // result runs after this await settles and is out of the return channel.
+          // When filePath is undefined, `result` is the home-page preview, never
+          // undefined.
+          return result;
+        } finally {
+          // Defensive single dispose: guarantees the "no infinite spinner"
+          // invariant holds even if `engine.preview` (or code before result
+          // handling) throws. Skipped on the retained-error path so the error state
+          // survives; a no-op once a terminal branch already closed the panel.
+          // `isExecuting` is ALWAYS reset — even when the error panel stays open —
+          // so Retry and a fresh invocation aren't wedged.
+          if (!retained) {
+            closePanel();
+          }
+          isExecuting = false;
         }
-        isExecuting = false;
       }
+    )
+  );
+
+  // A programmatic-only probe (no palette entry — `when: false` in package.json)
+  // so a caller can gate a per-file "preview in an org" action. A thin,
+  // side-effect-free wrapper over engine.findPlugin keyed off the argument path
+  // (not the active editor). The empty/non-string guard returns false without
+  // probing so a bad caller argument can't throw inside the glob matcher.
+  context.subscriptions.push(
+    vscode.commands.registerCommand('sf.metadata.preview.isSupported', (filePath: string): boolean => {
+      if (typeof filePath !== 'string' || filePath.length === 0) {
+        // A programmatic caller passed no/empty path. Return false rather than
+        // probe, but leave a breadcrumb so the bad call site is diagnosable.
+        outputChannel?.appendLine(`isSupported called with a non-usable path argument: ${JSON.stringify(filePath)}`);
+        return false;
+      }
+      return engine.findPlugin(filePath) !== undefined;
     })
+  );
+
+  // A programmatic-only probe (no palette entry — `when: false` in package.json)
+  // so a caller can seed its own preview-org UI as "openable" when a reusable org
+  // already exists, without a network round-trip. Returns an OBJECT, not a bare
+  // boolean, so the wire contract can grow (e.g. `expiresAt?`, `orgId?`) later
+  // without breaking a consumer's `typeof result.hasValidOrg === 'boolean'`.
+  context.subscriptions.push(
+    vscode.commands.registerCommand(
+      'sf.metadata.preview.hasValidOrg',
+      async (): Promise<{ hasValidOrg: boolean }> => ({ hasValidOrg: await engine.hasValidPreviewOrg() })
+    )
   );
 
   // Editor-button context key — controls when the "Preview in Org" title

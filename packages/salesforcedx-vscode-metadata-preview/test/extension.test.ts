@@ -7,13 +7,15 @@ const previewMock = jest.fn();
 const findPluginMock = jest.fn();
 const markDirtyMock = jest.fn();
 const deleteAllMock = jest.fn();
+const hasValidPreviewOrgMock = jest.fn();
 
 jest.mock('@salesforce/metadata-preview-core', () => ({
   PreviewEngine: jest.fn().mockImplementation(() => ({
     preview: previewMock,
     findPlugin: findPluginMock,
     markDirty: markDirtyMock,
-    deleteAll: deleteAllMock
+    deleteAll: deleteAllMock,
+    hasValidPreviewOrg: hasValidPreviewOrgMock
   }))
 }));
 
@@ -60,14 +62,32 @@ const createContext = () =>
     subscriptions: []
   }) as any;
 
+// The extension registers several commands (sf.metadata.preview,
+// sf.metadata.preview.isSupported, sf.metadata.preview.hasValidOrg). Key captured
+// handlers by command id so a test can drive each independently — capturing "the
+// last registered handler" would otherwise return the wrong probe for a test.
+const commandHandlers = new Map<string, (...args: any[]) => any>();
+const getPreviewHandler = (): ((uri?: vscode.Uri) => Promise<any>) =>
+  commandHandlers.get('sf.metadata.preview') as (uri?: vscode.Uri) => Promise<any>;
+const getIsSupportedHandler = (): ((filePath: string) => boolean) =>
+  commandHandlers.get('sf.metadata.preview.isSupported') as (filePath: string) => boolean;
+const getHasValidOrgHandler = (): (() => Promise<{ hasValidOrg: boolean }>) =>
+  commandHandlers.get('sf.metadata.preview.hasValidOrg') as () => Promise<{ hasValidOrg: boolean }>;
+
 describe('extension', () => {
   beforeEach(() => {
     jest.clearAllMocks();
     createdPanels.length = 0;
+    commandHandlers.clear();
+    (vscode.commands.registerCommand as jest.Mock).mockImplementation((id: string, handler: any) => {
+      commandHandlers.set(id, handler);
+      return { dispose: jest.fn() };
+    });
     findPluginMock.mockReturnValue(undefined);
     previewMock.mockResolvedValue({ status: 'no-plugin' });
     markDirtyMock.mockResolvedValue(undefined);
     deleteAllMock.mockResolvedValue(undefined);
+    hasValidPreviewOrgMock.mockResolvedValue(false);
     (vscode.commands.executeCommand as jest.Mock).mockResolvedValue(undefined);
     (vscode.window.onDidChangeActiveTextEditor as jest.Mock).mockImplementation(() => ({
       dispose: jest.fn()
@@ -156,19 +176,13 @@ describe('extension', () => {
       document: { uri: { fsPath: '/workspace/x.cls' } }
     };
 
-    let registered: ((uri?: vscode.Uri) => Promise<void>) | undefined;
-    (vscode.commands.registerCommand as jest.Mock).mockImplementation((_: string, handler: any) => {
-      registered = handler;
-      return { dispose: jest.fn() };
-    });
-
     previewMock.mockResolvedValue({
       status: 'ok',
       frontdoorUrl: 'https://x.salesforce.com/secur/frontdoor.jsp'
     });
 
     activate(createContext());
-    await registered?.();
+    await getPreviewHandler()();
 
     expect(previewMock).toHaveBeenCalledWith({ filePath: '/workspace/x.cls' });
     // The loading panel opens and is wired into the UI service BEFORE preview runs.
@@ -193,16 +207,10 @@ describe('extension', () => {
       document: { uri: { fsPath: '/workspace/x.cls' } }
     };
 
-    let registered: ((uri?: vscode.Uri) => Promise<void>) | undefined;
-    (vscode.commands.registerCommand as jest.Mock).mockImplementation((_: string, handler: any) => {
-      registered = handler;
-      return { dispose: jest.fn() };
-    });
-
     previewMock.mockResolvedValue({ status: 'no-plugin' });
 
     activate(createContext());
-    await registered?.();
+    await getPreviewHandler()();
 
     expect(previewMock).toHaveBeenCalledWith({ filePath: '/workspace/x.cls' });
     // The panel disposes so it never hangs; the toast path surfaces the message.
@@ -219,12 +227,6 @@ describe('extension', () => {
       document: { uri: { fsPath: '/workspace/x.cls' } }
     };
 
-    let registered: ((uri?: vscode.Uri) => Promise<void>) | undefined;
-    (vscode.commands.registerCommand as jest.Mock).mockImplementation((_: string, handler: any) => {
-      registered = handler;
-      return { dispose: jest.fn() };
-    });
-
     previewMock.mockResolvedValue({
       status: 'failed',
       reason: 'Preview is temporarily unavailable',
@@ -233,7 +235,7 @@ describe('extension', () => {
     });
 
     activate(createContext());
-    await registered?.();
+    await getPreviewHandler()();
 
     expect(previewMock).toHaveBeenCalledWith({ filePath: '/workspace/x.cls' });
     // The panel is NOT disposed on failure — it swaps in place to the error state.
@@ -246,11 +248,90 @@ describe('extension', () => {
       title: 'Server Time-out! Failed to load Preview Org.',
       message: 'Preview is temporarily unavailable',
       showRetry: true,
-      detail: undefined
+      detail: undefined,
+      // A preview-org lifecycle failure is not agent-repairable — no button.
+      showFixWithVibes: false
     });
     expect(typeof onRetry).toBe('function');
     // No hand-off to Simple Browser on failure.
     expect(vscode.commands.executeCommand).not.toHaveBeenCalledWith('simpleBrowser.show', expect.anything());
+  });
+
+  describe('Fix with Vibes callback wired into the error panel', () => {
+    // Drive a failed preview so showError is called, then pull the onFixWithVibes
+    // callback (the 3rd showError arg) the panel would invoke on a button click.
+    // Returns the callback plus the output-channel mock so a test can assert the
+    // AFV-failure diagnostic is logged.
+    const runFailedAndGetFixCallback = async (): Promise<{
+      onFixWithVibes: (text: string) => void;
+      channel: { appendLine: jest.Mock };
+    }> => {
+      const channel = { appendLine: jest.fn(), show: jest.fn(), dispose: jest.fn() };
+      (vscode.window.createOutputChannel as jest.Mock).mockReturnValue(channel);
+      (vscode.workspace as any).workspaceFolders = undefined;
+      (vscode.window as any).activeTextEditor = { document: { uri: { fsPath: '/workspace/x.cls' } } };
+      previewMock.mockResolvedValue({
+        status: 'failed',
+        reason: 'Deployment failed. Preview will not be opened.',
+        detail: 'MyClass.cls: Unexpected token (42:0)',
+        fixable: true
+      });
+      activate(createContext());
+      await getPreviewHandler()();
+      return { onFixWithVibes: createdPanels[0].showError.mock.calls[0][2] as (text: string) => void, channel };
+    };
+
+    it('invokes agentforce.populateComposer with the error text', async () => {
+      const { onFixWithVibes } = await runFailedAndGetFixCallback();
+      (vscode.commands.executeCommand as jest.Mock).mockClear();
+      (vscode.commands.executeCommand as jest.Mock).mockResolvedValue(undefined);
+
+      onFixWithVibes('deploy error log');
+      await Promise.resolve();
+
+      expect(vscode.commands.executeCommand).toHaveBeenCalledWith('agentforce.populateComposer', {
+        text: 'deploy error log'
+      });
+    });
+
+    it('logs the real error and shows an info toast, without throwing, when AFV rejects', async () => {
+      const { onFixWithVibes, channel } = await runFailedAndGetFixCallback();
+      (vscode.commands.executeCommand as jest.Mock).mockImplementation((cmd: string) =>
+        cmd === 'agentforce.populateComposer'
+          ? Promise.reject(new Error('AFV internal boom'))
+          : Promise.resolve(undefined)
+      );
+      (vscode.window.showInformationMessage as jest.Mock).mockClear();
+      channel.appendLine.mockClear();
+
+      expect(() => onFixWithVibes('deploy error log')).not.toThrow();
+      // Let the async body settle (executeCommand rejection → catch → log + toast).
+      await Promise.resolve();
+      await Promise.resolve();
+
+      // The real error is logged (diagnosable), not swallowed by a bare catch.
+      expect(channel.appendLine).toHaveBeenCalledWith(expect.stringContaining('AFV internal boom'));
+      // The most-likely-cause toast is still shown, wording unchanged.
+      expect(vscode.window.showInformationMessage).toHaveBeenCalledWith(
+        'Agentforce Vibes is not available. Install and set it up to use "Fix with Vibes".'
+      );
+    });
+
+    it('truncates error text longer than 100k chars with a [Truncated] marker', async () => {
+      const { onFixWithVibes } = await runFailedAndGetFixCallback();
+      (vscode.commands.executeCommand as jest.Mock).mockClear();
+      (vscode.commands.executeCommand as jest.Mock).mockResolvedValue(undefined);
+
+      const huge = 'x'.repeat(100001);
+      onFixWithVibes(huge);
+      await Promise.resolve();
+
+      const [, arg] = (vscode.commands.executeCommand as jest.Mock).mock.calls.find(
+        c => c[0] === 'agentforce.populateComposer'
+      )!;
+      expect(arg.text.length).toBe(100000 + '\n\n[Truncated]'.length);
+      expect(arg.text.endsWith('\n\n[Truncated]')).toBe(true);
+    });
   });
 
   it('resets isExecuting after a failed preview so a subsequent invocation proceeds', async () => {
@@ -261,20 +342,14 @@ describe('extension', () => {
       document: { uri: { fsPath: '/workspace/x.cls' } }
     };
 
-    let registered: ((uri?: vscode.Uri) => Promise<void>) | undefined;
-    (vscode.commands.registerCommand as jest.Mock).mockImplementation((_: string, handler: any) => {
-      registered = handler;
-      return { dispose: jest.fn() };
-    });
-
     previewMock.mockResolvedValue({ status: 'failed', reason: 'boom' });
 
     activate(createContext());
     // First invocation fails and keeps the panel open — but must not wedge the
     // command: the second invocation runs the pipeline again (not the "already
     // in progress" early-return).
-    await registered?.();
-    await registered?.();
+    await getPreviewHandler()();
+    await getPreviewHandler()();
 
     expect(previewMock).toHaveBeenCalledTimes(2);
     expect(vscode.window.showInformationMessage).not.toHaveBeenCalledWith('Preview is already in progress');
@@ -291,16 +366,10 @@ describe('extension', () => {
       document: { uri: { fsPath: '/workspace/x.cls' } }
     };
 
-    let registered: ((uri?: vscode.Uri) => Promise<void>) | undefined;
-    (vscode.commands.registerCommand as jest.Mock).mockImplementation((_: string, handler: any) => {
-      registered = handler;
-      return { dispose: jest.fn() };
-    });
-
     previewMock.mockResolvedValueOnce({ status: 'failed', reason: 'boom', retryable: true });
 
     activate(createContext());
-    await registered?.();
+    await getPreviewHandler()();
 
     // Grab the retry callback handed to the (retained) error panel.
     const onRetry = createdPanels[0].showError.mock.calls[0][1] as () => void;
@@ -329,16 +398,10 @@ describe('extension', () => {
       document: { uri: { fsPath: '/workspace/x.cls' } }
     };
 
-    let registered: ((uri?: vscode.Uri) => Promise<void>) | undefined;
-    (vscode.commands.registerCommand as jest.Mock).mockImplementation((_: string, handler: any) => {
-      registered = handler;
-      return { dispose: jest.fn() };
-    });
-
     previewMock.mockResolvedValueOnce({ status: 'failed', reason: 'boom', retryable: true });
 
     activate(createContext());
-    await registered?.();
+    await getPreviewHandler()();
 
     const onRetry = createdPanels[0].showError.mock.calls[0][1] as () => void;
 
@@ -371,7 +434,7 @@ describe('extension', () => {
     // hitting the "already in progress" early-return.
     (vscode.window.showInformationMessage as jest.Mock).mockClear();
     previewMock.mockResolvedValueOnce({ status: 'no-plugin' });
-    await registered?.();
+    await getPreviewHandler()();
     expect(vscode.window.showInformationMessage).not.toHaveBeenCalledWith('Preview is already in progress');
   });
 
@@ -383,16 +446,10 @@ describe('extension', () => {
       document: { uri: { fsPath: '/workspace/x.cls' } }
     };
 
-    let registered: ((uri?: vscode.Uri) => Promise<void>) | undefined;
-    (vscode.commands.registerCommand as jest.Mock).mockImplementation((_: string, handler: any) => {
-      registered = handler;
-      return { dispose: jest.fn() };
-    });
-
     previewMock.mockResolvedValueOnce({ status: 'failed', reason: 'boom', retryable: true });
 
     activate(createContext());
-    await registered?.();
+    await getPreviewHandler()();
 
     const onRetry = createdPanels[0].showError.mock.calls[0][1] as () => void;
 
@@ -416,12 +473,6 @@ describe('extension', () => {
       document: { uri: { fsPath: '/workspace/x.cls' } }
     };
 
-    let registered: ((uri?: vscode.Uri) => Promise<void>) | undefined;
-    (vscode.commands.registerCommand as jest.Mock).mockImplementation((_: string, handler: any) => {
-      registered = handler;
-      return { dispose: jest.fn() };
-    });
-
     // Hold the FIRST preview open so isExecuting is still true when we fire retry.
     let resolveFirst: ((value: unknown) => void) | undefined;
     previewMock.mockImplementationOnce(() => new Promise(res => (resolveFirst = res)));
@@ -435,13 +486,13 @@ describe('extension', () => {
     });
 
     activate(createContext());
-    const inflight = registered?.();
+    const inflight = getPreviewHandler()();
     await Promise.resolve();
 
     // The command is mid-flight (isExecuting true). We can't get onRetry from the
     // panel yet (showError only fires on failure), so exercise the guard directly
     // by firing a second command invocation — it must early-return.
-    await registered?.();
+    await getPreviewHandler()();
     expect(vscode.window.showInformationMessage).toHaveBeenCalledWith('Preview is already in progress');
     // The second invocation did NOT start a second pipeline run.
     expect(previewMock).toHaveBeenCalledTimes(1);
@@ -466,20 +517,14 @@ describe('extension', () => {
       document: { uri: { fsPath: '/workspace/x.cls' } }
     };
 
-    let registered: ((uri?: vscode.Uri) => Promise<void>) | undefined;
-    (vscode.commands.registerCommand as jest.Mock).mockImplementation((_: string, handler: any) => {
-      registered = handler;
-      return { dispose: jest.fn() };
-    });
-
     previewMock.mockResolvedValue({ status: 'ok', frontdoorUrl: 'https://x/secur/frontdoor.jsp' });
 
     activate(createContext());
 
     // Two sequential previews each open then dispose their own panel; clearing
     // the UI service's panel ref (setPanel(undefined)) keeps panels from leaking.
-    await registered?.();
-    await registered?.();
+    await getPreviewHandler()();
+    await getPreviewHandler()();
 
     expect(panelCreateMock).toHaveBeenCalledTimes(2);
     expect(createdPanels[0].dispose).toHaveBeenCalled();
@@ -495,12 +540,6 @@ describe('extension', () => {
       document: { uri: { fsPath: '/workspace/x.cls' } }
     };
 
-    let registered: ((uri?: vscode.Uri) => Promise<void>) | undefined;
-    (vscode.commands.registerCommand as jest.Mock).mockImplementation((_: string, handler: any) => {
-      registered = handler;
-      return { dispose: jest.fn() };
-    });
-
     previewMock.mockResolvedValue({ status: 'ok', frontdoorUrl: 'https://x/secur/frontdoor.jsp' });
     // simpleBrowser.show rejects AFTER the success branch already disposed + nulled
     // the panel. The defensive dispose in `finally` must not double-dispose, and
@@ -514,29 +553,182 @@ describe('extension', () => {
 
     activate(createContext());
 
-    await expect(registered?.()).rejects.toThrow('handoff blew up');
+    await expect(getPreviewHandler()()).rejects.toThrow('handoff blew up');
 
     expect(createdPanels[0].dispose).toHaveBeenCalledTimes(1);
     expect(setPanelMock).toHaveBeenLastCalledWith(undefined);
   });
 
-  it('preview command shows error when no file is selected', async () => {
+  it('with no file selected, invokes engine.preview({}) (home page) and opens Simple Browser on ok — no error toast', async () => {
     const channel = { appendLine: jest.fn(), show: jest.fn(), dispose: jest.fn() };
     (vscode.window.createOutputChannel as jest.Mock).mockReturnValue(channel);
     (vscode.workspace as any).workspaceFolders = undefined;
     (vscode.window as any).activeTextEditor = undefined;
 
-    let registered: ((uri?: vscode.Uri) => Promise<void>) | undefined;
-    (vscode.commands.registerCommand as jest.Mock).mockImplementation((_: string, handler: any) => {
-      registered = handler;
-      return { dispose: jest.fn() };
+    previewMock.mockResolvedValue({
+      status: 'ok',
+      frontdoorUrl: 'https://x.salesforce.com/secur/frontdoor.jsp?retURL=/lightning/page/home'
     });
 
     activate(createContext());
-    await registered?.();
+    const result = await getPreviewHandler()();
 
-    expect(previewMock).not.toHaveBeenCalled();
-    expect(vscode.window.showErrorMessage).toHaveBeenCalledWith('No file selected for preview');
+    // The no-file branch now runs a real (home-page) preview with NO filePath.
+    expect(previewMock).toHaveBeenCalledWith({ filePath: undefined });
+    // It is NOT an error anymore.
+    expect(vscode.window.showErrorMessage).not.toHaveBeenCalledWith('No file selected for preview');
+    // The loading panel opens for the home preview just like a file preview.
+    expect(panelCreateMock).toHaveBeenCalledTimes(1);
+    expect(setPanelMock).toHaveBeenCalledWith(createdPanels[0]);
+    // On ok it disposes and hands off to Simple Browser.
+    expect(createdPanels[0].dispose).toHaveBeenCalledTimes(1);
+    expect(vscode.commands.executeCommand).toHaveBeenCalledWith(
+      'simpleBrowser.show',
+      'https://x.salesforce.com/secur/frontdoor.jsp?retURL=/lightning/page/home'
+    );
+    // The home-page branch returns its PreviewResult.
+    expect(result).toEqual({
+      status: 'ok',
+      frontdoorUrl: 'https://x.salesforce.com/secur/frontdoor.jsp?retURL=/lightning/page/home'
+    });
+  });
+
+  it('preview command resolves to the ok PreviewResult while still opening Simple Browser', async () => {
+    const channel = { appendLine: jest.fn(), show: jest.fn(), dispose: jest.fn() };
+    (vscode.window.createOutputChannel as jest.Mock).mockReturnValue(channel);
+    (vscode.workspace as any).workspaceFolders = undefined;
+    (vscode.window as any).activeTextEditor = {
+      document: { uri: { fsPath: '/workspace/x.cls' } }
+    };
+
+    previewMock.mockResolvedValue({ status: 'ok', frontdoorUrl: 'https://x/secur/frontdoor.jsp' });
+
+    activate(createContext());
+    const result = await getPreviewHandler()();
+
+    expect(result).toEqual({ status: 'ok', frontdoorUrl: 'https://x/secur/frontdoor.jsp' });
+    // Side effect unchanged (guards the additive/non-breaking requirement).
+    expect(vscode.commands.executeCommand).toHaveBeenCalledWith('simpleBrowser.show', 'https://x/secur/frontdoor.jsp');
+  });
+
+  it('preview command resolves to the no-plugin PreviewResult and still disposes the panel', async () => {
+    const channel = { appendLine: jest.fn(), show: jest.fn(), dispose: jest.fn() };
+    (vscode.window.createOutputChannel as jest.Mock).mockReturnValue(channel);
+    (vscode.workspace as any).workspaceFolders = undefined;
+    (vscode.window as any).activeTextEditor = {
+      document: { uri: { fsPath: '/workspace/x.cls' } }
+    };
+
+    previewMock.mockResolvedValue({ status: 'no-plugin' });
+
+    activate(createContext());
+    const result = await getPreviewHandler()();
+
+    expect(result).toEqual({ status: 'no-plugin' });
+    expect(createdPanels[0].dispose).toHaveBeenCalledTimes(1);
+    expect(vscode.commands.executeCommand).not.toHaveBeenCalledWith('simpleBrowser.show', expect.anything());
+  });
+
+  it('preview command resolves to the failed PreviewResult and still swaps to the error panel', async () => {
+    const channel = { appendLine: jest.fn(), show: jest.fn(), dispose: jest.fn() };
+    (vscode.window.createOutputChannel as jest.Mock).mockReturnValue(channel);
+    (vscode.workspace as any).workspaceFolders = undefined;
+    (vscode.window as any).activeTextEditor = {
+      document: { uri: { fsPath: '/workspace/x.cls' } }
+    };
+
+    const failed = { status: 'failed', reason: 'boom', code: 'X', retryable: true };
+    previewMock.mockResolvedValue(failed);
+
+    activate(createContext());
+    const result = await getPreviewHandler()();
+
+    expect(result).toEqual(failed);
+    expect(createdPanels[0].showError).toHaveBeenCalledTimes(1);
+    expect(createdPanels[0].dispose).not.toHaveBeenCalled();
+  });
+
+  it('preview command resolves to undefined only on the isExecuting early-return', async () => {
+    const channel = { appendLine: jest.fn(), show: jest.fn(), dispose: jest.fn() };
+    (vscode.window.createOutputChannel as jest.Mock).mockReturnValue(channel);
+    (vscode.workspace as any).workspaceFolders = undefined;
+    (vscode.window as any).activeTextEditor = {
+      document: { uri: { fsPath: '/workspace/x.cls' } }
+    };
+
+    // Hold the first preview open so the second invocation hits the guard.
+    let resolveFirst: ((value: unknown) => void) | undefined;
+    previewMock.mockImplementationOnce(() => new Promise(res => (resolveFirst = res)));
+
+    activate(createContext());
+    const inflight = getPreviewHandler()();
+    await Promise.resolve();
+
+    const guarded = await getPreviewHandler()();
+    expect(guarded).toBeUndefined();
+    expect(vscode.window.showInformationMessage).toHaveBeenCalledWith('Preview is already in progress');
+
+    resolveFirst?.({ status: 'no-plugin' });
+    await inflight;
+  });
+
+  it('isSupported returns true for a path a plugin matches', () => {
+    const channel = { appendLine: jest.fn(), show: jest.fn(), dispose: jest.fn() };
+    (vscode.window.createOutputChannel as jest.Mock).mockReturnValue(channel);
+    (vscode.workspace as any).workspaceFolders = undefined;
+    (vscode.window as any).activeTextEditor = undefined;
+    findPluginMock.mockReturnValue({ metadata: { id: 'salesforce.flexipage' } });
+
+    activate(createContext());
+    const isSupported = getIsSupportedHandler();
+
+    expect(isSupported('/x/foo.flexipage-meta.xml')).toBe(true);
+    expect(findPluginMock).toHaveBeenCalledWith('/x/foo.flexipage-meta.xml');
+  });
+
+  it('isSupported returns false for a path no plugin matches', () => {
+    const channel = { appendLine: jest.fn(), show: jest.fn(), dispose: jest.fn() };
+    (vscode.window.createOutputChannel as jest.Mock).mockReturnValue(channel);
+    (vscode.workspace as any).workspaceFolders = undefined;
+    (vscode.window as any).activeTextEditor = undefined;
+    findPluginMock.mockReturnValue(undefined);
+
+    activate(createContext());
+    const isSupported = getIsSupportedHandler();
+
+    expect(isSupported('/x/README.md')).toBe(false);
+  });
+
+  it('isSupported returns false for an empty / non-string path without probing findPlugin', () => {
+    const channel = { appendLine: jest.fn(), show: jest.fn(), dispose: jest.fn() };
+    (vscode.window.createOutputChannel as jest.Mock).mockReturnValue(channel);
+    (vscode.workspace as any).workspaceFolders = undefined;
+    (vscode.window as any).activeTextEditor = undefined;
+    findPluginMock.mockReturnValue({ metadata: { id: 'x' } });
+
+    activate(createContext());
+    const isSupported = getIsSupportedHandler();
+
+    // The defensive guard short-circuits before touching the glob matcher.
+    expect(isSupported('')).toBe(false);
+    expect(isSupported(undefined as any)).toBe(false);
+    expect(findPluginMock).not.toHaveBeenCalled();
+    // A bad call site leaves a breadcrumb rather than failing silently.
+    expect(channel.appendLine).toHaveBeenCalledWith(expect.stringContaining('non-usable path argument'));
+  });
+
+  it('hasValidOrg returns { hasValidOrg } from engine.hasValidPreviewOrg', async () => {
+    const channel = { appendLine: jest.fn(), show: jest.fn(), dispose: jest.fn() };
+    (vscode.window.createOutputChannel as jest.Mock).mockReturnValue(channel);
+    (vscode.workspace as any).workspaceFolders = undefined;
+    (vscode.window as any).activeTextEditor = undefined;
+    hasValidPreviewOrgMock.mockResolvedValue(true);
+
+    activate(createContext());
+    const hasValidOrg = getHasValidOrgHandler();
+
+    await expect(hasValidOrg()).resolves.toEqual({ hasValidOrg: true });
+    expect(hasValidPreviewOrgMock).toHaveBeenCalled();
   });
 
   it('projectId is sha256 hex of workspace root path', () => {

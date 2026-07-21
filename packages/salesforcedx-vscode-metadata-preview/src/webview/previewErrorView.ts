@@ -3,15 +3,17 @@ import { PreviewResult } from '@salesforce/metadata-preview-core';
 /**
  * The view model the error panel renders. This is pure presentation data — a
  * friendly `title` mapped from the failure `code`, the verbatim server `message`
- * (the engine's `reason`), a `showRetry` flag driven off `retryable`, and the
+ * (the engine's `reason`), a `showRetry` flag driven off `retryable`, the
  * optional diagnostic `detail` chain (shown in a collapsible section only when
- * present).
+ * present), and a `showFixWithVibes` flag driven off `fixable` (gates the "Fix
+ * with Vibes" agent-remediation button).
  */
 export interface ErrorView {
   title: string;
   message: string;
   showRetry: boolean;
   detail?: string;
+  showFixWithVibes?: boolean;
 }
 
 /**
@@ -41,10 +43,16 @@ const FALLBACK_TITLE = 'Failed to load Preview.';
  *    strings — the server's wording is expected to drift).
  *  - `detail` is passed through untouched; the panel omits the collapsible
  *    stack-trace section when it is undefined.
+ *  - `showFixWithVibes` is keyed strictly off the `fixable` flag — NOT off
+ *    `detail` presence. Preview-org lifecycle failures (expiry, ineligibility)
+ *    also carry `detail` (from their typed error's cause) but are not user-code
+ *    errors an agent can repair, so they leave `fixable` unset and the button
+ *    stays hidden. Only deploy component failures set `fixable === true`.
  */
 export const mapErrorView = (result: Extract<PreviewResult, { status: 'failed' }>): ErrorView => ({
   title: (result.code && TITLE_BY_CODE[result.code]) || FALLBACK_TITLE,
   message: result.reason,
   showRetry: result.retryable === true,
-  detail: result.detail
+  detail: result.detail,
+  showFixWithVibes: result.fixable === true
 });

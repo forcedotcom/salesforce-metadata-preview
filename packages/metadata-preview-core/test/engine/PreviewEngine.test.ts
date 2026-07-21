@@ -253,6 +253,90 @@ describe('PreviewEngine', () => {
     expect(result.detail).toBe('no-stack cause');
   });
 
+  it('lifts orchestrator detail and fixable into a deploy failure result', async () => {
+    const plugin = {
+      metadata: { id: 'p', assignPermsets: false },
+      getMetadataUIURL: jest.fn()
+    } as any;
+    MockedPluginManager.prototype.findPluginForFile = jest.fn().mockReturnValue(plugin);
+    // A deploy failure carries a formatted summary as `detail` and `fixable`.
+    MockedOrchestrator.prototype.setupPreviewOrg = jest.fn().mockResolvedValue({
+      ok: false,
+      error: { response: { success: false } },
+      reason: 'Deployment failed. Preview will not be opened.',
+      detail: 'MyClass.cls: Unexpected token (42:0)',
+      fixable: true
+    });
+
+    const engine = new PreviewEngine({
+      storage: createStorage(),
+      projectFiles: createProjectFiles(),
+      getSourceConnection: async () => ({}) as Connection,
+      ui: createUI()
+    });
+
+    const result = (await engine.preview({ filePath: '/foo.cls' })) as Extract<PreviewResult, { status: 'failed' }>;
+    expect(result.detail).toBe('MyClass.cls: Unexpected token (42:0)');
+    expect(result.fixable).toBe(true);
+  });
+
+  it('lifts orchestrator detail but leaves fixable unset for a non-deploy failure', async () => {
+    const plugin = {
+      metadata: { id: 'p', assignPermsets: false },
+      getMetadataUIURL: jest.fn()
+    } as any;
+    MockedPluginManager.prototype.findPluginForFile = jest.fn().mockReturnValue(plugin);
+    // A non-deploy failure whose captured error is not a typed PreviewOrgError
+    // still carries `detail` from the orchestrator, but never sets `fixable` —
+    // this keeps the host's "Fix with Vibes" button off for it.
+    MockedOrchestrator.prototype.setupPreviewOrg = jest.fn().mockResolvedValue({
+      ok: false,
+      reason: 'Org creation failed',
+      detail: 'some lifecycle diagnostic'
+    });
+
+    const engine = new PreviewEngine({
+      storage: createStorage(),
+      projectFiles: createProjectFiles(),
+      getSourceConnection: async () => ({}) as Connection,
+      ui: createUI()
+    });
+
+    const result = (await engine.preview({ filePath: '/foo.cls' })) as Extract<PreviewResult, { status: 'failed' }>;
+    expect(result.detail).toBe('some lifecycle diagnostic');
+    expect(result.fixable).toBeUndefined();
+  });
+
+  it('prefers a typed error cause for detail over orchestrator detail, and threads fixable', async () => {
+    const plugin = {
+      metadata: { id: 'p', assignPermsets: false },
+      getMetadataUIURL: jest.fn()
+    } as any;
+    MockedPluginManager.prototype.findPluginForFile = jest.fn().mockReturnValue(plugin);
+    const cause = new Error('boom');
+    cause.stack = 'Error: boom\n    at somewhere';
+    const typed = new PreviewOrgIneligibleError('Preview Org unavailable for this sandbox', { cause });
+    // Even when the orchestrator supplies its own detail + fixable, the typed
+    // error's cause stack wins for `detail`; `fixable` is threaded through.
+    MockedOrchestrator.prototype.setupPreviewOrg = jest.fn().mockResolvedValue({
+      ok: false,
+      error: typed,
+      detail: 'orchestrator detail (should be ignored)',
+      fixable: true
+    });
+
+    const engine = new PreviewEngine({
+      storage: createStorage(),
+      projectFiles: createProjectFiles(),
+      getSourceConnection: async () => ({}) as Connection,
+      ui: createUI()
+    });
+
+    const result = (await engine.preview({ filePath: '/foo.cls' })) as Extract<PreviewResult, { status: 'failed' }>;
+    expect(result.detail).toBe('Error: boom\n    at somewhere');
+    expect(result.fixable).toBe(true);
+  });
+
   it('preview happy path returns {status: "ok", frontdoorUrl} after orchestrator setup', async () => {
     const plugin = {
       metadata: { id: 'p', assignPermsets: true },
@@ -569,6 +653,94 @@ describe('PreviewEngine', () => {
     });
   });
 
+  describe('no-file (home-page) invocation', () => {
+    const homePlugin = {
+      metadata: { id: 'salesforce.home', assignPermsets: false },
+      getMetadataUIURL: jest.fn().mockResolvedValue('/lightning/page/home')
+    } as any;
+
+    it('selects the home plugin BY ID (not findPlugin) and returns {status:"ok"} for the home frontdoor', async () => {
+      const getPluginById = jest.fn().mockReturnValue(homePlugin);
+      MockedPluginManager.prototype.getPluginById = getPluginById;
+      const findPluginForFile = jest.fn();
+      MockedPluginManager.prototype.findPluginForFile = findPluginForFile;
+
+      const connection = {} as Connection;
+      const record: PreviewOrgRecord = { orgId: 'org', username: 'u', recordId: 'rec', instanceUrl: 'i' };
+      const reportFinal = jest.fn();
+      MockedOrchestrator.prototype.setupPreviewOrg = jest
+        .fn()
+        .mockResolvedValue({ ok: true, handle: { connection, record, stagePlanner: { reportFinal } } });
+      MockedOrgUtilsImpl.prototype.getFrontdoorUrl = jest
+        .fn()
+        .mockResolvedValue('https://x.salesforce.com/secur/frontdoor.jsp?retURL=/lightning/page/home');
+
+      const engine = new PreviewEngine({
+        storage: createStorage(),
+        projectFiles: createProjectFiles(),
+        getSourceConnection: async () => ({}) as Connection,
+        ui: createUI()
+      });
+
+      const result = await engine.preview({});
+      expect(getPluginById).toHaveBeenCalledWith('salesforce.home');
+      // The home plugin is selected explicitly — never via glob matching.
+      expect(findPluginForFile).not.toHaveBeenCalled();
+      // The home plugin ignores its file argument; the engine passes ''.
+      expect(homePlugin.getMetadataUIURL).toHaveBeenCalledWith(expect.any(OrgUtilsImpl), '');
+      expect(result).toEqual({
+        status: 'ok',
+        frontdoorUrl: 'https://x.salesforce.com/secur/frontdoor.jsp?retURL=/lightning/page/home'
+      });
+    });
+
+    it('preview({filePath: undefined}) is equivalent to the no-file invocation', async () => {
+      const getPluginById = jest.fn().mockReturnValue(homePlugin);
+      MockedPluginManager.prototype.getPluginById = getPluginById;
+      MockedPluginManager.prototype.findPluginForFile = jest.fn();
+
+      const connection = {} as Connection;
+      const record: PreviewOrgRecord = { orgId: 'org', username: 'u', recordId: 'rec', instanceUrl: 'i' };
+      MockedOrchestrator.prototype.setupPreviewOrg = jest
+        .fn()
+        .mockResolvedValue({ ok: true, handle: { connection, record, stagePlanner: { reportFinal: jest.fn() } } });
+      MockedOrgUtilsImpl.prototype.getFrontdoorUrl = jest.fn().mockResolvedValue('https://x/secur/frontdoor.jsp');
+
+      const engine = new PreviewEngine({
+        storage: createStorage(),
+        projectFiles: createProjectFiles(),
+        getSourceConnection: async () => ({}) as Connection,
+        ui: createUI()
+      });
+
+      const result = await engine.preview({ filePath: undefined });
+      expect(getPluginById).toHaveBeenCalledWith('salesforce.home');
+      expect(result).toEqual({ status: 'ok', frontdoorUrl: 'https://x/secur/frontdoor.jsp' });
+    });
+
+    it('defensively returns {status:"no-plugin"} if the home plugin is missing from the registry', async () => {
+      // Guards a misconfigured registry (home plugin not registered) rather than
+      // a reachable user path — but the branch must be covered.
+      MockedPluginManager.prototype.getPluginById = jest.fn().mockReturnValue(undefined);
+      const ui = createUI();
+      const logger = createStubLogger();
+      const engine = new PreviewEngine({
+        storage: createStorage(),
+        projectFiles: createProjectFiles(),
+        getSourceConnection: async () => ({}) as Connection,
+        logger,
+        ui
+      });
+
+      const result = await engine.preview({});
+      expect(result).toEqual({ status: 'no-plugin' });
+      // Surfaces a home-specific message (not the file-oriented one) and logs
+      // the misconfiguration so it is diagnosable.
+      expect(ui.showError).toHaveBeenCalledWith('Preview is unavailable: the home-page plugin is not registered');
+      expect(logger.error).toHaveBeenCalledWith('Home preview plugin (salesforce.home) is not registered');
+    });
+  });
+
   it('markDirty delegates to OrgManager.markPreviewOrgDirty', async () => {
     const markPreviewOrgDirty = jest.fn().mockResolvedValue(undefined);
     MockedOrgManager.prototype.markPreviewOrgDirty = markPreviewOrgDirty;
@@ -595,5 +767,19 @@ describe('PreviewEngine', () => {
 
     await engine.deleteAll();
     expect(deleteAllPreviewOrgs).toHaveBeenCalled();
+  });
+
+  it('hasValidPreviewOrg delegates to OrgManager.hasValidPreviewOrg', async () => {
+    const hasValidPreviewOrg = jest.fn().mockResolvedValue(true);
+    MockedOrgManager.prototype.hasValidPreviewOrg = hasValidPreviewOrg;
+
+    const engine = new PreviewEngine({
+      storage: createStorage(),
+      projectFiles: createProjectFiles(),
+      getSourceConnection: async () => ({}) as Connection
+    });
+
+    await expect(engine.hasValidPreviewOrg()).resolves.toBe(true);
+    expect(hasValidPreviewOrg).toHaveBeenCalled();
   });
 });

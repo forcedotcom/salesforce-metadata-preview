@@ -380,6 +380,71 @@ describe('PreviewLoadingPanel', () => {
       expect(html).toContain('class="stacktrace hidden"');
     });
 
+    it('renders the Fix with Vibes button in the DOM scaffold, hidden by default', () => {
+      const panelMock = createPanelMock();
+      (vscode.window.createWebviewPanel as jest.Mock).mockReturnValue(panelMock);
+
+      const panel = PreviewLoadingPanel.create(createContext());
+      panel.showError(view(), jest.fn());
+      const html = panelMock.webview.html as string;
+      expect(html).toContain('id="error-fix-vibes"');
+      expect(html).toContain('Fix with Vibes');
+    });
+
+    it('makes the stack-trace <pre> scrollable (max-height + overflow-y) for long deploy summaries', () => {
+      const panelMock = createPanelMock();
+      (vscode.window.createWebviewPanel as jest.Mock).mockReturnValue(panelMock);
+
+      const panel = PreviewLoadingPanel.create(createContext());
+      panel.showError(view(), jest.fn());
+      const html = panelMock.webview.html as string;
+      expect(html).toContain('max-height: 240px');
+      expect(html).toContain('overflow-y: auto');
+    });
+
+    it('posts showFixWithVibes on the error payload so the script can gate the button', () => {
+      const panelMock = createPanelMock();
+      (vscode.window.createWebviewPanel as jest.Mock).mockReturnValue(panelMock);
+
+      const panel = PreviewLoadingPanel.create(createContext());
+      panel.showError(view({ detail: 'MyClass.cls: Unexpected token (42:0)', showFixWithVibes: true }), jest.fn());
+      panelMock.fireReady();
+
+      expect(panelMock.webview.postMessage).toHaveBeenCalledWith({
+        type: 'error',
+        title: 'Server Time-out! Failed to load Preview Org.',
+        message: 'Preview is temporarily unavailable',
+        showRetry: false,
+        detail: 'MyClass.cls: Unexpected token (42:0)',
+        showFixWithVibes: true
+      });
+    });
+
+    it('invokes onFixWithVibes with the message text on a {type:"fix-with-vibes"} message, but NOT on an unknown message', () => {
+      const panelMock = createPanelMock();
+      (vscode.window.createWebviewPanel as jest.Mock).mockReturnValue(panelMock);
+
+      const onFixWithVibes = jest.fn();
+      const panel = PreviewLoadingPanel.create(createContext());
+      panel.showError(view(), jest.fn(), onFixWithVibes);
+
+      panelMock.fireMessage({ type: 'bogus', text: 'nope' });
+      expect(onFixWithVibes).not.toHaveBeenCalled();
+
+      panelMock.fireMessage({ type: 'fix-with-vibes', text: 'deploy error log' });
+      expect(onFixWithVibes).toHaveBeenCalledWith('deploy error log');
+    });
+
+    it('ignores a {type:"fix-with-vibes"} message while still in loading mode (whitelist guard)', () => {
+      const panelMock = createPanelMock();
+      (vscode.window.createWebviewPanel as jest.Mock).mockReturnValue(panelMock);
+
+      const panel = PreviewLoadingPanel.create(createContext());
+      panel.updateStage(1, 1, 'x');
+      // No showError yet — mode is 'loading', so a stray fix-with-vibes is a no-op.
+      expect(() => panelMock.fireMessage({ type: 'fix-with-vibes', text: 'x' })).not.toThrow();
+    });
+
     it('invokes the onRetry callback on a {type:"retry"} message but NOT on an unknown message', () => {
       const panelMock = createPanelMock();
       (vscode.window.createWebviewPanel as jest.Mock).mockReturnValue(panelMock);

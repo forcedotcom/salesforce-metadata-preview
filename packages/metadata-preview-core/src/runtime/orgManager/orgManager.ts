@@ -177,6 +177,32 @@ export class OrgManager {
   }
 
   /**
+   * Whether a reusable preview org already exists for the current source org +
+   * project, judged by the persisted record alone — no network round-trip.
+   *
+   * This is the cheap reuse pre-filter from {@link getOrCreatePreviewOrg} (matching
+   * source org + project, not clock-expired) WITHOUT the authoritative Tooling
+   * liveness probe (`fetchFreshCredentials` + `isTokenLive`). It exists so a caller
+   * can decide up front whether to offer "open an existing org" vs "create one"
+   * without paying for an HTTP round-trip on a UI-blocking path.
+   *
+   * The tradeoff is a rare, self-healing false positive: a record that is fresh by
+   * the clock but whose token was rotated server-side reads as valid here, yet the
+   * real open path (`getOrCreatePreviewOrg`) runs the full liveness check and
+   * transparently recreates the org. The authoritative check therefore stays where
+   * it matters — on the actual open — and this query never blocks on the network.
+   */
+  async hasValidPreviewOrg(): Promise<boolean> {
+    const sourceConnection = await this.getSourceConnection();
+    const sourceOrgId = sourceConnection.getAuthInfoFields().orgId;
+    if (!sourceOrgId) {
+      return false;
+    }
+    const records = await this.storage.list();
+    return records.some(r => r.sourceOrgId === sourceOrgId && this.matchesProject(r) && !isExpired(r));
+  }
+
+  /**
    * Mark every preview org belonging to the current source org as needing a
    * redeploy. Triggered by file watchers on metadata changes.
    */

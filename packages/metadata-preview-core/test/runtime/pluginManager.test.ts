@@ -74,4 +74,44 @@ describe('PluginManager', () => {
 
     expect(match).toBeUndefined();
   });
+
+  it('getPluginById returns the registered plugin, undefined for an unknown id', () => {
+    const flow = createPlugin('salesforce.flow', ['**/*.flow-meta.xml']);
+    (plugins.getAllPlugins as jest.Mock).mockReturnValue([flow]);
+    const manager = new PluginManager(mockUIService as any, createStubLogger());
+
+    expect(manager.getPluginById('salesforce.flow')).toBe(flow);
+    expect(manager.getPluginById('salesforce.does-not-exist')).toBeUndefined();
+  });
+
+  describe('with the real bundled registry', () => {
+    // Use the ACTUAL getAllPlugins so the home plugin's empty-filePatterns
+    // invariant is verified end-to-end against the real glob matcher.
+    beforeEach(() => {
+      const actual = jest.requireActual('../../src/plugins');
+      (plugins.getAllPlugins as jest.Mock).mockImplementation(actual.getAllPlugins);
+    });
+
+    it('the home plugin (salesforce.home) NEVER matches an arbitrary file via findPluginForFile', () => {
+      const manager = new PluginManager(mockUIService as any, createStubLogger());
+      // The home plugin exists in the registry…
+      expect(manager.getPluginById('salesforce.home')).toBeDefined();
+      // …but its empty filePatterns mean no file path ever resolves to it.
+      for (const p of [
+        '/any/file.cls',
+        '/force-app/main/default/pages/home.flexipage-meta.xml',
+        '/README.md',
+        '/lightning/page/home'
+      ]) {
+        const match = manager.findPluginForFile(p);
+        expect(match?.metadata.id).not.toBe('salesforce.home');
+      }
+    });
+
+    it('a real metadata glob still resolves its plugin (regression guard)', () => {
+      const manager = new PluginManager(mockUIService as any, createStubLogger());
+      const match = manager.findPluginForFile('/force-app/main/default/pages/Home.flexipage-meta.xml');
+      expect(match?.metadata.id).toBe('salesforce.flexipage');
+    });
+  });
 });

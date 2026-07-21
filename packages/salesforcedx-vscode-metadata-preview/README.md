@@ -32,7 +32,27 @@ Support comes from `@salesforce/metadata-preview-core` and currently includes:
 
 ## Command
 
-- `sf.metadata.preview` - preview the selected/active metadata file in org
+- `sf.metadata.preview` - preview the selected/active metadata file in org.
+  - **Invoked with no file** (no URI argument and no active editor — e.g. Agentforce Vibes' "Create preview org"
+    button): instead of erroring, it provisions/reuses a preview org and opens its **home page**
+    (`/lightning/page/home`, frontdoored into the org). The loading panel opens and routes the result exactly like a
+    file preview.
+  - **Returns a `PreviewResult`** to a programmatic `executeCommand` caller —
+    `{ status: 'ok'; frontdoorUrl }` | `{ status: 'no-plugin' }` | `{ status: 'failed'; reason; … }`. The returned
+    promise carries the **first** result only (a later "Try Again" retry runs after the caller's `await` settles and is
+    out of the return channel). The **only** `undefined` return is the "already in progress" early-return. The UI side
+    effects (Simple Browser on `ok`, in-panel error on `failed`, dispose on `no-plugin`) are unchanged for human
+    callers.
+- `sf.metadata.preview.isSupported` - a **programmatic-only** probe (palette-hidden via `when: false`) that takes a
+  `filePath` and returns `boolean` — whether any plugin handles that path (a thin wrapper over the engine's plugin
+  lookup). An empty or non-string argument returns `false`. Intended for callers (e.g. Agentforce Vibes) to gate a
+  per-file "preview in an org" action; not a human-facing action.
+- `sf.metadata.preview.hasValidOrg` - a **programmatic-only** probe (palette-hidden via `when: false`) that takes **no
+  arguments** and returns `{ hasValidOrg: boolean }` — whether a non-expired preview org already exists for the current
+  source org + project, judged expiry-only with no network round-trip (a thin wrapper over
+  `PreviewEngine.hasValidPreviewOrg`). The return is an **object**, not a bare boolean, so the contract can gain fields
+  later without breaking a caller's type narrowing. Intended for cross-repo callers (e.g. Agentforce Vibes) to seed
+  their preview-org state as "openable"; not a human-facing action.
 
 ### Loading panel lifecycle
 

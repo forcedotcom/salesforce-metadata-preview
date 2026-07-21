@@ -50,6 +50,12 @@ export class PreviewLoadingPanel {
   /** Host callback invoked when the webview posts `{type:'retry'}` (only in error mode). */
   private onRetry?: () => void;
   /**
+   * Host callback invoked when the webview posts `{type:'fix-with-vibes', text}`
+   * (only in error mode, and only for a `fixable` deploy failure). The panel owns
+   * no AFV knowledge; it hands the inert `detail` text to the host.
+   */
+  private onFixWithVibes?: (text: string) => void;
+  /**
    * Stages reported while the webview wasn't ready, kept in arrival order so the
    * `ready` handshake can flush all of them. A single slot would coalesce
    * rapid-fire stages (warm reuse) down to the last, dropping earlier ones.
@@ -72,13 +78,17 @@ export class PreviewLoadingPanel {
     //    (re)post the current error payload (error), so state survives a re-render.
     //  - `retry`: invoke the host-supplied callback, but ONLY in error mode and
     //    only when a callback is registered.
+    //  - `fix-with-vibes`: hand the inert error `text` to the host's AFV callback,
+    //    ONLY in error mode and only when a callback is registered.
     // Any other `type` is ignored.
     this.disposables.push(
-      this.panel.webview.onDidReceiveMessage((msg: { type?: string }) => {
+      this.panel.webview.onDidReceiveMessage((msg: { type?: string; text?: string }) => {
         if (msg?.type === 'ready') {
           this.onWebviewReady();
         } else if (msg?.type === 'retry' && this.mode === 'error' && this.onRetry) {
           this.onRetry();
+        } else if (msg?.type === 'fix-with-vibes' && this.mode === 'error' && this.onFixWithVibes) {
+          this.onFixWithVibes(msg.text ?? '');
         }
       })
     );
@@ -134,11 +144,15 @@ export class PreviewLoadingPanel {
    * host re-posts the error payload — the same handshake the stepper uses — so
    * the message/detail/retry state survives the swap. The panel is intentionally
    * NOT disposed here (the host keeps it open for retry).
+   *
+   * `onFixWithVibes` is optional (only wired for a `fixable` deploy failure); it
+   * receives the inert error text when the user clicks "Fix with Vibes".
    */
-  showError(view: ErrorView, onRetry: () => void): void {
+  showError(view: ErrorView, onRetry: () => void, onFixWithVibes?: (text: string) => void): void {
     this.mode = 'error';
     this.errorView = view;
     this.onRetry = onRetry;
+    this.onFixWithVibes = onFixWithVibes;
     this.render();
   }
 
@@ -192,7 +206,8 @@ export class PreviewLoadingPanel {
       title: this.errorView.title,
       message: this.errorView.message,
       showRetry: this.errorView.showRetry,
-      detail: this.errorView.detail
+      detail: this.errorView.detail,
+      showFixWithVibes: this.errorView.showFixWithVibes
     });
   }
 
@@ -461,6 +476,66 @@ export class PreviewLoadingPanel {
       .retry:hover {
         background-color: var(--vscode-button-hoverBackground);
       }
+      /* "Fix with Vibes" is a distinct, agentic affordance: a fixed AI-brand
+         gradient (theme-independent by design, like the crimson title) with a
+         sparkle glyph, a soft glow, and a shimmer that sweeps on hover so the
+         button reads as "hand this to an agent" rather than a plain action. */
+      .fix-vibes {
+        font-family: inherit;
+        font-size: 0.9rem;
+        font-weight: 600;
+        margin-top: 10px;
+        padding: 8px 18px;
+        border: none;
+        border-radius: 6px;
+        cursor: pointer;
+        color: #ffffff;
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        background-image: linear-gradient(100deg, #8a5cf6 0%, #4b6ef5 45%, #12b5c9 100%);
+        background-size: 200% auto;
+        background-position: left center;
+        box-shadow: 0 1px 8px rgba(110, 90, 240, 0.35);
+        transition:
+          background-position 0.5s ease,
+          box-shadow 0.2s ease,
+          transform 0.08s ease;
+      }
+      .fix-vibes:hover {
+        background-position: right center;
+        box-shadow: 0 3px 16px rgba(110, 90, 240, 0.55);
+      }
+      .fix-vibes:active {
+        transform: translateY(1px);
+      }
+      .fix-vibes .sparkle {
+        width: 15px;
+        height: 15px;
+        flex: none;
+        /* A gentle twinkle keeps the affordance feeling "alive" / AI-driven. */
+        animation: sparkle-twinkle 2.4s ease-in-out infinite;
+      }
+      @keyframes sparkle-twinkle {
+        0%,
+        100% {
+          opacity: 1;
+          transform: scale(1);
+        }
+        50% {
+          opacity: 0.6;
+          transform: scale(0.82);
+        }
+      }
+      /* Respect reduced-motion: drop the shimmer sweep and the twinkle. */
+      @media (prefers-reduced-motion: reduce) {
+        .fix-vibes {
+          transition: box-shadow 0.2s ease;
+        }
+        .fix-vibes .sparkle {
+          animation: none;
+        }
+      }
       .stacktrace {
         margin-top: 20px;
         width: 100%;
@@ -480,6 +555,10 @@ export class PreviewLoadingPanel {
         color: var(--vscode-foreground);
         font-family: var(--vscode-editor-font-family, monospace);
         font-size: 0.85rem;
+        /* Cap the height so a long deploy component-failure summary scrolls
+           inside the box instead of pushing the page down indefinitely. */
+        max-height: 240px;
+        overflow-y: auto;
       }
       /* Class toggle (not a server string in an HTML sink) hides the Retry
          button and the stack-trace section until the payload enables them. */
@@ -493,6 +572,13 @@ export class PreviewLoadingPanel {
     <h1 class="title" id="error-title"></h1>
     <p class="message" id="error-message"></p>
     <button class="retry hidden" id="error-retry" type="button">Try Again</button>
+    <button class="fix-vibes hidden" id="error-fix-vibes" type="button">
+      <svg class="sparkle" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false">
+        <path d="M12 0l2.4 6.9L21 9.3l-6.6 2.4L12 18l-2.4-6.3L3 9.3l6.6-2.4z" />
+        <path d="M19 14l1 2.8L23 18l-2.8 1L19 22l-1.2-3L15 18l2.8-1.2z" opacity="0.75" />
+      </svg>
+      <span>Fix with Vibes</span>
+    </button>
     <details class="stacktrace hidden" id="error-stacktrace">
       <summary>Stack Trace</summary>
       <pre id="error-detail"></pre>
@@ -502,6 +588,7 @@ export class PreviewLoadingPanel {
       const titleEl = document.getElementById('error-title');
       const messageEl = document.getElementById('error-message');
       const retryEl = document.getElementById('error-retry');
+      const fixVibesEl = document.getElementById('error-fix-vibes');
       const stacktraceEl = document.getElementById('error-stacktrace');
       const detailEl = document.getElementById('error-detail');
 
@@ -509,6 +596,14 @@ export class PreviewLoadingPanel {
       // host owns the actual re-run behind the {type:'retry'} message.
       retryEl.addEventListener('click', () => {
         vscode.postMessage({ type: 'retry' });
+      });
+
+      // "Fix with Vibes" hands the inert stack-trace text (already set via
+      // textContent) to the host, which forwards it to Agentforce Vibes. Wired
+      // via addEventListener, never an inline on* attribute.
+      fixVibesEl.addEventListener('click', () => {
+        const text = detailEl.textContent || '';
+        vscode.postMessage({ type: 'fix-with-vibes', text });
       });
 
       window.addEventListener('message', event => {
@@ -537,6 +632,16 @@ export class PreviewLoadingPanel {
         } else {
           detailEl.textContent = '';
           stacktraceEl.classList.add('hidden');
+        }
+
+        // "Fix with Vibes" button: shown ONLY when showFixWithVibes is true (a
+        // fixable deploy failure). Non-deploy failures carry detail too, so this
+        // is gated on the flag, never on detail presence. classList toggle
+        // carries no server string into an HTML sink.
+        if (msg.showFixWithVibes) {
+          fixVibesEl.classList.remove('hidden');
+        } else {
+          fixVibesEl.classList.add('hidden');
         }
       });
 

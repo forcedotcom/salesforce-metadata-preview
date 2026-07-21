@@ -725,4 +725,88 @@ describe('OrgManager', () => {
       expect(mockedCreateOrg).toHaveBeenCalledWith(conn, storage, expect.anything(), 'proj-A');
     });
   });
+
+  describe('hasValidPreviewOrg', () => {
+    const future = () => {
+      const d = new Date();
+      d.setDate(d.getDate() + 1);
+      return d.toISOString();
+    };
+    const past = () => {
+      const d = new Date();
+      d.setDate(d.getDate() - 1);
+      return d.toISOString();
+    };
+
+    it('returns true when a non-expired record matches the source org and project', async () => {
+      const record = baseRecord({ sourceOrgId: '00Dsrc000000000AAA', projectId: 'proj-A', expiresAt: future() });
+      const storage = createStorage([record]);
+      const { conn, retrieve } = createSourceConnection('00Dsrc000000000AAA');
+
+      const manager = new OrgManager(storage, async () => conn, createUiService(), logger, 'proj-A');
+
+      await expect(manager.hasValidPreviewOrg()).resolves.toBe(true);
+      // No Tooling round-trip: the query is expiry-only and network-free.
+      expect(retrieve).not.toHaveBeenCalled();
+    });
+
+    it('returns false when the only matching record is clock-expired', async () => {
+      const record = baseRecord({ sourceOrgId: '00Dsrc000000000AAA', projectId: 'proj-A', expiresAt: past() });
+      const storage = createStorage([record]);
+      const { conn } = createSourceConnection('00Dsrc000000000AAA');
+
+      const manager = new OrgManager(storage, async () => conn, createUiService(), logger, 'proj-A');
+
+      await expect(manager.hasValidPreviewOrg()).resolves.toBe(false);
+    });
+
+    it('returns false when a fresh record belongs to a different project', async () => {
+      const record = baseRecord({ sourceOrgId: '00Dsrc000000000AAA', projectId: 'proj-B', expiresAt: future() });
+      const storage = createStorage([record]);
+      const { conn } = createSourceConnection('00Dsrc000000000AAA');
+
+      const manager = new OrgManager(storage, async () => conn, createUiService(), logger, 'proj-A');
+
+      await expect(manager.hasValidPreviewOrg()).resolves.toBe(false);
+    });
+
+    it('returns false when a fresh record belongs to a different source org', async () => {
+      const record = baseRecord({ sourceOrgId: '00Dsrc999999999AAA', projectId: 'proj-A', expiresAt: future() });
+      const storage = createStorage([record]);
+      const { conn } = createSourceConnection('00Dsrc000000000AAA');
+
+      const manager = new OrgManager(storage, async () => conn, createUiService(), logger, 'proj-A');
+
+      await expect(manager.hasValidPreviewOrg()).resolves.toBe(false);
+    });
+
+    it('returns false when storage has no records', async () => {
+      const storage = createStorage([]);
+      const { conn } = createSourceConnection('00Dsrc000000000AAA');
+
+      const manager = new OrgManager(storage, async () => conn, createUiService(), logger, 'proj-A');
+
+      await expect(manager.hasValidPreviewOrg()).resolves.toBe(false);
+    });
+
+    it('returns false when the source connection has no orgId', async () => {
+      const record = baseRecord({ sourceOrgId: '00Dsrc000000000AAA', projectId: 'proj-A', expiresAt: future() });
+      const storage = createStorage([record]);
+      const { conn } = createSourceConnection(NO_ORG_ID);
+
+      const manager = new OrgManager(storage, async () => conn, createUiService(), logger, 'proj-A');
+
+      await expect(manager.hasValidPreviewOrg()).resolves.toBe(false);
+    });
+
+    it('treats a record with no expiresAt as reusable', async () => {
+      const record = baseRecord({ sourceOrgId: '00Dsrc000000000AAA', projectId: 'proj-A' });
+      const storage = createStorage([record]);
+      const { conn } = createSourceConnection('00Dsrc000000000AAA');
+
+      const manager = new OrgManager(storage, async () => conn, createUiService(), logger, 'proj-A');
+
+      await expect(manager.hasValidPreviewOrg()).resolves.toBe(true);
+    });
+  });
 });

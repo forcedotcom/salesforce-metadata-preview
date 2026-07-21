@@ -157,6 +157,10 @@ describe('GetOrCreateOrgStep', () => {
       // the engine's `reason`. The step does not toast (surfacing is centralized).
       expect(result.message).toContain(serverMsg);
       expect(context.uiService.showError).not.toHaveBeenCalled();
+      // A preview-org lifecycle failure is NOT a user-code error an agent can
+      // repair, so it never sets `fixable` — that keeps the host's "Fix with
+      // Vibes" affordance off for non-deploy failures.
+      expect(result.fixable).toBeUndefined();
     });
 
     it('fails after maxRetries+1 attempts when persistently unavailable, with a friendly message', async () => {
