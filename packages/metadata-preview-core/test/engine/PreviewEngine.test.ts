@@ -782,4 +782,196 @@ describe('PreviewEngine', () => {
     await expect(engine.hasValidPreviewOrg()).resolves.toBe(true);
     expect(hasValidPreviewOrg).toHaveBeenCalled();
   });
+
+  // --- Split API: provision / deploy / resolveAppUrl (W-23459810) ---
+
+  const RECORD: PreviewOrgRecord = { orgId: 'org', username: 'u', recordId: 'rec', instanceUrl: 'i' };
+
+  describe('provision', () => {
+    it('runs only the get-or-create step (stopAfter getOrCreateOrg) and returns the record', async () => {
+      const setupSpy = jest
+        .fn()
+        .mockResolvedValue({ ok: true, handle: { connection: {} as Connection, record: RECORD } });
+      MockedOrchestrator.prototype.setupPreviewOrg = setupSpy;
+
+      const engine = new PreviewEngine({
+        storage: createStorage(),
+        projectFiles: createProjectFiles(),
+        getSourceConnection: async () => ({}) as Connection,
+        ui: createUI()
+      });
+
+      const result = await engine.provision();
+
+      expect(setupSpy).toHaveBeenCalledWith(false, undefined, 'getOrCreateOrg');
+      expect(result).toEqual({ status: 'ok', record: RECORD });
+    });
+
+    it('surfaces a typed org-setup failure (code/retryable) instead of throwing', async () => {
+      const typed = new PreviewOrgTemporarilyUnavailableError('busy', { errorCode: 'TEMPORARILY_UNAVAILABLE' });
+      MockedOrchestrator.prototype.setupPreviewOrg = jest.fn().mockResolvedValue({ ok: false, error: typed });
+
+      const engine = new PreviewEngine({
+        storage: createStorage(),
+        projectFiles: createProjectFiles(),
+        getSourceConnection: async () => ({}) as Connection,
+        ui: createUI()
+      });
+
+      const result = await engine.provision();
+      expect(result.status).toBe('failed');
+      if (result.status === 'failed') {
+        expect(result.retryable).toBe(true);
+      }
+    });
+  });
+
+  describe('deploy', () => {
+    it('returns {status: "no-plugin"} when no plugin handles the file', async () => {
+      MockedPluginManager.prototype.findPluginForFile = jest.fn().mockReturnValue(undefined);
+      const engine = new PreviewEngine({
+        storage: createStorage(),
+        projectFiles: createProjectFiles(),
+        getSourceConnection: async () => ({}) as Connection,
+        ui: createUI()
+      });
+
+      expect(await engine.deploy({ filePath: '/x.cls' })).toEqual({ status: 'no-plugin' });
+    });
+
+    it('runs the full chain honoring the plugin assignPermsets flag, and returns ok with NO url', async () => {
+      const plugin = { metadata: { id: 'p', assignPermsets: true }, getMetadataUIURL: jest.fn() } as any;
+      MockedPluginManager.prototype.findPluginForFile = jest.fn().mockReturnValue(plugin);
+      const setupSpy = jest
+        .fn()
+        .mockResolvedValue({ ok: true, handle: { connection: {} as Connection, record: RECORD } });
+      MockedOrchestrator.prototype.setupPreviewOrg = setupSpy;
+      const getFrontdoorUrl = jest.fn();
+      MockedOrgUtilsImpl.prototype.getFrontdoorUrl = getFrontdoorUrl;
+
+      const engine = new PreviewEngine({
+        storage: createStorage(),
+        projectFiles: createProjectFiles(),
+        getSourceConnection: async () => ({}) as Connection,
+        ui: createUI()
+      });
+
+      const result = await engine.deploy({ filePath: '/foo.app-meta.xml' });
+
+      // Full chain (assignPermsets from the plugin), NO stopAfter.
+      expect(setupSpy).toHaveBeenCalledWith(true);
+      // Deploy must NOT mint a URL — that's resolveAppUrl's job.
+      expect(getFrontdoorUrl).not.toHaveBeenCalled();
+      expect(plugin.getMetadataUIURL).not.toHaveBeenCalled();
+      expect(result).toEqual({ status: 'ok' });
+    });
+
+    it('carries componentErrors through a deploy failure', async () => {
+      const plugin = { metadata: { id: 'p', assignPermsets: false }, getMetadataUIURL: jest.fn() } as any;
+      MockedPluginManager.prototype.findPluginForFile = jest.fn().mockReturnValue(plugin);
+      const err = Object.assign(new Error('MyClass (ApexClass): boom'), {
+        componentErrors: ['MyClass (ApexClass): boom']
+      });
+      MockedOrchestrator.prototype.setupPreviewOrg = jest.fn().mockResolvedValue({ ok: false, error: err });
+
+      const engine = new PreviewEngine({
+        storage: createStorage(),
+        projectFiles: createProjectFiles(),
+        getSourceConnection: async () => ({}) as Connection,
+        ui: createUI()
+      });
+
+      const result = await engine.deploy({ filePath: '/foo.cls' });
+      expect(result.status).toBe('failed');
+      if (result.status === 'failed') {
+        expect(result.componentErrors).toEqual(['MyClass (ApexClass): boom']);
+      }
+    });
+  });
+
+  describe('resolveAppUrl', () => {
+    it('reuses the org (stopAfter getOrCreateOrg), resolves the stable url, and mints a frontdoor', async () => {
+      const plugin = {
+        metadata: { id: 'p', assignPermsets: true },
+        getMetadataUIURL: jest.fn().mockResolvedValue('https://org--c.my.salesforce-app.example/app/c__App')
+      } as any;
+      MockedPluginManager.prototype.findPluginForFile = jest.fn().mockReturnValue(plugin);
+      const setupSpy = jest
+        .fn()
+        .mockResolvedValue({ ok: true, handle: { connection: {} as Connection, record: RECORD } });
+      MockedOrchestrator.prototype.setupPreviewOrg = setupSpy;
+      const getFrontdoorUrl = jest
+        .fn()
+        .mockResolvedValue('https://org.my.salesforce.com/secur/frontdoor.jsp?startURL=x');
+      MockedOrgUtilsImpl.prototype.getFrontdoorUrl = getFrontdoorUrl;
+
+      const engine = new PreviewEngine({
+        storage: createStorage(),
+        projectFiles: createProjectFiles(),
+        getSourceConnection: async () => ({}) as Connection,
+        ui: createUI()
+      });
+
+      const result = await engine.resolveAppUrl({ filePath: '/foo.app-meta.xml' });
+
+      // Reuse only — never deploys.
+      expect(setupSpy).toHaveBeenCalledWith(false, undefined, 'getOrCreateOrg');
+      expect(getFrontdoorUrl).toHaveBeenCalledWith('https://org--c.my.salesforce-app.example/app/c__App');
+      expect(result).toEqual({
+        status: 'ok',
+        appUrl: 'https://org--c.my.salesforce-app.example/app/c__App',
+        frontdoorUrl: 'https://org.my.salesforce.com/secur/frontdoor.jsp?startURL=x'
+      });
+    });
+
+    it('returns the stable appUrl with frontdoorUrl undefined when the mint fails (best-effort)', async () => {
+      const plugin = {
+        metadata: { id: 'p', assignPermsets: false },
+        getMetadataUIURL: jest.fn().mockResolvedValue('/lightning/app/06mX')
+      } as any;
+      MockedPluginManager.prototype.findPluginForFile = jest.fn().mockReturnValue(plugin);
+      MockedOrchestrator.prototype.setupPreviewOrg = jest
+        .fn()
+        .mockResolvedValue({ ok: true, handle: { connection: {} as Connection, record: RECORD } });
+      MockedOrgUtilsImpl.prototype.getFrontdoorUrl = jest.fn().mockRejectedValue(new Error('singleaccess 403'));
+
+      const engine = new PreviewEngine({
+        storage: createStorage(),
+        projectFiles: createProjectFiles(),
+        getSourceConnection: async () => ({}) as Connection,
+        ui: createUI()
+      });
+
+      const result = await engine.resolveAppUrl({ filePath: '/foo.app-meta.xml' });
+      expect(result).toEqual({ status: 'ok', appUrl: '/lightning/app/06mX', frontdoorUrl: undefined });
+    });
+
+    it('fails (does not silently reprovision) when no reusable org exists', async () => {
+      const plugin = { metadata: { id: 'p' }, getMetadataUIURL: jest.fn() } as any;
+      MockedPluginManager.prototype.findPluginForFile = jest.fn().mockReturnValue(plugin);
+      MockedOrchestrator.prototype.setupPreviewOrg = jest.fn().mockResolvedValue({ ok: false });
+
+      const engine = new PreviewEngine({
+        storage: createStorage(),
+        projectFiles: createProjectFiles(),
+        getSourceConnection: async () => ({}) as Connection,
+        ui: createUI()
+      });
+
+      const result = await engine.resolveAppUrl({ filePath: '/foo.app-meta.xml' });
+      expect(result.status).toBe('failed');
+      expect(plugin.getMetadataUIURL).not.toHaveBeenCalled();
+    });
+
+    it('returns {status: "no-plugin"} when no plugin handles the file', async () => {
+      MockedPluginManager.prototype.findPluginForFile = jest.fn().mockReturnValue(undefined);
+      const engine = new PreviewEngine({
+        storage: createStorage(),
+        projectFiles: createProjectFiles(),
+        getSourceConnection: async () => ({}) as Connection,
+        ui: createUI()
+      });
+      expect(await engine.resolveAppUrl({ filePath: '/x.cls' })).toEqual({ status: 'no-plugin' });
+    });
+  });
 });

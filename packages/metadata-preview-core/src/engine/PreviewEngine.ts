@@ -2,7 +2,7 @@ import { ILogger } from '../sdk/logger';
 import { IUIService } from '../sdk/uiService';
 import { PreviewContext } from '../sdk/previewContext';
 import { PreviewPlugin } from '../sdk/previewPlugin';
-import { PreviewResult } from '../sdk/previewResult';
+import { PreviewResult, PreviewProvisionResult, PreviewDeployResult, PreviewAppUrlResult } from '../sdk/previewResult';
 import { isPreviewOrgError } from '../sdk/previewOrgErrors';
 import { OrgManager } from '../runtime/orgManager/orgManager';
 import { PreviewOrchestrator } from '../runtime/orchestrator/previewOrchestrator';
@@ -235,6 +235,122 @@ export class PreviewEngine {
       this.logger.error('Preview pipeline threw', error);
       const result = toFailedResult(error);
       this.surfaceFailure(result);
+      return result;
+    }
+  }
+
+  /**
+   * Provision (or reuse) a preview org for the project WITHOUT deploying.
+   *
+   * Runs only the get-or-create step of the pipeline, so a host can get the
+   * ~15-30 min org clone out of the way early (e.g. at project creation) and let
+   * two independent callers — a UI and an agent, keyed by the same project —
+   * rendezvous on ONE org. Returns the persisted {@link PreviewOrgRecord} (identity
+   * + lifecycle flags); no connection or token is surfaced.
+   *
+   * Note the org clone, not its token, is what this warms: preview JWTs are
+   * short-lived and re-minted on the next reuse, so a later `deploy`/`resolveAppUrl`
+   * still re-fetches a fresh token from the org's `PreviewOrgInfo` record.
+   */
+  async provision(): Promise<PreviewProvisionResult> {
+    try {
+      const outcome = await this.orchestrator.setupPreviewOrg(false, undefined, 'getOrCreateOrg');
+      if (!outcome.ok) {
+        return toFailedResult(outcome.error, 'org-setup-failed');
+      }
+      return { status: 'ok', record: outcome.handle.record };
+    } catch (error) {
+      const result = toFailedResult(error);
+      this.ui.showError(`Provision failed: ${result.reason}`);
+      return result;
+    }
+  }
+
+  /**
+   * Provision/reuse the preview org and deploy the project's metadata to it
+   * (assigning permsets when the file's plugin opts in), WITHOUT minting a launch
+   * URL. This is the atomic `preview()` pipeline minus the final URL mint — use
+   * {@link resolveAppUrl} afterward to get a launch URL. Splitting the two lets a
+   * host insert work between provisioning and deploy (e.g. a front-end build) and
+   * lets a UI and an agent drive deploys against the same shared org.
+   *
+   * Deploy is idempotent on the record's `isDeploymentDone` flag (reset via
+   * {@link markDirty}), matching `preview()` — an unchanged re-deploy short-circuits.
+   */
+  async deploy({ filePath }: { filePath: string }): Promise<PreviewDeployResult> {
+    const plugin = this.findPlugin(filePath);
+    if (!plugin) {
+      this.ui.showError('No preview plugin handles this file');
+      return { status: 'no-plugin' };
+    }
+
+    try {
+      // Full chain (get-or-create → deploy → assign) but NO URL mint. Mirrors
+      // preview()'s assignPermsets decision so a standalone deploy can't diverge
+      // from the atomic path's org-preparation behavior.
+      const outcome = await this.orchestrator.setupPreviewOrg(plugin.metadata.assignPermsets ?? false);
+      if (!outcome.ok) {
+        return toFailedResult(outcome.error, 'deploy-failed');
+      }
+      return { status: 'ok' };
+    } catch (error) {
+      const result = toFailedResult(error);
+      this.ui.showError(`Deploy failed: ${result.reason}`);
+      return result;
+    }
+  }
+
+  /**
+   * Resolve the deployed app's launch URL(s) for an EXISTING preview org at read
+   * time, WITHOUT deploying. Reuses (never creates — a missing org is a failure,
+   * not a silent reprovision) the project's org, asks the file's plugin for the
+   * stable launch URL live from that org, and best-effort mints a fresh
+   * auto-authenticating frontdoor link into it.
+   *
+   *  - `{ status: 'ok', appUrl, frontdoorUrl? }` — `appUrl` is the stable URL;
+   *    `frontdoorUrl` is present only when the session mint succeeded.
+   *  - `{ status: 'no-plugin' }` — no plugin handles the file.
+   *  - `{ status: 'failed', ... }` — no reusable org, or the URL couldn't resolve.
+   */
+  async resolveAppUrl({ filePath }: { filePath: string }): Promise<PreviewAppUrlResult> {
+    const plugin = this.findPlugin(filePath);
+    if (!plugin) {
+      this.ui.showError('No preview plugin handles this file');
+      return { status: 'no-plugin' };
+    }
+
+    try {
+      // Reuse only — provisioning here would silently create an org just to read
+      // a URL. `getOrCreateOrg` reuses when a live record exists; if none does,
+      // there's nothing deployed to resolve, so we surface a failure.
+      const outcome = await this.orchestrator.setupPreviewOrg(false, undefined, 'getOrCreateOrg');
+      if (!outcome.ok) {
+        return toFailedResult(outcome.error, 'org-setup-failed');
+      }
+
+      const orgUtils = new OrgUtilsImpl(outcome.handle.connection, this.logger.child(plugin.metadata.id));
+      const appUrl = await this.ui.withProgress('Grabbing the metadata URL...', () =>
+        plugin.getMetadataUIURL(orgUtils, filePath)
+      );
+
+      // Best-effort auto-auth: a preview org the user has no credentials for is
+      // unusable without it, but a host can still open `appUrl` and authenticate
+      // normally, so a mint failure must NOT fail the whole resolve.
+      let frontdoorUrl: string | undefined;
+      try {
+        frontdoorUrl = await this.ui.withProgress('Minting an auto-auth link...', () =>
+          orgUtils.getFrontdoorUrl(appUrl)
+        );
+      } catch (mintError) {
+        this.logger.info('Frontdoor mint unavailable; returning stable appUrl without auto-auth', {
+          reason: mintError instanceof Error ? mintError.message : String(mintError)
+        });
+      }
+
+      return { status: 'ok', appUrl, frontdoorUrl };
+    } catch (error) {
+      const result = toFailedResult(error);
+      this.ui.showError(`Resolve app URL failed: ${result.reason}`);
       return result;
     }
   }

@@ -75,6 +75,37 @@ describe('OrgUtilsImpl', () => {
     expect(url).toBe('https://example.my.salesforce.com/secur/frontdoor.jsp');
   });
 
+  it('getFrontdoorUrl mints an OTP frontdoor with NO redirect and rewrites startURL for an absolute cross-host target (W-23272084)', async () => {
+    // A UIBundle app's launch URL is absolute + cross-host (the `--c` app host).
+    // singleaccess rejects an absolute redirect_uri with Invalid_Param, so we mint
+    // a redirect-less frontdoor (valid same-host request) and swap in startURL.
+    const checkLightningDomain = jest
+      .spyOn(SfdcUrl.prototype, 'checkLightningDomain')
+      .mockResolvedValue(undefined as any);
+
+    const orgInstance = {
+      // Called with NO argument for the absolute branch.
+      getFrontDoorUrl: jest.fn(async () => 'https://example.my.salesforce.com/secur/frontdoor.jsp?otp=abc&cshc=xyz')
+    };
+    jest.spyOn(Org, 'create').mockResolvedValue(orgInstance as any);
+
+    const absolute = 'https://example--c.sandbox.my.salesforce-app.com/app/c__DataCurator';
+    const utils = new OrgUtilsImpl({} as unknown as Connection, createStubLogger());
+    const url = await utils.getFrontdoorUrl(absolute);
+
+    // Frontdoor minted without a redirect_uri (avoids the singleaccess
+    // Invalid_Param on an absolute cross-host redirect_uri).
+    expect(orgInstance.getFrontDoorUrl).toHaveBeenCalledWith();
+    // The absolute redirect_uri was NEVER passed to getFrontDoorUrl.
+    expect(orgInstance.getFrontDoorUrl).not.toHaveBeenCalledWith(absolute);
+    // startURL is the absolute app host, and existing otp/cshc are preserved.
+    const parsed = new URL(url);
+    expect(parsed.searchParams.get('startURL')).toBe(absolute);
+    expect(parsed.searchParams.get('otp')).toBe('abc');
+    expect(parsed.searchParams.get('cshc')).toBe('xyz');
+    checkLightningDomain.mockRestore();
+  });
+
   it('getFrontdoorUrl wraps errors with contextual message', async () => {
     jest.spyOn(Org, 'create').mockResolvedValue({
       getFrontDoorUrl: jest.fn(async () => {

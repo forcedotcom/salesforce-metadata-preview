@@ -1,3 +1,5 @@
+import { PreviewOrgRecord } from './previewStorage';
+
 /**
  * Discriminated result of {@link PreviewEngine.preview}. The shape lets hosts
  * route programmatically without leaning on `undefined` to disambiguate
@@ -34,15 +36,10 @@ export type PreviewResult =
   | { status: 'ok'; frontdoorUrl: string }
   | { status: 'no-plugin' }
   | {
-     
       status: 'failed';
-     
       reason: string;
-     
       code?: string;
-     
       retryable?: boolean;
-     
       errorCode?: string;
       detail?: string;
       fixable?: boolean;
@@ -55,3 +52,39 @@ export type PreviewResult =
        */
       componentErrors?: string[];
     };
+
+export type PreviewResult = { status: 'ok'; frontdoorUrl: string } | { status: 'no-plugin' } | PreviewFailure;
+
+/**
+ * Result of {@link PreviewEngine.provision} — get-or-create a preview org for
+ * the project WITHOUT deploying. `ok` carries the persisted record (identity +
+ * lifecycle flags) so a host can rendezvous on it (both a UI and an agent
+ * caller keyed by the same project converge on one org). No connection or token
+ * is surfaced — those stay inside the engine.
+ */
+export type PreviewProvisionResult = { status: 'ok'; record: PreviewOrgRecord } | PreviewFailure;
+
+/**
+ * Result of {@link PreviewEngine.deploy} — provision/reuse the org then deploy
+ * the project's metadata (and assign permsets when the file's plugin opts in),
+ * WITHOUT minting a launch URL. `ok` has no URL by design: resolving/​minting a
+ * launch URL is {@link PreviewEngine.resolveAppUrl}'s job, so a host can deploy
+ * and resolve independently (e.g. run a front-end build between provision and
+ * deploy). `no-plugin` mirrors `preview()` when no plugin handles the file.
+ */
+export type PreviewDeployResult = { status: 'ok' } | { status: 'no-plugin' } | PreviewFailure;
+
+/**
+ * Result of {@link PreviewEngine.resolveAppUrl} — resolve the deployed app's
+ * launch URL(s) for an existing preview org at read time, WITHOUT deploying.
+ *
+ *  - `appUrl` — the STABLE, reusable launch URL resolved live from the org
+ *    (a UIBundle `AppMenuItem.StartUrl` or a tab-based
+ *    `/lightning/app/<DurableId>`), independent of any deploy-time session.
+ *  - `frontdoorUrl` — optional, freshly minted auto-authenticating link into
+ *    `appUrl`; omitted when the preview-org token can't be upgraded to a session.
+ */
+export type PreviewAppUrlResult =
+  | { status: 'ok'; appUrl: string; frontdoorUrl?: string }
+  | { status: 'no-plugin' }
+  | PreviewFailure;
