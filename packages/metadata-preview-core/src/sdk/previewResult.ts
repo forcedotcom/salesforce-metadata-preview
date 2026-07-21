@@ -34,11 +34,24 @@ export type PreviewResult =
   | { status: 'ok'; frontdoorUrl: string }
   | { status: 'no-plugin' }
   | {
+     
       status: 'failed';
+     
       reason: string;
+     
       code?: string;
+     
       retryable?: boolean;
+     
       errorCode?: string;
       detail?: string;
       fixable?: boolean;
+      /**
+       * Human-readable component-level deploy failures, each formatted as
+       * `"FullName (Type): <message>"`. Present when the failure came from a
+       * metadata deploy step; lets a host surface preview deploy failures with
+       * the same `componentErrors[]` shape as a publish (so a "send to agent"
+       * flow can consume both paths identically).
+       */
+      componentErrors?: string[];
     };

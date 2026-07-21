@@ -69,7 +69,13 @@ const toFailedResult = (
     };
   }
   const reason = error instanceof Error ? error.message : fallbackReason;
-  return { status: 'failed', reason, detail, fixable };
+  const componentErrors =
+    error && Array.isArray((error as { componentErrors?: unknown }).componentErrors)
+      ? (error as { componentErrors: string[] }).componentErrors
+      : undefined;
+  return componentErrors && componentErrors.length > 0
+    ? { status: 'failed', reason, detail, fixable, componentErrors }
+    : { status: 'failed', reason, detail, fixable };
 };
 
 /**

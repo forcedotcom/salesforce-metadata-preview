@@ -1,11 +1,16 @@
 /**
  * Plugin for previewing Salesforce Custom Applications
  */
+import * as fs from 'fs';
 import * as path from 'path';
 import { PluginMetadata, PreviewPlugin, PluginOrgContext, SObjectRecord, escapeSoql } from '../sdk';
 
 interface AppDefinitionRecord extends SObjectRecord {
   DurableId: string;
+}
+
+interface AppMenuItemRecord extends SObjectRecord {
+  StartUrl?: string;
 }
 
 export class CustomAppMetadata implements PreviewPlugin {
@@ -26,6 +31,27 @@ export class CustomAppMetadata implements PreviewPlugin {
       throw new Error('Unable to determine app name from file path');
     }
 
+    // W-23272084: a UIBundle-backed CustomApplication (an LWR/React app) launches
+    // via `AppMenuItem.StartUrl` — the fully-resolved cross-host `/app/c__<name>`
+    // salesforce.app URL core computes. The generic `/lightning/app/<DurableId>`
+    // path below lands a UIBundle app at Lightning HOME, and on `*.wb.crm.dev`
+    // preview-org hosts it 404s on the plain `my.salesforce.com` host entirely.
+    // For a plain (tab-based) Lightning app we must NOT read StartUrl: core
+    // returns a Classic `/home/home.jsp?tsid=…` URL there. Every failure mode
+    // falls through to the DurableId path — a working (if suboptimal) preview
+    // beats a thrown error.
+    if (this.isUiBundleApp(orgContext, filePath)) {
+      const startUrl = await this.resolveUiBundleStartUrl(orgContext, appName);
+      if (startUrl) {
+        orgContext.logger.info('Generated UIBundle preview URL from AppMenuItem.StartUrl', { appName, startUrl });
+        return startUrl;
+      }
+      orgContext.logger.warn(
+        'UIBundle app but no AppMenuItem.StartUrl resolved — falling back to /lightning/app/<DurableId>',
+        { appName }
+      );
+    }
+
     const durableId = await this.getAppDefinitionDurableId(orgContext, appName);
     if (!durableId) {
       orgContext.logger.error('App not found in org', { appName });
@@ -35,6 +61,50 @@ export class CustomAppMetadata implements PreviewPlugin {
     const previewUrl = `/lightning/app/${durableId}`;
     orgContext.logger.info('Generated preview URL', { appName, previewUrl });
     return previewUrl;
+  }
+
+  /**
+   * True if the CustomApplication at `filePath` is UIBundle-backed — detected by
+   * a `<uiBundle>` element in the app-meta.xml source. Read from disk (the source
+   * of truth for what was deployed) rather than queried, so it works before the
+   * AppMenuItem row is visible and needs no extra SOQL. Any read error is treated
+   * as "not a UIBundle app" (safe: falls back to the generic launcher).
+   */
+  private isUiBundleApp(orgContext: PluginOrgContext, filePath: string): boolean {
+    try {
+      const xml = fs.readFileSync(filePath, 'utf-8');
+      return /<uiBundle>[^<]+<\/uiBundle>/.test(xml);
+    } catch (err) {
+      orgContext.logger.warn('Could not read app-meta.xml to detect UIBundle — treating as non-UIBundle', {
+        filePath,
+        error: err instanceof Error ? err.message : String(err)
+      });
+      return false;
+    }
+  }
+
+  /**
+   * Resolve a UIBundle app's launch URL via `SELECT StartUrl FROM AppMenuItem`.
+   * Core computes the fully-resolved cross-host `/app/c__<name>` URL; return it
+   * verbatim (constructing it host-side is brittle and breaks on non
+   * salesforce.com hosts like `*.wb.crm.dev`). Returns undefined on no row / no
+   * StartUrl / query error so the caller can fall back.
+   */
+  private async resolveUiBundleStartUrl(orgContext: PluginOrgContext, appName: string): Promise<string | undefined> {
+    try {
+      const escapedAppName = escapeSoql(appName);
+      const result = await orgContext.querySingleRecord<AppMenuItemRecord>(
+        `SELECT StartUrl FROM AppMenuItem WHERE Name = '${escapedAppName}' LIMIT 1`,
+        { tooling: false }
+      );
+      return result?.StartUrl || undefined;
+    } catch (err) {
+      orgContext.logger.warn('AppMenuItem.StartUrl query failed — falling back', {
+        appName,
+        error: err instanceof Error ? err.message : String(err)
+      });
+      return undefined;
+    }
   }
 
   private async getAppDefinitionDurableId(orgContext: PluginOrgContext, appName: string): Promise<string | undefined> {

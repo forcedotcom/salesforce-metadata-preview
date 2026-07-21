@@ -272,6 +272,50 @@ describe('DeployMetadataStep', () => {
     expect(result.fixable).toBe(false);
   });
 
+  it('extracts readable component errors from getFileResponses() and attaches them to the failure error (W-22246922)', async () => {
+    mockDeployMetadata.mockResolvedValue({
+      response: { success: false, errorMessage: 'Deploy failed' },
+      getFileResponses: () => [
+        { fullName: 'MyClass', type: 'ApexClass', state: 'Failed', error: 'line 3: unexpected token' },
+        { fullName: 'OkThing', type: 'CustomObject', state: 'Changed' }
+      ]
+    } as any);
+    const step = new DeployMetadataStep();
+    const context = createContext();
+
+    const result = await step.execute(context);
+
+    expect(result.success).toBe(false);
+    // reason is the joined component message(s), NOT "[object Object]".
+    expect(result.message).toBe('MyClass (ApexClass): line 3: unexpected token');
+    const err = result.error as Error & { componentErrors?: string[] };
+    expect(err).toBeInstanceOf(Error);
+    expect(err.componentErrors).toEqual(['MyClass (ApexClass): line 3: unexpected token']);
+  });
+
+  it('falls back to response.details.componentFailures when getFileResponses is unavailable', async () => {
+    mockDeployMetadata.mockResolvedValue({
+      response: {
+        success: false,
+        details: {
+          componentFailures: {
+            fullName: 'MyFlow',
+            componentType: 'Flow',
+            problem: 'Invalid element'
+          }
+        }
+      }
+    } as any);
+    const step = new DeployMetadataStep();
+    const context = createContext();
+
+    const result = await step.execute(context);
+
+    const err = result.error as Error & { componentErrors?: string[] };
+    expect(err.componentErrors).toEqual(['MyFlow (Flow): Invalid element']);
+    expect(result.message).toBe('MyFlow (Flow): Invalid element');
+  });
+
   it('returns success and persists isDeploymentDone=true via storage when deployment succeeds', async () => {
     mockDeployMetadata.mockResolvedValue({
       response: {
