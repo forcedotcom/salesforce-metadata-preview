@@ -302,15 +302,16 @@ export class PreviewEngine {
 
   /**
    * Resolve the deployed app's launch URL(s) for an EXISTING preview org at read
-   * time, WITHOUT deploying. Reuses (never creates — a missing org is a failure,
-   * not a silent reprovision) the project's org, asks the file's plugin for the
-   * stable launch URL live from that org, and best-effort mints a fresh
+   * time, WITHOUT deploying. Reuses (NEVER creates — a missing org is a failure,
+   * not a silent 15-30 min reprovision) the project's org, asks the file's plugin
+   * for the stable launch URL live from that org, and best-effort mints a fresh
    * auto-authenticating frontdoor link into it.
    *
    *  - `{ status: 'ok', appUrl, frontdoorUrl? }` — `appUrl` is the stable URL;
    *    `frontdoorUrl` is present only when the session mint succeeded.
    *  - `{ status: 'no-plugin' }` — no plugin handles the file.
-   *  - `{ status: 'failed', ... }` — no reusable org, or the URL couldn't resolve.
+   *  - `{ status: 'failed', ... }` — no reusable org (nothing deployed to
+   *    resolve), or the URL couldn't be resolved from the org.
    */
   async resolveAppUrl({ filePath }: { filePath: string }): Promise<PreviewAppUrlResult> {
     const plugin = this.findPlugin(filePath);
@@ -320,15 +321,19 @@ export class PreviewEngine {
     }
 
     try {
-      // Reuse only — provisioning here would silently create an org just to read
-      // a URL. `getOrCreateOrg` reuses when a live record exists; if none does,
-      // there's nothing deployed to resolve, so we surface a failure.
-      const outcome = await this.orchestrator.setupPreviewOrg(false, undefined, 'getOrCreateOrg');
-      if (!outcome.ok) {
-        return toFailedResult(outcome.error, 'org-setup-failed');
+      // Reuse ONLY. Going through the orchestrator's getOrCreateOrg step would
+      // fall through to createOrg() when no live record exists, silently kicking
+      // off an org clone just to read a URL. `getExistingPreviewOrg` runs only
+      // the reuse loop and returns undefined when nothing is reusable — which we
+      // surface as a failure (there is nothing deployed to resolve).
+      const handle = await this.orgManager.getExistingPreviewOrg();
+      if (!handle) {
+        const reason = 'No existing preview org to resolve a URL from; deploy first';
+        this.ui.showError(reason);
+        return { status: 'failed', reason };
       }
 
-      const orgUtils = new OrgUtilsImpl(outcome.handle.connection, this.logger.child(plugin.metadata.id));
+      const orgUtils = new OrgUtilsImpl(handle.connection, this.logger.child(plugin.metadata.id));
       const appUrl = await this.ui.withProgress('Grabbing the metadata URL...', () =>
         plugin.getMetadataUIURL(orgUtils, filePath)
       );

@@ -244,10 +244,10 @@ describe('OrgManager', () => {
     const manager = new OrgManager(storage, async () => conn, createUiService(), logger);
     await manager.getOrCreatePreviewOrg();
 
-    // The "could not authenticate; recreating" line must carry a redacted reason,
-    // never the raw token.
+    // The "could not authenticate; dropping stale record" line must carry a
+    // redacted reason, never the raw token.
     const infoCall = (logger.info as jest.Mock).mock.calls.find(
-      ([msg]) => msg === 'Preview-org token could not authenticate; recreating'
+      ([msg]) => msg === 'Preview-org token could not authenticate; dropping stale record'
     );
     expect(infoCall).toBeDefined();
     const reason = infoCall?.[1]?.reason as string;

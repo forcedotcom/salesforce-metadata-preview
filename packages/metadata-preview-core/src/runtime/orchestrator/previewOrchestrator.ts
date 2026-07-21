@@ -120,6 +120,17 @@ export class PreviewOrchestrator {
       const shouldExecute = await step.shouldExecute(context);
       if (!shouldExecute) {
         this.logger.debug(`Skipping step: ${step.name}`);
+        // Honor `stopAfter` even when the named step is SKIPPED (e.g. its
+        // precondition already holds — a reused org makes getOrCreateOrg skip):
+        // "stop after this step" means "don't run anything past it", regardless
+        // of whether it executed. Checking only after execute() would run the
+        // rest of the chain when the boundary step no-ops. `context` already
+        // carries what a skip implies (e.g. a live connection/record), so the
+        // caller still gets a usable handle below.
+        if (stopAfter && step.name === stopAfter) {
+          this.logger.info(`Stopping after skipped step '${step.name}' as requested`);
+          break;
+        }
         continue;
       }
 
