@@ -1,36 +1,42 @@
+import { DeployResult } from '@salesforce/source-deploy-retrieve';
 import { BaseSetupStep } from '../../base/baseSetupStep';
 import { SetupContext, SetupStepResult } from '../../contracts/setupContext';
 import { DeployMetadataConfig } from '../../contracts/setupStepConfig';
 import { deployMetadata } from './deployMetadata';
 
 /**
- * Format a failed deploy response's component failures into a human-readable,
- * display-safe summary — one line per failure as `fileName: problem (line:col)`
- * (the `(line:col)` suffix is omitted when the failure has no `lineNumber`).
- * Returns `undefined` when there are no usable component failures so the caller
- * can distinguish an actionable, agent-fixable deploy failure from a generic one.
- * Deliberately does NOT stringify the raw response (which would render
- * `"[object Object]"` or a JS stack) — it walks the known shape instead.
+ * Aggregate component-level failure messages from an SDR DeployResult into
+ * human-readable strings of the form `"FullName (Type): <message>"`.
  *
- * The Metadata API returns `componentFailures` as a SINGLE object (not an array)
- * when exactly one component fails — the common single-file preview case — so we
- * normalize to an array first (mirroring SDR's own `ensureArray` pattern) before
- * the length check, else the primary single-failure case would be missed.
+ * Prefers SDR's normalized `getFileResponses()` view (REST/SOAP-agnostic; each
+ * failure carries `{ fullName, type, state:'Failed', error }`); falls back to
+ * the raw `response.details.componentFailures` shape when that accessor is
+ * unavailable. Returns `[]` when there are no component-level failures — so a
+ * caller can cleanly distinguish "no component detail" from real failures.
  */
-const extractComponentFailureSummary = (deployResult: any): string | undefined => {
+export function extractComponentErrors(deployResult: DeployResult | undefined): string[] {
+  if (!deployResult) return [];
+  try {
+    const fileResponses = typeof deployResult.getFileResponses === 'function' ? deployResult.getFileResponses() : [];
+    const fromFiles = (fileResponses ?? [])
+      .filter(f => (f as { error?: string }).error)
+      .map(f => {
+        const r = f as { fullName: string; type: string; error?: string };
+        return `${r.fullName} (${r.type}): ${r.error}`;
+      });
+    if (fromFiles.length > 0) return fromFiles;
+  } catch {
+    // fall through to the raw componentFailures shape
+  }
   const raw = deployResult?.response?.details?.componentFailures;
-  const failures = raw == null ? [] : Array.isArray(raw) ? raw : [raw];
-  const lines = failures
-    // A failure with no `problem` carries no actionable text — skip it rather
-    // than emit a bare filename (or "undefined") into the agent-facing detail.
-    .filter((f: any) => f?.problem)
-    .map((f: any) => {
-      const loc = f.lineNumber ? ` (${f.lineNumber}:${f.columnNumber || 0})` : '';
-      const fileName = f.fileName ?? '(unknown component)';
-      return `${fileName}: ${f.problem}${loc}`;
-    });
-  return lines.length === 0 ? undefined : lines.join('\n');
-};
+  const arr = Array.isArray(raw) ? raw : raw ? [raw] : [];
+  return arr.map(
+    c =>
+      `${c.fullName || c.componentType || '?'} (${c.componentType || '?'}): ${
+        c.problem || c.problemType || 'unknown error'
+      }`
+  );
+}
 
 /**
  * Setup step that deploys the project's metadata to the preview org. Skips when
@@ -95,11 +101,19 @@ export class DeployMetadataStep extends BaseSetupStep {
       // raw deploy-response object rides along as `error` for diagnostics, but
       // `message` (not the object) becomes the surfaced `reason`.
       log.error('Deployment failed. Preview will not be opened.', { deployResult });
-      // When component failures exist, thread their formatted summary as `detail`
-      // and mark the failure `fixable` — it's a user-code error an agent can
-      // repair by editing source. Deploy failures with no component failures
-      // (e.g. a timeout or transport error) carry no detail and stay unfixable.
-      const detail = extractComponentFailureSummary(deployResult);
+     
+      // Extract readable component-level failures instead of letting the raw
+      // DeployResult stringify to `[object Object]` downstream (W-22246922).
+      const componentErrors = extractComponentErrors(deployResult);
+      const topLevel = deployResult?.response?.errorMessage;
+      const reason = componentErrors.length > 0 ? componentErrors.join('\n') : topLevel || 'Deployment failed';
+      
+      // // Attach structured + human-readable detail onto a real Error so the
+      // // engine's toFailedResult surfaces `reason` (via error.message) AND carries
+      // // `componentErrors[]` through to the host PreviewResult.
+      // const error = new Error(reason) as Error & { componentErrors?: string[] };
+      // error.componentErrors = componentErrors;
+      const detail = componentErrors.length > 0 ? componentErrors.join('\n') : undefined;
       return this.createFailureResult('Deployment failed. Preview will not be opened.', deployResult, detail, !!detail);
     }
 
