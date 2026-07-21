@@ -42,6 +42,7 @@ export const window = {
       postMessage: jest.fn(async () => true),
       onDidReceiveMessage: jest.fn((_handler: Handler<unknown>) => ({ dispose: jest.fn() }))
     },
+    onDidDispose: jest.fn((_handler: Handler<void>) => ({ dispose: jest.fn() })),
     dispose: jest.fn()
   }))
 };

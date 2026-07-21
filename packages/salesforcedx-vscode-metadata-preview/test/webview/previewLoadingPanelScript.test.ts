@@ -118,6 +118,7 @@ describe('PreviewLoadingPanel inline stepper script (XSS regression)', () => {
   const runScriptWithLabel = (label: string) => {
     const panelMock = {
       webview: { html: '', postMessage: jest.fn(), onDidReceiveMessage: jest.fn(() => ({ dispose: jest.fn() })) },
+      onDidDispose: jest.fn(() => ({ dispose: jest.fn() })),
       dispose: jest.fn()
     };
     (vscode.window.createWebviewPanel as jest.Mock).mockReturnValue(panelMock);
@@ -233,6 +234,7 @@ describe('PreviewLoadingPanel inline error script (XSS regression)', () => {
   }) => {
     const panelMock = {
       webview: { html: '', postMessage: jest.fn(), onDidReceiveMessage: jest.fn(() => ({ dispose: jest.fn() })) },
+      onDidDispose: jest.fn(() => ({ dispose: jest.fn() })),
       dispose: jest.fn()
     };
     (vscode.window.createWebviewPanel as jest.Mock).mockReturnValue(panelMock);

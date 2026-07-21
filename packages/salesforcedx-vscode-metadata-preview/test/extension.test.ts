@@ -47,9 +47,26 @@ jest.mock('../src/adapters/vscodeUIService', () => ({
 // Mock the loading panel so activate() doesn't read the SVG / touch vscode
 // webview APIs; each create() yields a fresh disposable stub with the
 // error-render surface (`showError`) the failed path now drives.
-const createdPanels: Array<{ dispose: jest.Mock; updateStage: jest.Mock; showError: jest.Mock }> = [];
+type MockPanel = {
+  dispose: jest.Mock;
+  updateStage: jest.Mock;
+  showError: jest.Mock;
+  onDidUserClose: jest.Mock;
+  // Fire the captured user-close callback, simulating the user closing the tab.
+  fireUserClose: () => void;
+};
+const createdPanels: MockPanel[] = [];
 const panelCreateMock = jest.fn(() => {
-  const panel = { dispose: jest.fn(), updateStage: jest.fn(), showError: jest.fn() };
+  let closeHandler: (() => void) | undefined;
+  const panel: MockPanel = {
+    dispose: jest.fn(),
+    updateStage: jest.fn(),
+    showError: jest.fn(),
+    onDidUserClose: jest.fn((cb: () => void) => {
+      closeHandler = cb;
+    }),
+    fireUserClose: () => closeHandler?.()
+  };
   createdPanels.push(panel);
   return panel;
 });
@@ -358,6 +375,42 @@ describe('extension', () => {
     expect(createdPanels[0].dispose).toHaveBeenCalled();
   });
 
+  it('user closing the panel mid-preview clears the panel ref and does not wedge the next invocation', async () => {
+    const channel = { appendLine: jest.fn(), show: jest.fn(), dispose: jest.fn() };
+    (vscode.window.createOutputChannel as jest.Mock).mockReturnValue(channel);
+    (vscode.workspace as any).workspaceFolders = undefined;
+    (vscode.window as any).activeTextEditor = {
+      document: { uri: { fsPath: '/workspace/x.cls' } }
+    };
+
+    // Hold the first preview open so the panel is live when the user closes it.
+    let resolveFirst: ((value: unknown) => void) | undefined;
+    previewMock.mockImplementationOnce(() => new Promise(res => (resolveFirst = res)));
+
+    activate(createContext());
+    const inflight = getPreviewHandler()();
+    await Promise.resolve();
+
+    // The host wired an onDidUserClose callback on the live panel.
+    expect(createdPanels[0].onDidUserClose).toHaveBeenCalledTimes(1);
+    // The user closes the tab while the pipeline is still running.
+    createdPanels[0].fireUserClose();
+    // The owning reference is cleared (uiService.setPanel(undefined)).
+    expect(setPanelMock).toHaveBeenLastCalledWith(undefined);
+
+    // The pipeline eventually settles (failed); the finally must NOT re-dispose
+    // the already-closed panel (retained was set by the close handler).
+    resolveFirst?.({ status: 'failed', reason: 'boom' });
+    await inflight;
+    expect(createdPanels[0].dispose).not.toHaveBeenCalled();
+
+    // A fresh invocation is not wedged — it opens a new panel and runs.
+    previewMock.mockResolvedValueOnce({ status: 'no-plugin' });
+    await getPreviewHandler()();
+    expect(previewMock).toHaveBeenCalledTimes(2);
+    expect(createdPanels).toHaveLength(2);
+  });
+
   it('retry callback re-runs the preview: on ok it disposes the panel and opens Simple Browser', async () => {
     const channel = { appendLine: jest.fn(), show: jest.fn(), dispose: jest.fn() };
     (vscode.window.createOutputChannel as jest.Mock).mockReturnValue(channel);
@@ -480,7 +533,13 @@ describe('extension', () => {
     let capturedRetry: (() => void) | undefined;
     createdPanels.length = 0;
     panelCreateMock.mockImplementationOnce(() => {
-      const panel = { dispose: jest.fn(), updateStage: jest.fn(), showError: jest.fn() };
+      const panel: MockPanel = {
+        dispose: jest.fn(),
+        updateStage: jest.fn(),
+        showError: jest.fn(),
+        onDidUserClose: jest.fn(),
+        fireUserClose: () => undefined
+      };
       createdPanels.push(panel);
       return panel;
     });

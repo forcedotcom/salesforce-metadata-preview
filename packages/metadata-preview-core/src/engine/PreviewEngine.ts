@@ -17,26 +17,33 @@ import { OrgUtilsImpl } from '../runtime/utils/orgUtilsImpl';
  * (treat as a generic failure). `fallbackReason` is used when no error object
  * is available (e.g. a step failed without capturing a throwable).
  *
- * `detail` is populated ONLY in the typed-error branch and ONLY when that typed
- * error carried an `Error` `cause` — it lifts the cause's `stack` (falling back
- * to its `message`) as a diagnostic chain a host can show in a collapsible box.
- * A typed error without a cause, and every generic error, leave `detail`
- * undefined: we deliberately do NOT expose the top-level error's own JS stack
- * (a construction-site stack is developer noise and needlessly widens the
- * surface a hostile server string could ride in on).
+ * `detail` (a diagnostic chain a host can show in a collapsible box) reaches the
+ * result two ways, and BOTH branches can set it:
+ *  - the caller-supplied `detail` argument (the orchestrator outcome — e.g. the
+ *    deploy step's formatted component-failure summary) is threaded through in
+ *    EVERY branch, typed or generic; and
+ *  - in the typed-error branch ONLY, if that typed error carried an `Error`
+ *    `cause`, the cause's `stack` (falling back to its `message`) is lifted and
+ *    takes precedence over the argument (`errorDetail ?? detail`).
+ * We deliberately do NOT synthesize `detail` from a top-level error's own JS
+ * stack (a construction-site stack is developer noise and needlessly widens the
+ * surface a hostile server string could ride in on) — so a typed error with no
+ * cause and no orchestrator detail, and a generic error with no orchestrator
+ * detail, both leave `detail` undefined. A deploy failure is exactly the generic
+ * case that DOES carry `detail`: the failing step captures the raw deploy
+ * response (neither typed nor an `Error`), and passes its component-failure
+ * summary as the `detail` argument.
  *
- * For an error that is neither a typed nor an `Error` instance (e.g. the raw
- * deploy-response object a failing step captures), we prefer `fallbackReason`
- * over `String(error)` so the surfaced `reason` never degrades to
- * `"[object Object]"`. Callers pass a human-usable fallback (the failing step's
- * message via `outcome.reason`); `reason` is thus always human-usable.
+ * For an error that is neither a typed nor an `Error` instance (e.g. that raw
+ * deploy-response object), we prefer `fallbackReason` over `String(error)` so the
+ * surfaced `reason` never degrades to `"[object Object]"`. Callers pass a
+ * human-usable fallback (the failing step's message via `outcome.reason`);
+ * `reason` is thus always human-usable.
  *
- * `detail` and `fixable` come from the orchestrator outcome (a step's formatted
- * diagnostic chain and its agent-repairable flag). For a typed error the cause's
- * own stack takes precedence for `detail` (falling back to the orchestrator
- * detail); `fixable` is threaded straight through — it's set only by the deploy
- * step, so typed preview-org lifecycle errors leave it undefined (correct: those
- * are not user-code errors an agent can repair).
+ * `fixable` comes from the orchestrator outcome (a step's agent-repairable flag)
+ * and is threaded straight through in every branch — but it's set only by the
+ * deploy step, so typed preview-org lifecycle errors leave it undefined (correct:
+ * those are not user-code errors an agent can repair).
  */
 const toFailedResult = (
   error: unknown,

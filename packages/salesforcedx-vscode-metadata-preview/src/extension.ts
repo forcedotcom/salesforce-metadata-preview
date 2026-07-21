@@ -129,6 +129,21 @@ export function activate(context: vscode.ExtensionContext): void {
           currentPanel = panel;
           uiService.setPanel(panel);
 
+          // The user can close the "Preview" tab while the pipeline is still
+          // running (org create/deploy continues in the background). Treat that
+          // as an abort of the UI: clear the owning references so a later stage/
+          // error post isn't routed at a dead panel and a fresh invocation isn't
+          // wedged. The panel already no-ops its own webview touches post-close;
+          // this keeps the host's `currentPanel`/`uiService` in sync. `retained`
+          // is set so the `finally` doesn't try to re-dispose the closed panel.
+          panel.onDidUserClose(() => {
+            if (currentPanel === panel) {
+              currentPanel = undefined;
+              uiService.setPanel(undefined);
+              retained = true;
+            }
+          });
+
           // Route a PreviewResult onto the panel:
           //  - ok:        dispose + clear (BEFORE the async Simple Browser handoff,
           //               so a rejecting handoff can't double-dispose), then hand off.

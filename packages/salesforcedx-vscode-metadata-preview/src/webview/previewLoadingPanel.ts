@@ -65,6 +65,15 @@ export class PreviewLoadingPanel {
   private currentStage?: StageState;
   /** True once the webview's listener has announced itself via `{type:'ready'}`. */
   private webviewReady = false;
+  /**
+   * True once the panel is torn down (by {@link dispose} OR by the user closing
+   * the editor tab). Guards every webview touch — a `postMessage`/`html` set on a
+   * disposed webview throws in real VS Code — so a late stage/error post after the
+   * user closed the panel is a safe no-op, not a silent rejection.
+   */
+  private disposed = false;
+  /** Host callback fired ONLY on user-initiated disposal (tab close), not on {@link dispose}. */
+  private onDisposed?: () => void;
   private readonly disposables: vscode.Disposable[] = [];
 
   private constructor(panel: vscode.WebviewPanel, svgMarkup: string, errorSvgMarkup: string) {
@@ -103,6 +112,35 @@ export class PreviewLoadingPanel {
         this.render();
       })
     );
+
+    // The user can close the "Preview" tab at any time — including on the failed
+    // path, where the panel is intentionally left open for retry. Without this,
+    // the theme subscription would leak and a subsequent theme switch (or a late
+    // stage/error post) would touch a disposed webview and throw. Mark disposed
+    // (so every webview touch no-ops), release our own subscriptions, and notify
+    // the host so it clears its owning references — treating the close as an
+    // abort. Not re-entrant with `dispose()`: the flag guards a double teardown.
+    this.disposables.push(
+      this.panel.onDidDispose(() => {
+        if (this.disposed) {
+          return;
+        }
+        this.disposed = true;
+        this.disposables.forEach(d => d.dispose());
+        this.disposables.length = 0;
+        this.onDisposed?.();
+      })
+    );
+  }
+
+  /**
+   * Register a callback fired when the user closes the panel's editor tab (NOT
+   * when the host calls {@link dispose}). The host uses this to clear its owning
+   * `currentPanel` reference and treat the close as an abort of the in-flight
+   * preview, so a later stage/error post is never routed at a dead panel.
+   */
+  onDidUserClose(callback: () => void): void {
+    this.onDisposed = callback;
   }
 
   /**
@@ -178,8 +216,18 @@ export class PreviewLoadingPanel {
     }
   }
 
-  /** Dispose the panel and its theme-change subscription. */
+  /**
+   * Dispose the panel and its subscriptions. Idempotent: guarded by `disposed`
+   * so a host double-dispose (or a dispose after the user already closed the tab,
+   * which fired `onDidDispose`) is a no-op. Does NOT invoke `onDidUserClose` —
+   * that callback fires only for a user-initiated close, so a host-driven dispose
+   * can't recursively clear the very reference it's already tearing down.
+   */
   dispose(): void {
+    if (this.disposed) {
+      return;
+    }
+    this.disposed = true;
     this.disposables.forEach(d => d.dispose());
     this.disposables.length = 0;
     this.panel.dispose();
@@ -187,6 +235,11 @@ export class PreviewLoadingPanel {
 
   private postStage(stage: StageState): void {
     this.currentStage = stage;
+    // A stage can arrive after the user closed the panel (the pipeline keeps
+    // running); skip the post rather than throw on a disposed webview.
+    if (this.disposed) {
+      return;
+    }
     void this.panel.webview.postMessage({ type: 'stage', index: stage.index, total: stage.total, label: stage.label });
   }
 
@@ -198,7 +251,9 @@ export class PreviewLoadingPanel {
    * DOM shape is fixed in the HTML, the script only toggles visibility + text.
    */
   private postError(): void {
-    if (!this.errorView) {
+    // No view yet, or the user closed the panel before the failure surfaced —
+    // either way, don't post at a disposed webview.
+    if (!this.errorView || this.disposed) {
       return;
     }
     void this.panel.webview.postMessage({
@@ -212,6 +267,11 @@ export class PreviewLoadingPanel {
   }
 
   private render(): void {
+    // A theme change can fire after the user closed the panel; setting `.html`
+    // on a disposed webview throws, so skip the re-render.
+    if (this.disposed) {
+      return;
+    }
     // A new HTML document means a new listener that hasn't registered yet, so
     // readiness resets until the reloaded script re-announces `ready`.
     this.webviewReady = false;
@@ -352,10 +412,14 @@ export class PreviewLoadingPanel {
   <body>
     <div class="illustration">${this.svgMarkup}</div>
     <h1 class="title">Agentforce is creating your Preview</h1>
-    <div class="stage-label" id="stage-label">Preparing your preview...</div>
+    <!-- role="status" (aria-live="polite") makes each stage change announce to a
+         screen reader as its textContent is updated — this is the panel's live
+         progress surface for assistive tech. -->
+    <div class="stage-label" id="stage-label" role="status" aria-live="polite">Preparing your preview...</div>
     <ol class="stepper" id="stepper"></ol>
-    <!-- Decorative: #stage-label already announces live progress to a screen
-         reader, so the spinner is aria-hidden to avoid a redundant "Loading". -->
+    <!-- Decorative: #stage-label (a live region above) already announces progress
+         to a screen reader, so the spinner is aria-hidden to avoid a redundant
+         "Loading" announcement. -->
     <div class="spinner" aria-hidden="true"></div>
     <script nonce="${nonce}">
       const vscode = acquireVsCodeApi();

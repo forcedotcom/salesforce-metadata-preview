@@ -12,6 +12,7 @@ const PACKAGE_ROOT = join(__dirname, '..', '..');
 // `fireReady()` helper to do so.
 const createPanelMock = () => {
   let messageHandler: ((msg: unknown) => void) | undefined;
+  let disposeHandler: (() => void) | undefined;
   return {
     iconPath: undefined as vscode.IconPath | undefined,
     webview: {
@@ -22,11 +23,17 @@ const createPanelMock = () => {
         return { dispose: jest.fn() };
       })
     },
+    onDidDispose: jest.fn((handler: () => void) => {
+      disposeHandler = handler;
+      return { dispose: jest.fn() };
+    }),
     dispose: jest.fn(),
     fireReady: () => messageHandler?.({ type: 'ready' }),
     // Simulate an arbitrary inbound webview message (e.g. {type:'retry'} or a
     // bogus one) reaching the panel's single onDidReceiveMessage handler.
-    fireMessage: (msg: unknown) => messageHandler?.(msg)
+    fireMessage: (msg: unknown) => messageHandler?.(msg),
+    // Simulate the user closing the editor tab (VS Code fires onDidDispose).
+    fireUserClose: () => disposeHandler?.()
   };
 };
 
@@ -97,6 +104,9 @@ describe('PreviewLoadingPanel', () => {
     expect(html).toContain('Agentforce is creating your Preview');
     expect(html).toContain('id="stage-label"');
     expect(html).toContain('id="stepper"');
+    // #stage-label is a polite live region so each stage change is announced to a
+    // screen reader (the decorative spinner is aria-hidden to avoid redundancy).
+    expect(html).toMatch(/id="stage-label"[^>]*role="status"[^>]*aria-live="polite"/);
   });
 
   it('renders the ambient loading spinner (pure-CSS ring, no shipped asset, theme-tokened)', () => {
@@ -275,6 +285,108 @@ describe('PreviewLoadingPanel', () => {
 
     expect(panelMock.dispose).toHaveBeenCalledTimes(1);
     expect(themeDisposable.dispose).toHaveBeenCalledTimes(1);
+  });
+
+  describe('disposal lifecycle (user tab-close vs host dispose)', () => {
+    it('dispose is idempotent: a second call does not re-dispose the webview', () => {
+      const panelMock = createPanelMock();
+      (vscode.window.createWebviewPanel as jest.Mock).mockReturnValue(panelMock);
+
+      const panel = PreviewLoadingPanel.create(createContext());
+      panel.dispose();
+      panel.dispose();
+
+      expect(panelMock.dispose).toHaveBeenCalledTimes(1);
+    });
+
+    it('a user closing the tab fires the onDidUserClose callback and releases subscriptions', () => {
+      const panelMock = createPanelMock();
+      const themeDisposable = { dispose: jest.fn() };
+      (vscode.window.createWebviewPanel as jest.Mock).mockReturnValue(panelMock);
+      (vscode.window.onDidChangeActiveColorTheme as jest.Mock).mockReturnValue(themeDisposable);
+
+      const panel = PreviewLoadingPanel.create(createContext());
+      const onClose = jest.fn();
+      panel.onDidUserClose(onClose);
+
+      panelMock.fireUserClose();
+
+      expect(onClose).toHaveBeenCalledTimes(1);
+      expect(themeDisposable.dispose).toHaveBeenCalledTimes(1);
+    });
+
+    it('host dispose() does NOT invoke the onDidUserClose callback', () => {
+      const panelMock = createPanelMock();
+      (vscode.window.createWebviewPanel as jest.Mock).mockReturnValue(panelMock);
+
+      const panel = PreviewLoadingPanel.create(createContext());
+      const onClose = jest.fn();
+      panel.onDidUserClose(onClose);
+
+      panel.dispose();
+
+      expect(onClose).not.toHaveBeenCalled();
+    });
+
+    it('a user close before dispose() makes the later dispose() a no-op (no double teardown)', () => {
+      const panelMock = createPanelMock();
+      (vscode.window.createWebviewPanel as jest.Mock).mockReturnValue(panelMock);
+
+      const panel = PreviewLoadingPanel.create(createContext());
+      panelMock.fireUserClose();
+      panel.dispose();
+
+      // The webview was never explicitly disposed by us — VS Code already tore it
+      // down on the user close — and our guard prevents a second teardown.
+      expect(panelMock.dispose).not.toHaveBeenCalled();
+    });
+
+    it('updateStage after a user close is a no-op, not a post at a disposed webview', () => {
+      const panelMock = createPanelMock();
+      (vscode.window.createWebviewPanel as jest.Mock).mockReturnValue(panelMock);
+
+      const panel = PreviewLoadingPanel.create(createContext());
+      panelMock.fireReady();
+      panelMock.fireUserClose();
+      (panelMock.webview.postMessage as jest.Mock).mockClear();
+
+      panel.updateStage(2, 3, 'Deploying');
+
+      expect(panelMock.webview.postMessage).not.toHaveBeenCalled();
+    });
+
+    it('showError after a user close does not post at the disposed webview', () => {
+      const panelMock = createPanelMock();
+      (vscode.window.createWebviewPanel as jest.Mock).mockReturnValue(panelMock);
+
+      const panel = PreviewLoadingPanel.create(createContext());
+      panelMock.fireReady();
+      panelMock.fireUserClose();
+      (panelMock.webview.postMessage as jest.Mock).mockClear();
+
+      panel.showError({ title: 'x', message: 'y', showRetry: true }, jest.fn());
+      panelMock.fireReady();
+
+      expect(panelMock.webview.postMessage).not.toHaveBeenCalled();
+    });
+
+    it('a theme change after a user close does not re-render (no html set on a disposed webview)', () => {
+      const panelMock = createPanelMock();
+      let themeHandler: (() => void) | undefined;
+      (vscode.window.createWebviewPanel as jest.Mock).mockReturnValue(panelMock);
+      (vscode.window.onDidChangeActiveColorTheme as jest.Mock).mockImplementation((handler: () => void) => {
+        themeHandler = handler;
+        return { dispose: jest.fn() };
+      });
+
+      PreviewLoadingPanel.create(createContext());
+      panelMock.fireUserClose();
+      panelMock.webview.html = '';
+
+      themeHandler?.();
+
+      expect(panelMock.webview.html).toBe('');
+    });
   });
 
   it('two panels render with distinct nonces', () => {
