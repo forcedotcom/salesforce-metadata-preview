@@ -82,13 +82,23 @@ export class PreviewOrchestrator {
    *
    * @param assignPermsets Whether to assign permission sets.
    * @param stepConfigs Optional per-step configuration.
-   * @returns `{ ok: true, handle }` on success, or `{ ok: false, error?, reason? }`
+
+   * @param stopAfter Optional step name to stop after (inclusive). Lets a caller
+   *   run only a prefix of the chain — e.g. `stopAfter: 'getOrCreateOrg'` to
+   *   provision/reuse an org without deploying. Steps past it are not executed.
+   *   When omitted, the full chain runs (the atomic `preview()` behavior).
+  * @returns `{ ok: true, handle }` on success, or `{ ok: false, error?, reason? }`
    *   carrying the failing step's captured error (so the engine can surface a
    *   typed `PreviewOrgError`'s classification) and its message as `reason` (a
    *   human-usable fallback when the error is not an `Error` instance).
+  
    */
-  async setupPreviewOrg(assignPermsets: boolean = false, stepConfigs?: StepConfigMap): Promise<PreviewSetupOutcome> {
-    this.logger.info('Starting preview org setup', { assignPermsets });
+  async setupPreviewOrg(
+    assignPermsets: boolean = false,
+    stepConfigs?: StepConfigMap,
+    stopAfter?: string
+  ): Promise<PreviewSetupOutcome> {
+    this.logger.info('Starting preview org setup', { assignPermsets, stopAfter });
 
     const stagePlanner = new StagePlanner(this.uiService, assignPermsets);
 
@@ -136,6 +146,11 @@ export class PreviewOrchestrator {
       }
 
       this.logger.info(`Step '${step.name}' completed successfully`);
+
+      if (stopAfter && step.name === stopAfter) {
+        this.logger.info(`Stopping after step '${step.name}' as requested`);
+        break;
+      }
     }
 
     if (!context.connection || !context.record) {

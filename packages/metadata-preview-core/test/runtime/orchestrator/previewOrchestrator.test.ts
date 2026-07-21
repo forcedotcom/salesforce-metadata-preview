@@ -221,4 +221,33 @@ describe('PreviewOrchestrator', () => {
     // contract holds on every failure branch, not just step-originated ones).
     expect(result.ok === false && result.reason).toBe('Preview setup did not produce a usable org connection');
   });
+
+  it('stopAfter runs only the prefix through the named step and skips the rest (W-23459810)', async () => {
+    const orchestrator = new PreviewOrchestrator(
+      { storage: createStorage() } as unknown as OrgManager,
+      createProjectFiles(),
+      createUiService(),
+      logger
+    );
+    const registry = orchestrator.getStepRegistry();
+    registry.clear();
+
+    const first = createStep('getOrCreateOrg');
+    first.executeMock.mockImplementation(async context => {
+      context.connection = {} as Connection;
+      context.record = { orgId: 'x', username: 'u', recordId: 'r', instanceUrl: 'i' } as PreviewOrgRecord;
+      return { success: true };
+    });
+    const second = createStep('deployMetadata');
+    registry.register(first);
+    registry.register(second);
+
+    const result = await orchestrator.setupPreviewOrg(false, undefined, 'getOrCreateOrg');
+
+    // Stops after the named step: first ran, second never executed, and the
+    // handle from the prefix is still returned.
+    expect(result.ok).toBe(true);
+    expect(first.executeMock).toHaveBeenCalledTimes(1);
+    expect(second.executeMock).not.toHaveBeenCalled();
+  });
 });
