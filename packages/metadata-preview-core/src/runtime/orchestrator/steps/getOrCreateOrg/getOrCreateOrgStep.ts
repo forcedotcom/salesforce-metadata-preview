@@ -51,12 +51,18 @@ export class GetOrCreateOrgStep extends BaseSetupStep {
     const log = this.log(context);
     log.info('Getting or creating preview org');
 
-    const handle = await this.orgManager.getOrCreatePreviewOrg();
+    // Seed the dynamic stage plan the moment create-vs-reuse is decided (so the
+    // org stage — including the "Reusing..." label on a warm org — fires).
+    const handle = await this.orgManager.getOrCreatePreviewOrg(resolution =>
+      context.stagePlanner?.onOrgResolved(resolution)
+    );
 
     if (!handle) {
+      // Log and return the failure result carrying the human-usable message; the
+      // engine surfaces it once (gated on rendersPreviewFailures) and uses this
+      // `message` as the `reason`, so the sentinel never leaks into the UI.
       const errorMessage = 'No org selected for preview';
       log.warn(errorMessage);
-      context.uiService.showError(errorMessage);
       return this.createFailureResult(errorMessage);
     }
 

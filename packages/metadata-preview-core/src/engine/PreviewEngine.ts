@@ -16,22 +16,60 @@ import { OrgUtilsImpl } from '../runtime/utils/orgUtilsImpl';
  * retry) without parsing `reason`. For a generic error, only `reason` is set
  * (treat as a generic failure). `fallbackReason` is used when no error object
  * is available (e.g. a step failed without capturing a throwable).
+ *
+ * `detail` (a diagnostic chain a host can show in a collapsible box) reaches the
+ * result two ways, and BOTH branches can set it:
+ *  - the caller-supplied `detail` argument (the orchestrator outcome — e.g. the
+ *    deploy step's formatted component-failure summary) is threaded through in
+ *    EVERY branch, typed or generic; and
+ *  - in the typed-error branch ONLY, if that typed error carried an `Error`
+ *    `cause`, the cause's `stack` (falling back to its `message`) is lifted and
+ *    takes precedence over the argument (`errorDetail ?? detail`).
+ * We deliberately do NOT synthesize `detail` from a top-level error's own JS
+ * stack (a construction-site stack is developer noise and needlessly widens the
+ * surface a hostile server string could ride in on) — so a typed error with no
+ * cause and no orchestrator detail, and a generic error with no orchestrator
+ * detail, both leave `detail` undefined. A deploy failure is exactly the generic
+ * case that DOES carry `detail`: the failing step captures the raw deploy
+ * response (neither typed nor an `Error`), and passes its component-failure
+ * summary as the `detail` argument.
+ *
+ * For an error that is neither a typed nor an `Error` instance (e.g. that raw
+ * deploy-response object), we prefer `fallbackReason` over `String(error)` so the
+ * surfaced `reason` never degrades to `"[object Object]"`. Callers pass a
+ * human-usable fallback (the failing step's message via `outcome.reason`);
+ * `reason` is thus always human-usable.
+ *
+ * `fixable` comes from the orchestrator outcome (a step's agent-repairable flag)
+ * and is threaded straight through in every branch — but it's set only by the
+ * deploy step, so typed preview-org lifecycle errors leave it undefined (correct:
+ * those are not user-code errors an agent can repair).
  */
 const toFailedResult = (
   error: unknown,
-  fallbackReason = 'Preview failed'
+  fallbackReason = 'Preview failed',
+  detail?: string,
+  fixable?: boolean
 ): Extract<PreviewResult, { status: 'failed' }> => {
   if (isPreviewOrgError(error)) {
+    // `cause` is stored as a property on the base class (the ES2022 `Error`
+    // `cause` option is unavailable under the es2020 lib target), so it isn't on
+    // the `Error` type here — read it through a cast. Only lift a diagnostic
+    // chain when the cause is a real `Error` (its stack, else its message).
+    const cause = (error as Error & { cause?: unknown }).cause;
+    const errorDetail = cause instanceof Error ? (cause.stack ?? cause.message) : undefined;
     return {
       status: 'failed',
       reason: error.message,
       code: error.code,
       retryable: error.retryable,
-      errorCode: error.errorCode
+      errorCode: error.errorCode,
+      detail: errorDetail ?? detail,
+      fixable
     };
   }
-  const reason = error instanceof Error ? error.message : error !== undefined ? String(error) : fallbackReason;
-  return { status: 'failed', reason };
+  const reason = error instanceof Error ? error.message : fallbackReason;
+  return { status: 'failed', reason, detail, fixable };
 };
 
 /**
@@ -103,7 +141,7 @@ export class PreviewEngine {
   }
 
   /**
-   * Run the preview pipeline for a single file.
+   * Run the preview pipeline.
    *
    * Returns a {@link PreviewResult} discriminated union the host can map to
    * its surface (an HTTP status for a web/server host, `simpleBrowser.show`
@@ -113,21 +151,68 @@ export class PreviewEngine {
    *  - `{ status: 'ok', frontdoorUrl }` — pipeline succeeded; open the URL.
    *  - `{ status: 'no-plugin' }` — no plugin handles the file (404 / 422).
    *  - `{ status: 'failed', reason }` — pipeline threw or a step failed (5xx).
+   *
+   * `filePath` is optional: when omitted (a no-file invocation, e.g. the
+   * Agentforce Vibes "Create preview org" home-page entry point), the engine
+   * selects the home plugin EXPLICITLY by id — NOT via `findPlugin`'s glob
+   * matching, since the home plugin's `filePatterns` is empty and never matches
+   * a file — and runs the same provision→frontdoor path, opening the org's
+   * home page. When `filePath` is present, behavior is unchanged: `findPlugin`
+   * resolves the file-backed plugin, guarding `no-plugin` when none matches.
    */
-  async preview({ filePath }: { filePath: string }): Promise<PreviewResult> {
+  async preview({ filePath }: { filePath?: string }): Promise<PreviewResult> {
+    if (filePath === undefined) {
+      // No-file invocation → home-page preview. The home plugin ignores the
+      // file argument, so pass an empty string; the shared runner provisions
+      // the org and frontdoors '/lightning/page/home'.
+      const homePlugin = this.pluginManager.getPluginById('salesforce.home');
+      if (!homePlugin) {
+        // Defensive: the home plugin is registered in getAllPlugins(); reaching
+        // here means a misconfigured registry, not a user action. Log it so the
+        // misconfiguration is diagnosable rather than silently surfacing a
+        // file-oriented error for a no-file request.
+        this.logger.error('Home preview plugin (salesforce.home) is not registered');
+        this.ui.showError('Preview is unavailable: the home-page plugin is not registered');
+        return { status: 'no-plugin' };
+      }
+      return this.runPreview(homePlugin, '');
+    }
+
     const plugin = this.findPlugin(filePath);
     if (!plugin) {
       this.ui.showError('No preview plugin handles this file');
       return { status: 'no-plugin' };
     }
 
+    return this.runPreview(plugin, filePath);
+  }
+
+  /**
+   * Shared provision→frontdoor pipeline for an already-selected plugin. Both
+   * the file-backed path and the no-file home path route here so the org
+   * setup, stage reporting, URL resolution, and failure mapping stay identical.
+   */
+  private async runPreview(plugin: PreviewPlugin, filePath: string): Promise<PreviewResult> {
     try {
       const outcome = await this.orchestrator.setupPreviewOrg(plugin.metadata.assignPermsets ?? false);
       if (!outcome.ok) {
         // Carry the typed classification out so the host can route on
-        // code/retryable; falls back to a sentinel when no error was captured.
-        return toFailedResult(outcome.error, 'org-setup-failed');
+        // code/retryable; falls back to the failing step's message (`reason`) so
+        // the surfaced reason is human-usable even for a non-Error capture.
+        const result = toFailedResult(
+          outcome.error,
+          outcome.reason ?? 'org-setup-failed',
+          outcome.detail,
+          outcome.fixable
+        );
+        this.surfaceFailure(result);
+        return result;
       }
+
+      // Final dynamic stage — always runs once org setup succeeds. The planner
+      // knows its precomputed index/total (M), so the stepper completes instead
+      // of hanging on the last setup stage.
+      outcome.handle.stagePlanner.reportFinal();
 
       const orgUtils = new OrgUtilsImpl(outcome.handle.connection, this.logger.child(plugin.metadata.id));
       const relativeUrl = await this.ui.withProgress('Grabbing the metadata URL...', () =>
@@ -138,9 +223,29 @@ export class PreviewEngine {
       );
       return { status: 'ok', frontdoorUrl };
     } catch (error) {
+      // Log the original throwable before mapping: a step-originated failure
+      // already logged itself, but an unexpected throw here (or a non-Error
+      // value) would otherwise leave the cause recorded nowhere.
+      this.logger.error('Preview pipeline threw', error);
       const result = toFailedResult(error);
-      this.ui.showError(`Preview failed: ${result.reason}`);
+      this.surfaceFailure(result);
       return result;
+    }
+  }
+
+  /**
+   * Surface a pipeline failure through the host's error channel — but ONLY when
+   * the host does not render failures in its own surface. A host that advertises
+   * {@link IUIService.rendersPreviewFailures} (e.g. VS Code's in-panel error
+   * state) opts out here so the failure isn't double-surfaced; a host that omits
+   * the flag (web/server) still gets the toast so it never goes dark. This is the
+   * single, centralized failure-surfacing point — steps only log and return their
+   * failure result; the `no-plugin` message is surfaced separately and un-gated
+   * (it has no in-panel equivalent).
+   */
+  private surfaceFailure(result: Extract<PreviewResult, { status: 'failed' }>): void {
+    if (!this.ui.rendersPreviewFailures) {
+      this.ui.showError(result.reason);
     }
   }
 
@@ -152,5 +257,14 @@ export class PreviewEngine {
   /** Delete every preview org for the current source org. */
   async deleteAll(): Promise<void> {
     await this.orgManager.deleteAllPreviewOrgs();
+  }
+
+  /**
+   * Whether a non-expired preview org already exists for the current source org +
+   * project (expiry-only; no network round-trip). See
+   * {@link OrgManager.hasValidPreviewOrg} for the false-positive tradeoff.
+   */
+  async hasValidPreviewOrg(): Promise<boolean> {
+    return this.orgManager.hasValidPreviewOrg();
   }
 }

@@ -153,7 +153,7 @@ describe('PreviewOrchestrator', () => {
     // The failing step captured the originating error (BaseSetupStep stores it
     // on result.error); the orchestrator must thread it out for the engine.
     const captured = new Error('eligibility rejected');
-    s1.executeMock.mockResolvedValue({ success: false, message: 'failed', error: captured });
+    s1.executeMock.mockResolvedValue({ success: false, message: 'eligibility rejected', error: captured });
     const s2 = createStep('two');
     registry.register(s1);
     registry.register(s2);
@@ -162,11 +162,46 @@ describe('PreviewOrchestrator', () => {
 
     expect(result.ok).toBe(false);
     expect(result.ok === false && result.error).toBe(captured);
+    // The failing step's message is threaded out as `reason` so the engine has a
+    // human-usable fallback even when `error` is not an Error instance.
+    expect(result.ok === false && result.reason).toBe('eligibility rejected');
+    // This step carried no detail/fixable, so the outcome leaves both undefined.
+    expect(result.ok === false && result.detail).toBeUndefined();
+    expect(result.ok === false && result.fixable).toBeUndefined();
     expect(s1.executeMock).toHaveBeenCalledTimes(1);
     expect(s2.executeMock).not.toHaveBeenCalled();
   });
 
-  it('returns undefined when steps complete without setting connection or record', async () => {
+  it('threads a failing step detail and fixable flag out to the outcome', async () => {
+    const orchestrator = new PreviewOrchestrator(
+      { storage: createStorage() } as unknown as OrgManager,
+      createProjectFiles(),
+      createUiService(),
+      logger
+    );
+    const registry = orchestrator.getStepRegistry();
+    registry.clear();
+
+    const s1 = createStep('deploy');
+    // A deploy failure populates both `detail` (the component-failure summary)
+    // and `fixable`; the orchestrator must thread both through unchanged.
+    s1.executeMock.mockResolvedValue({
+      success: false,
+      message: 'Deployment failed. Preview will not be opened.',
+      error: { response: { success: false } },
+      detail: 'MyClass.cls: Unexpected token (42:0)',
+      fixable: true
+    });
+    registry.register(s1);
+
+    const result = await orchestrator.setupPreviewOrg();
+
+    expect(result.ok).toBe(false);
+    expect(result.ok === false && result.detail).toBe('MyClass.cls: Unexpected token (42:0)');
+    expect(result.ok === false && result.fixable).toBe(true);
+  });
+
+  it('fails with a human-usable reason when steps complete without setting connection or record', async () => {
     const orchestrator = new PreviewOrchestrator(
       { storage: createStorage() } as unknown as OrgManager,
       createProjectFiles(),
@@ -181,5 +216,9 @@ describe('PreviewOrchestrator', () => {
 
     const result = await orchestrator.setupPreviewOrg();
     expect(result.ok).toBe(false);
+    // This safety-net branch must still carry a reason so the engine never falls
+    // back to the 'org-setup-failed' sentinel (the "reason is always usable"
+    // contract holds on every failure branch, not just step-originated ones).
+    expect(result.ok === false && result.reason).toBe('Preview setup did not produce a usable org connection');
   });
 });

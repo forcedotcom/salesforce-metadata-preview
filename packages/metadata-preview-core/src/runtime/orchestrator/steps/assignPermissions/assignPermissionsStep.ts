@@ -34,6 +34,12 @@ export class AssignPermissionsStep extends BaseSetupStep {
     const validationError = this.requireConnection(context);
     if (validationError) return validationError;
 
+    // Perms only reaches doExecute when shouldExecute was true (assignPermsets on
+    // and not already done), so the stage is naturally gated out of the plan
+    // otherwise. The stepper label drops the interpolated permset list that the
+    // withProgress toast below keeps.
+    context.stagePlanner?.reportPerms();
+
     const config = this.mergeConfig<AssignPermissionsConfig>({}, context);
 
     log.info('Listing permission sets', { config });

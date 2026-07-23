@@ -4,6 +4,14 @@ export const ProgressLocation = {
   Notification: 15
 };
 
+export const ViewColumn = {
+  One: 1
+};
+
+export class ThemeIcon {
+  constructor(public readonly id: string) {}
+}
+
 export class RelativePattern {
   constructor(
     public readonly base: unknown,
@@ -23,6 +31,18 @@ export const window = {
     dispose: jest.fn()
   })),
   onDidChangeActiveTextEditor: jest.fn((_handler: Handler<unknown>) => ({
+    dispose: jest.fn()
+  })),
+  onDidChangeActiveColorTheme: jest.fn((_handler: Handler<unknown>) => ({
+    dispose: jest.fn()
+  })),
+  createWebviewPanel: jest.fn(() => ({
+    webview: {
+      html: '',
+      postMessage: jest.fn(async () => true),
+      onDidReceiveMessage: jest.fn((_handler: Handler<unknown>) => ({ dispose: jest.fn() }))
+    },
+    onDidDispose: jest.fn((_handler: Handler<void>) => ({ dispose: jest.fn() })),
     dispose: jest.fn()
   }))
 };

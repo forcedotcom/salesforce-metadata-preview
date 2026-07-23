@@ -6,6 +6,7 @@ import { CustomObjectMetadata } from './customObject';
 import { ApexClassMetadata } from './apexClass';
 import { AgentMetadata } from './agent';
 import { PermissionSetMetadata } from './permissionSet';
+import { PreviewHomeMetadata } from './previewHome';
 
 // Export all metadata plugins. Only the `BotMetadata` alias is exposed;
 // `AgentMetadata` itself is intentionally not re-exported so existing
@@ -17,6 +18,7 @@ export { CustomObjectMetadata } from './customObject';
 export { ApexClassMetadata } from './apexClass';
 export { AgentMetadata as BotMetadata } from './agent';
 export { PermissionSetMetadata } from './permissionSet';
+export { PreviewHomeMetadata } from './previewHome';
 
 /**
  * Get all available preview plugins
@@ -30,6 +32,9 @@ export function getAllPlugins(): PreviewPlugin[] {
     new CustomObjectMetadata(),
     new ApexClassMetadata(),
     new AgentMetadata(),
-    new PermissionSetMetadata()
+    new PermissionSetMetadata(),
+    // The home plugin has empty `filePatterns` (never matches a file); the
+    // engine selects it explicitly on a no-filePath invocation.
+    new PreviewHomeMetadata()
   ];
 }

@@ -105,19 +105,171 @@ describe('DeployMetadataStep', () => {
     expect(result.message).toContain('requires a connection');
   });
 
-  it('returns failure and shows UI error when deployment fails', async () => {
-    mockDeployMetadata.mockResolvedValue({
-      response: {
-        success: false
-      }
-    } as any);
+  it('returns a failure result with a human-usable message WITHOUT toasting when deployment fails', async () => {
+    const deployResponse = { response: { success: false } };
+    mockDeployMetadata.mockResolvedValue(deployResponse as any);
     const step = new DeployMetadataStep();
     const context = createContext();
 
     const result = await step.execute(context);
 
     expect(result.success).toBe(false);
-    expect(context.uiService.showError).toHaveBeenCalledWith('Deployment failed. Preview will not be opened.');
+    // The failure result carries the human message (which becomes the engine's
+    // `reason`) and the raw deploy-response object for diagnostics — but the step
+    // no longer toasts; the engine surfaces the failure once (gated).
+    expect(result.message).toBe('Deployment failed. Preview will not be opened.');
+    expect(result.error).toBe(deployResponse);
+    expect(context.uiService.showError).not.toHaveBeenCalled();
+  });
+
+  it('leaves detail/fixable unset when deployment succeeds', async () => {
+    mockDeployMetadata.mockResolvedValue({ response: { success: true } } as any);
+    const step = new DeployMetadataStep();
+    const result = await step.execute(createContext());
+
+    expect(result.success).toBe(true);
+    expect(result.detail).toBeUndefined();
+    expect(result.fixable).toBeUndefined();
+  });
+
+  it('threads a formatted component-failure summary as detail and marks the failure fixable', async () => {
+    const deployResponse = {
+      response: {
+        success: false,
+        details: {
+          componentFailures: [
+            {
+              fileName: 'CustomObject.object-meta.xml',
+              problem: "Entity 'Foo__c' not found",
+              lineNumber: 14,
+              columnNumber: 5
+            },
+            { fileName: 'MyClass.cls', problem: 'Unexpected token', lineNumber: 42, columnNumber: 0 }
+          ]
+        }
+      }
+    };
+    mockDeployMetadata.mockResolvedValue(deployResponse as any);
+    const step = new DeployMetadataStep();
+
+    const result = await step.execute(createContext());
+
+    expect(result.success).toBe(false);
+    expect(result.fixable).toBe(true);
+    expect(result.detail).toBe(
+      "CustomObject.object-meta.xml: Entity 'Foo__c' not found (14:5)\nMyClass.cls: Unexpected token (42:0)"
+    );
+    // The summary is human-readable — never the raw object stringified.
+    expect(result.detail).not.toContain('[object Object]');
+  });
+
+  it('omits the (line:col) suffix for a component failure with no lineNumber', async () => {
+    const deployResponse = {
+      response: {
+        success: false,
+        details: {
+          componentFailures: [{ fileName: 'MyLabels.labels', problem: 'Duplicate label' }]
+        }
+      }
+    };
+    mockDeployMetadata.mockResolvedValue(deployResponse as any);
+    const step = new DeployMetadataStep();
+
+    const result = await step.execute(createContext());
+
+    expect(result.fixable).toBe(true);
+    expect(result.detail).toBe('MyLabels.labels: Duplicate label');
+  });
+
+  it('normalizes a SINGLE (non-array) componentFailures object into a fixable summary', async () => {
+    // The Metadata API returns componentFailures as a single object (not an
+    // array) when exactly one component fails — the common single-file preview
+    // case. It must still yield detail + fixable, not be missed by an array guard.
+    const deployResponse = {
+      response: {
+        success: false,
+        details: {
+          componentFailures: { fileName: 'MyClass.cls', problem: 'Unexpected token', lineNumber: 42, columnNumber: 3 }
+        }
+      }
+    };
+    mockDeployMetadata.mockResolvedValue(deployResponse as any);
+    const step = new DeployMetadataStep();
+
+    const result = await step.execute(createContext());
+
+    expect(result.success).toBe(false);
+    expect(result.fixable).toBe(true);
+    expect(result.detail).toBe('MyClass.cls: Unexpected token (42:3)');
+  });
+
+  it('defaults columnNumber to 0 when a failure carries a lineNumber but no columnNumber', async () => {
+    const deployResponse = {
+      response: {
+        success: false,
+        details: {
+          componentFailures: { fileName: 'MyClass.cls', problem: 'Unexpected token', lineNumber: 7 }
+        }
+      }
+    };
+    mockDeployMetadata.mockResolvedValue(deployResponse as any);
+    const step = new DeployMetadataStep();
+
+    const result = await step.execute(createContext());
+
+    expect(result.detail).toBe('MyClass.cls: Unexpected token (7:0)');
+  });
+
+  it('substitutes a placeholder fileName and skips problem-less entries', async () => {
+    const deployResponse = {
+      response: {
+        success: false,
+        details: {
+          componentFailures: [
+            // Missing fileName → placeholder, not "undefined:".
+            { problem: 'Something broke' },
+            // Missing problem → no actionable text → skipped entirely.
+            { fileName: 'Orphan.cls' }
+          ]
+        }
+      }
+    };
+    mockDeployMetadata.mockResolvedValue(deployResponse as any);
+    const step = new DeployMetadataStep();
+
+    const result = await step.execute(createContext());
+
+    expect(result.fixable).toBe(true);
+    expect(result.detail).toBe('(unknown component): Something broke');
+    expect(result.detail).not.toContain('undefined');
+  });
+
+  it('leaves detail unset and fixable false when a deploy fails with no component failures', async () => {
+    const deployResponse = { response: { success: false, details: { componentFailures: [] } } };
+    mockDeployMetadata.mockResolvedValue(deployResponse as any);
+    const step = new DeployMetadataStep();
+
+    const result = await step.execute(createContext());
+
+    expect(result.success).toBe(false);
+    expect(result.detail).toBeUndefined();
+    expect(result.fixable).toBe(false);
+  });
+
+  it('leaves detail unset and fixable false when the only failure carries no problem text', async () => {
+    // A single failure with no `problem` is filtered out, leaving no lines — so
+    // the failure degrades to a generic (non-fixable) deploy failure.
+    const deployResponse = {
+      response: { success: false, details: { componentFailures: { fileName: 'Orphan.cls' } } }
+    };
+    mockDeployMetadata.mockResolvedValue(deployResponse as any);
+    const step = new DeployMetadataStep();
+
+    const result = await step.execute(createContext());
+
+    expect(result.success).toBe(false);
+    expect(result.detail).toBeUndefined();
+    expect(result.fixable).toBe(false);
   });
 
   it('returns success and persists isDeploymentDone=true via storage when deployment succeeds', async () => {
@@ -136,6 +288,30 @@ describe('DeployMetadataStep', () => {
       expect.objectContaining({ orgId: '00Dxx0000000001AAA', isDeploymentDone: true })
     );
     expect(context.record?.isDeploymentDone).toBe(true);
+  });
+
+  it('reports the deploy stage when the step executes', async () => {
+    mockDeployMetadata.mockResolvedValue({ response: { success: true } } as any);
+    const step = new DeployMetadataStep();
+    const context = createContext();
+    const reportDeploy = jest.fn();
+    context.stagePlanner = { reportDeploy } as any;
+
+    await step.execute(context);
+
+    expect(reportDeploy).toHaveBeenCalledTimes(1);
+  });
+
+  it('does NOT report the deploy stage when shouldExecute is false (already deployed)', async () => {
+    const step = new DeployMetadataStep();
+    const context = createContext({ isDeploymentDone: true });
+    const reportDeploy = jest.fn();
+    context.stagePlanner = { reportDeploy } as any;
+
+    // The orchestrator gates doExecute on shouldExecute; an already-deployed org
+    // returns false so the deploy stage is never emitted (absent from the plan).
+    expect(await step.shouldExecute(context)).toBe(false);
+    expect(reportDeploy).not.toHaveBeenCalled();
   });
 
   it('passes the source paths from projectFiles to deployMetadata', async () => {

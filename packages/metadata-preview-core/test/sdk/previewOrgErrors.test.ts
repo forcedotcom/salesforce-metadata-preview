@@ -115,7 +115,7 @@ describe('previewOrgErrors', () => {
         'Preview functionality is only available for Hyperforce sandboxes',
         'Preview functionality is only available for Dev and Dev Pro sandboxes',
         'Your sandbox org does not have the required perm for preview functionality',
-        'You do not have the required perm for preview functionality'
+        'You do not have the required permissions for preview functionality'
       ]);
       expect(PREVIEW_ELIGIBILITY_MESSAGES).toHaveLength(4);
     });

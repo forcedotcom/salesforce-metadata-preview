@@ -67,8 +67,16 @@ export class OrgManager {
   /**
    * Get the current preview org for the source org, or create one if none
    * exists / the existing one is expired or has an invalid token.
+   *
+   * @param onResolved Optional callback fired the moment the create-vs-reuse
+   *   decision is made — on the reuse path with the resolved record, and on the
+   *   create path BEFORE the heavy create/poll work with `record: undefined`
+   *   (a brand-new org). It lets the caller compute the dynamic stage plan (M)
+   *   and emit the org progress stage with the correct total on both paths.
    */
-  async getOrCreatePreviewOrg(): Promise<PreviewOrgHandle | undefined> {
+  async getOrCreatePreviewOrg(
+    onResolved?: (resolution: { isReuse: boolean; record?: PreviewOrgRecord }) => void
+  ): Promise<PreviewOrgHandle | undefined> {
     const sourceConnection = await this.getSourceConnection();
     const sourceOrgId = sourceConnection.getAuthInfoFields().orgId;
 
@@ -119,6 +127,10 @@ export class OrgManager {
         }
 
         this.logger.info('Returning existing preview org', { username: record.username });
+        // Reuse path: the record (with its done-flags) is known, so the caller
+        // can compute M and emit the "Reusing..." org stage. This MUST fire so
+        // the stepper doesn't hang at stage 0 on a warm org.
+        onResolved?.({ isReuse: true, record });
         return { connection, record };
       } catch (error) {
         if (error instanceof PreviewOrgExpiredError) {
@@ -143,6 +155,10 @@ export class OrgManager {
     }
 
     this.logger.info('Creating a new preview org');
+    // Create path: no record yet, but a brand-new org always needs deploy (and
+    // perms when enabled), so the caller computes M with both done-flags false.
+    // Fired BEFORE the heavy create/poll work so the org stage shows promptly.
+    onResolved?.({ isReuse: false, record: undefined });
     return await this.uiService.withProgress('Creating a new preview org...', async () => {
       const { record: newRecord, accessToken } = await createOrg(
         sourceConnection,
@@ -158,6 +174,32 @@ export class OrgManager {
       });
       return { connection, record: newRecord };
     });
+  }
+
+  /**
+   * Whether a reusable preview org already exists for the current source org +
+   * project, judged by the persisted record alone — no network round-trip.
+   *
+   * This is the cheap reuse pre-filter from {@link getOrCreatePreviewOrg} (matching
+   * source org + project, not clock-expired) WITHOUT the authoritative Tooling
+   * liveness probe (`fetchFreshCredentials` + `isTokenLive`). It exists so a caller
+   * can decide up front whether to offer "open an existing org" vs "create one"
+   * without paying for an HTTP round-trip on a UI-blocking path.
+   *
+   * The tradeoff is a rare, self-healing false positive: a record that is fresh by
+   * the clock but whose token was rotated server-side reads as valid here, yet the
+   * real open path (`getOrCreatePreviewOrg`) runs the full liveness check and
+   * transparently recreates the org. The authoritative check therefore stays where
+   * it matters — on the actual open — and this query never blocks on the network.
+   */
+  async hasValidPreviewOrg(): Promise<boolean> {
+    const sourceConnection = await this.getSourceConnection();
+    const sourceOrgId = sourceConnection.getAuthInfoFields().orgId;
+    if (!sourceOrgId) {
+      return false;
+    }
+    const records = await this.storage.list();
+    return records.some(r => r.sourceOrgId === sourceOrgId && this.matchesProject(r) && !isExpired(r));
   }
 
   /**

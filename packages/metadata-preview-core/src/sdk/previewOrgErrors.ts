@@ -91,12 +91,16 @@ export const PREVIEW_TEMPORARILY_UNAVAILABLE_MESSAGE =
   'Preview functionality is temporarily unavailable. Please wait a few minutes and try again.';
 
 /**
- * The four server eligibility/precondition messages, as named constants for
- * tests. NOT used for branching — the server message is surfaced verbatim.
+ * The server's four sandbox-eligibility rejection messages, verbatim as of Core
+ * 264 (`PreviewOrgInfoObject.validateEnvironment`). An illustrative sample, not
+ * the exhaustive rejection set — the server also raises precondition/validation
+ * errors (invalid org/user id, org/user mismatch). NOT used for branching: the
+ * server message is surfaced verbatim and its exact wording is expected to
+ * drift, so nothing keys off these strings.
  */
 export const PREVIEW_ELIGIBILITY_MESSAGES = [
   'Preview functionality is only available for Hyperforce sandboxes',
   'Preview functionality is only available for Dev and Dev Pro sandboxes',
   'Your sandbox org does not have the required perm for preview functionality',
-  'You do not have the required perm for preview functionality'
+  'You do not have the required permissions for preview functionality'
 ] as const;

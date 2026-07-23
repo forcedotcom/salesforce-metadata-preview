@@ -89,7 +89,7 @@ describe('GetOrCreateOrgStep', () => {
     expect(orgManager.getOrCreatePreviewOrg).toHaveBeenCalled();
   });
 
-  it('returns failure and shows UI error when no org selected', async () => {
+  it('returns a failure result carrying the real message WITHOUT toasting or leaking a sentinel when no org selected', async () => {
     const orgManager = {
       getOrCreatePreviewOrg: jest.fn(async () => undefined)
     } as unknown as OrgManager;
@@ -99,8 +99,10 @@ describe('GetOrCreateOrgStep', () => {
     const result = await step.execute(context);
 
     expect(result.success).toBe(false);
+    // The message flows to the engine as `reason` (never the 'org-setup-failed'
+    // sentinel); the step no longer toasts — the engine surfaces once (gated).
     expect(result.message).toBe('No org selected for preview');
-    expect(context.uiService.showError).toHaveBeenCalledWith('No org selected for preview');
+    expect(context.uiService.showError).not.toHaveBeenCalled();
   });
 
   describe('retry behavior', () => {
@@ -151,8 +153,14 @@ describe('GetOrCreateOrgStep', () => {
       expect(result.success).toBe(false);
       // Only ONE attempt — ineligibility is non-retryable.
       expect(getOrCreatePreviewOrg).toHaveBeenCalledTimes(1);
-      // The server message is surfaced verbatim (via the base handler), no JSON dump.
-      expect((context.uiService.showError as jest.Mock).mock.calls[0][0]).toContain(serverMsg);
+      // The server message rides on the result verbatim (no JSON dump); it becomes
+      // the engine's `reason`. The step does not toast (surfacing is centralized).
+      expect(result.message).toContain(serverMsg);
+      expect(context.uiService.showError).not.toHaveBeenCalled();
+      // A preview-org lifecycle failure is NOT a user-code error an agent can
+      // repair, so it never sets `fixable` — that keeps the host's "Fix with
+      // Vibes" affordance off for non-deploy failures.
+      expect(result.fixable).toBeUndefined();
     });
 
     it('fails after maxRetries+1 attempts when persistently unavailable, with a friendly message', async () => {
@@ -170,10 +178,10 @@ describe('GetOrCreateOrgStep', () => {
       expect(result.success).toBe(false);
       // maxRetries=1 → 1 initial + 1 retry = 2 attempts.
       expect(getOrCreatePreviewOrg).toHaveBeenCalledTimes(2);
-      // Friendlier phrasing replaces the raw transient message.
-      expect((context.uiService.showError as jest.Mock).mock.calls[0][0]).toContain(
-        'Preview is temporarily unavailable, please try again in a few minutes'
-      );
+      // The friendly-message rewrite still shapes the returned error's message
+      // (which becomes the engine's `reason`); it just no longer toasts here.
+      expect(result.message).toContain('Preview is temporarily unavailable, please try again in a few minutes');
+      expect(context.uiService.showError).not.toHaveBeenCalled();
     });
   });
 });

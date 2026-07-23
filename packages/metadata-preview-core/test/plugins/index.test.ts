@@ -6,7 +6,8 @@ import {
   CustomObjectMetadata,
   ApexClassMetadata,
   BotMetadata,
-  PermissionSetMetadata
+  PermissionSetMetadata,
+  PreviewHomeMetadata
 } from '../../src/plugins';
 import { PreviewPlugin } from '../../src/sdk';
 
@@ -54,6 +55,12 @@ describe('metadata-preview-core/plugins', () => {
       expect(instance).toBeInstanceOf(PermissionSetMetadata);
     });
 
+    it('should export PreviewHomeMetadata', () => {
+      expect(PreviewHomeMetadata).toBeDefined();
+      const instance = new PreviewHomeMetadata();
+      expect(instance).toBeInstanceOf(PreviewHomeMetadata);
+    });
+
     it('should export getAllPlugins function', () => {
       expect(getAllPlugins).toBeDefined();
       expect(typeof getAllPlugins).toBe('function');
@@ -72,8 +79,8 @@ describe('metadata-preview-core/plugins', () => {
       expect(plugins.length).toBeGreaterThan(0);
     });
 
-    it('should return exactly 7 plugins', () => {
-      expect(plugins).toHaveLength(7);
+    it('should return exactly 8 plugins (seven file-backed + the home plugin)', () => {
+      expect(plugins).toHaveLength(8);
     });
 
     it('should return all plugin instances', () => {
@@ -85,6 +92,13 @@ describe('metadata-preview-core/plugins', () => {
       expect(pluginIds).toContain('salesforce.apexclass');
       expect(pluginIds).toContain('salesforce.agent');
       expect(pluginIds).toContain('salesforce.permissionset');
+      expect(pluginIds).toContain('salesforce.home');
+    });
+
+    it('should return the PreviewHomeMetadata instance', () => {
+      const homePlugin = plugins.find(p => p.metadata.id === 'salesforce.home');
+      expect(homePlugin).toBeDefined();
+      expect(homePlugin).toBeInstanceOf(PreviewHomeMetadata);
     });
 
     it('should return CustomAppMetadata instance', () => {
@@ -139,7 +153,13 @@ describe('metadata-preview-core/plugins', () => {
         expect(plugin.metadata.author).toBeDefined();
         expect(plugin.metadata.filePatterns).toBeDefined();
         expect(Array.isArray(plugin.metadata.filePatterns)).toBe(true);
-        expect(plugin.metadata.filePatterns.length).toBeGreaterThan(0);
+        // The home plugin's filePatterns is intentionally empty (never matches a
+        // file); every file-backed plugin declares at least one pattern.
+        if (plugin.metadata.id !== 'salesforce.home') {
+          expect(plugin.metadata.filePatterns.length).toBeGreaterThan(0);
+        } else {
+          expect(plugin.metadata.filePatterns).toEqual([]);
+        }
       });
     });
 
@@ -211,7 +231,9 @@ describe('metadata-preview-core/plugins', () => {
         'salesforce.customobject': ['**/*.object-meta.xml'],
         'salesforce.apexclass': ['**/*.cls'],
         'salesforce.agent': ['**/*.bot-meta.xml'],
-        'salesforce.permissionset': ['**/*.permissionset-meta.xml']
+        'salesforce.permissionset': ['**/*.permissionset-meta.xml'],
+        // The home plugin declares no file patterns by design.
+        'salesforce.home': []
       };
 
       plugins.forEach(plugin => {

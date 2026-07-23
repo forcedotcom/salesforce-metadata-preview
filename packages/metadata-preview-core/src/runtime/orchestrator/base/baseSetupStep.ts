@@ -161,14 +161,17 @@ export abstract class BaseSetupStep implements SetupStepStrategy {
   }
 
   /**
-   * Centralized error handling
+   * Centralized error handling. Logs the failure and returns the failure result
+   * carrying the human-usable message; it does NOT surface a toast. Failure
+   * surfacing is centralized in the engine (gated on the host's
+   * `rendersPreviewFailures` capability) so a failure is surfaced exactly once
+   * and hosts that render failures in-panel can opt out.
    */
   protected handleError(error: unknown, context: SetupContext, duration: number): SetupStepResult {
     const errorMessage = error instanceof Error ? error.message : String(error);
     const fullMessage = `Step '${this.name}' failed: ${errorMessage}`;
 
     this.log(context).error(fullMessage, { error, duration });
-    context.uiService.showError(fullMessage);
 
     return this.createFailureResult(errorMessage, error);
   }
@@ -185,13 +188,18 @@ export abstract class BaseSetupStep implements SetupStepStrategy {
   }
 
   /**
-   * Helper to create failure result
+   * Helper to create failure result. `detail` carries an optional formatted,
+   * display-safe diagnostic chain (e.g. a deploy component-failure summary) and
+   * `fixable` marks a user-code error an agent can repair; both default to unset
+   * so steps without actionable detail omit them.
    */
-  protected createFailureResult(message: string, error?: unknown): SetupStepResult {
+  protected createFailureResult(message: string, error?: unknown, detail?: string, fixable?: boolean): SetupStepResult {
     return {
       success: false,
       message,
-      error
+      error,
+      detail,
+      fixable
     };
   }
 

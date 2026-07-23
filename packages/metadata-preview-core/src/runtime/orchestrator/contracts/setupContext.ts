@@ -4,6 +4,7 @@ import { ILogger } from '../../../sdk/logger';
 import { IPreviewStorage, PreviewOrgRecord } from '../../../sdk/previewStorage';
 import { IProjectFiles } from '../../../sdk/projectFiles';
 import { StepConfigMap } from './setupStepConfig';
+import { StagePlanner } from '../stagePlanner';
 
 /**
  * Result of a setup step execution
@@ -13,6 +14,20 @@ export interface SetupStepResult {
   message?: string;
   error?: unknown;
   data?: any;
+  /**
+   * Optional human-readable diagnostic chain a step can surface alongside its
+   * `message`. Unlike `error` (the raw capture, kept for telemetry/routing) this
+   * is a formatted, display-safe string (e.g. a deploy component-failure
+   * summary) — never a raw JS stack, never `"[object Object]"`.
+   */
+  detail?: string;
+  /**
+   * Signals that the failure is a user-code error an agent can repair by editing
+   * source (deploy component failures) — as opposed to a preview-org lifecycle
+   * failure (expiry, ineligibility, transient unavailability). Only failure
+   * results set this; success results and non-repairable failures leave it unset.
+   */
+  fixable?: boolean;
 }
 
 /**
@@ -47,4 +62,11 @@ export interface SetupContext {
 
   /** Configuration for individual steps */
   stepConfigs?: StepConfigMap;
+
+  /**
+   * Dynamic "Stage N of M" planner. Steps emit their progress stage through it
+   * (deploy/perms when they execute); the org step seeds it once the record is
+   * resolved. Optional so non-orchestrated callers don't need one.
+   */
+  stagePlanner?: StagePlanner;
 }

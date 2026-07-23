@@ -4,6 +4,35 @@ import { DeployMetadataConfig } from '../../contracts/setupStepConfig';
 import { deployMetadata } from './deployMetadata';
 
 /**
+ * Format a failed deploy response's component failures into a human-readable,
+ * display-safe summary — one line per failure as `fileName: problem (line:col)`
+ * (the `(line:col)` suffix is omitted when the failure has no `lineNumber`).
+ * Returns `undefined` when there are no usable component failures so the caller
+ * can distinguish an actionable, agent-fixable deploy failure from a generic one.
+ * Deliberately does NOT stringify the raw response (which would render
+ * `"[object Object]"` or a JS stack) — it walks the known shape instead.
+ *
+ * The Metadata API returns `componentFailures` as a SINGLE object (not an array)
+ * when exactly one component fails — the common single-file preview case — so we
+ * normalize to an array first (mirroring SDR's own `ensureArray` pattern) before
+ * the length check, else the primary single-failure case would be missed.
+ */
+const extractComponentFailureSummary = (deployResult: any): string | undefined => {
+  const raw = deployResult?.response?.details?.componentFailures;
+  const failures = raw == null ? [] : Array.isArray(raw) ? raw : [raw];
+  const lines = failures
+    // A failure with no `problem` carries no actionable text — skip it rather
+    // than emit a bare filename (or "undefined") into the agent-facing detail.
+    .filter((f: any) => f?.problem)
+    .map((f: any) => {
+      const loc = f.lineNumber ? ` (${f.lineNumber}:${f.columnNumber || 0})` : '';
+      const fileName = f.fileName ?? '(unknown component)';
+      return `${fileName}: ${f.problem}${loc}`;
+    });
+  return lines.length === 0 ? undefined : lines.join('\n');
+};
+
+/**
  * Setup step that deploys the project's metadata to the preview org. Skips when
  * the record is already marked `isDeploymentDone`, and persists that flag on
  * success.
@@ -34,6 +63,10 @@ export class DeployMetadataStep extends BaseSetupStep {
     const validationError = this.requireConnection(context);
     if (validationError) return validationError;
 
+    // Deploy only reaches doExecute when shouldExecute was true, so the stage is
+    // naturally gated — it's absent from the plan for an already-deployed org.
+    context.stagePlanner?.reportDeploy();
+
     const config = this.mergeConfig<DeployMetadataConfig>(
       {
         skipIfNoChanges: true,
@@ -57,8 +90,17 @@ export class DeployMetadataStep extends BaseSetupStep {
     const isSuccess = deployResult?.response?.success ?? false;
 
     if (!isSuccess) {
-      context.uiService.showError('Deployment failed. Preview will not be opened.');
-      return this.createFailureResult('Deployment failed', deployResult);
+      // Log and return the failure result carrying the human-usable message; the
+      // engine surfaces it once (gated on the host's rendersPreviewFailures). The
+      // raw deploy-response object rides along as `error` for diagnostics, but
+      // `message` (not the object) becomes the surfaced `reason`.
+      log.error('Deployment failed. Preview will not be opened.', { deployResult });
+      // When component failures exist, thread their formatted summary as `detail`
+      // and mark the failure `fixable` — it's a user-code error an agent can
+      // repair by editing source. Deploy failures with no component failures
+      // (e.g. a timeout or transport error) carry no detail and stay unfixable.
+      const detail = extractComponentFailureSummary(deployResult);
+      return this.createFailureResult('Deployment failed. Preview will not be opened.', deployResult, detail, !!detail);
     }
 
     log.info('Deployment successful');
