@@ -18,8 +18,8 @@ describe('DeployMetadataStep', () => {
     showError: jest.fn(),
     showWarning: jest.fn(),
     showInfo: jest.fn(),
-    withProgress: jest.fn(
-      async <T>(_title: string, cb: () => Promise<T>): Promise<T> => cb()
+    withProgress: jest.fn(async <T>(_title: string, cb: () => Promise<T>): Promise<T> =>
+      cb()
     ) as unknown as IUIService['withProgress']
   });
 
@@ -117,6 +117,7 @@ describe('DeployMetadataStep', () => {
     // The failure result carries the human message (which becomes the engine's
     // `reason`) and the raw deploy-response object for diagnostics — but the step
     // no longer toasts; the engine surfaces the failure once (gated).
+
     expect(result.message).toBe('Deployment failed. Preview will not be opened.');
     expect(result.error).toBe(deployResponse);
     expect(context.uiService.showError).not.toHaveBeenCalled();
@@ -140,11 +141,20 @@ describe('DeployMetadataStep', () => {
           componentFailures: [
             {
               fileName: 'CustomObject.object-meta.xml',
+              fullName: 'Foo__c',
+              componentType: 'CustomObject',
               problem: "Entity 'Foo__c' not found",
               lineNumber: 14,
               columnNumber: 5
             },
-            { fileName: 'MyClass.cls', problem: 'Unexpected token', lineNumber: 42, columnNumber: 0 }
+            {
+              fileName: 'MyClass.cls',
+              fullName: 'MyClass',
+              componentType: 'ApexClass',
+              problem: 'Unexpected token',
+              lineNumber: 42,
+              columnNumber: 0
+            }
           ]
         }
       }
@@ -157,7 +167,7 @@ describe('DeployMetadataStep', () => {
     expect(result.success).toBe(false);
     expect(result.fixable).toBe(true);
     expect(result.detail).toBe(
-      "CustomObject.object-meta.xml: Entity 'Foo__c' not found (14:5)\nMyClass.cls: Unexpected token (42:0)"
+      "Foo__c (CustomObject) - Entity 'Foo__c' not found (14:5)\n" + 'MyClass (ApexClass) - Unexpected token (42:0)'
     );
     // The summary is human-readable — never the raw object stringified.
     expect(result.detail).not.toContain('[object Object]');
@@ -168,68 +178,13 @@ describe('DeployMetadataStep', () => {
       response: {
         success: false,
         details: {
-          componentFailures: [{ fileName: 'MyLabels.labels', problem: 'Duplicate label' }]
-        }
-      }
-    };
-    mockDeployMetadata.mockResolvedValue(deployResponse as any);
-    const step = new DeployMetadataStep();
-
-    const result = await step.execute(createContext());
-
-    expect(result.fixable).toBe(true);
-    expect(result.detail).toBe('MyLabels.labels: Duplicate label');
-  });
-
-  it('normalizes a SINGLE (non-array) componentFailures object into a fixable summary', async () => {
-    // The Metadata API returns componentFailures as a single object (not an
-    // array) when exactly one component fails — the common single-file preview
-    // case. It must still yield detail + fixable, not be missed by an array guard.
-    const deployResponse = {
-      response: {
-        success: false,
-        details: {
-          componentFailures: { fileName: 'MyClass.cls', problem: 'Unexpected token', lineNumber: 42, columnNumber: 3 }
-        }
-      }
-    };
-    mockDeployMetadata.mockResolvedValue(deployResponse as any);
-    const step = new DeployMetadataStep();
-
-    const result = await step.execute(createContext());
-
-    expect(result.success).toBe(false);
-    expect(result.fixable).toBe(true);
-    expect(result.detail).toBe('MyClass.cls: Unexpected token (42:3)');
-  });
-
-  it('defaults columnNumber to 0 when a failure carries a lineNumber but no columnNumber', async () => {
-    const deployResponse = {
-      response: {
-        success: false,
-        details: {
-          componentFailures: { fileName: 'MyClass.cls', problem: 'Unexpected token', lineNumber: 7 }
-        }
-      }
-    };
-    mockDeployMetadata.mockResolvedValue(deployResponse as any);
-    const step = new DeployMetadataStep();
-
-    const result = await step.execute(createContext());
-
-    expect(result.detail).toBe('MyClass.cls: Unexpected token (7:0)');
-  });
-
-  it('substitutes a placeholder fileName and skips problem-less entries', async () => {
-    const deployResponse = {
-      response: {
-        success: false,
-        details: {
           componentFailures: [
-            // Missing fileName → placeholder, not "undefined:".
-            { problem: 'Something broke' },
-            // Missing problem → no actionable text → skipped entirely.
-            { fileName: 'Orphan.cls' }
+            {
+              fileName: 'MyLabels.labels',
+              fullName: 'MyLabels',
+              componentType: 'CustomLabels',
+              problem: 'Duplicate label'
+            }
           ]
         }
       }
@@ -240,8 +195,98 @@ describe('DeployMetadataStep', () => {
     const result = await step.execute(createContext());
 
     expect(result.fixable).toBe(true);
-    expect(result.detail).toBe('(unknown component): Something broke');
+    expect(result.detail).toBe('MyLabels (CustomLabels) - Duplicate label');
+  });
+
+  it('normalizes a SINGLE (non-array) componentFailures object into a fixable summary', async () => {
+    // The Metadata API returns componentFailures as a single object (not an
+    // array) when exactly one component fails — the common single-file preview
+    // case. It must still yield detail + fixable, not be missed by an array guard.
+    const deployResponse = {
+      response: {
+        success: false,
+        details: {
+          componentFailures: {
+            fileName: 'MyClass.cls',
+            fullName: 'MyClass',
+            componentType: 'ApexClass',
+            problem: 'Unexpected token',
+            lineNumber: 42,
+            columnNumber: 3
+          }
+        }
+      }
+    };
+    mockDeployMetadata.mockResolvedValue(deployResponse as any);
+    const step = new DeployMetadataStep();
+
+    const result = await step.execute(createContext());
+
+    expect(result.success).toBe(false);
+    expect(result.fixable).toBe(true);
+    expect(result.detail).toBe('MyClass (ApexClass) - Unexpected token (42:3)');
+  });
+
+  it('defaults columnNumber to 0 when a failure carries a lineNumber but no columnNumber', async () => {
+    const deployResponse = {
+      response: {
+        success: false,
+        details: {
+          componentFailures: {
+            fileName: 'MyClass.cls',
+            fullName: 'MyClass',
+            componentType: 'ApexClass',
+            problem: 'Unexpected token',
+            lineNumber: 7
+          }
+        }
+      }
+    };
+    mockDeployMetadata.mockResolvedValue(deployResponse as any);
+    const step = new DeployMetadataStep();
+
+    const result = await step.execute(createContext());
+
+    expect(result.detail).toBe('MyClass (ApexClass) - Unexpected token (7:0)');
+  });
+
+  it('substitutes ? placeholders for missing name/type and "unknown error" for a missing problem, but keeps identifiable entries', async () => {
+    const deployResponse = {
+      response: {
+        success: false,
+        details: {
+          componentFailures: [
+            // No name/type but HAS a problem → kept with '?' name/type.
+            { problem: 'Something broke' },
+            // Missing problem but identifiable by componentType → kept as "unknown error".
+            { componentType: 'ApexClass' }
+          ]
+        }
+      }
+    };
+    mockDeployMetadata.mockResolvedValue(deployResponse as any);
+    const step = new DeployMetadataStep();
+
+    const result = await step.execute(createContext());
+
+    expect(result.fixable).toBe(true);
+    expect(result.detail).toBe('? (?) - Something broke\nApexClass (ApexClass) - unknown error');
     expect(result.detail).not.toContain('undefined');
+  });
+
+  it('skips a fully-anonymous failure with no file/name/type/problem (pure noise)', async () => {
+    const deployResponse = {
+      response: { success: false, details: { componentFailures: [{}, { columnNumber: 3 }] } }
+    };
+    mockDeployMetadata.mockResolvedValue(deployResponse as any);
+    const step = new DeployMetadataStep();
+
+    const result = await step.execute(createContext());
+
+    expect(result.success).toBe(false);
+    // Both entries carry nothing actionable → skipped → degrades to generic.
+    expect(result.detail).toBeUndefined();
+    expect(result.fixable).toBe(false);
   });
 
   it('leaves detail unset and fixable false when a deploy fails with no component failures', async () => {
@@ -256,11 +301,11 @@ describe('DeployMetadataStep', () => {
     expect(result.fixable).toBe(false);
   });
 
-  it('leaves detail unset and fixable false when the only failure carries no problem text', async () => {
-    // A single failure with no `problem` is filtered out, leaving no lines — so
-    // the failure degrades to a generic (non-fixable) deploy failure.
+  it('emits an "unknown error" line for a single failure with no problem text but an identifying fullName (still fixable)', async () => {
+    // A single failure with no `problem` is no longer dropped — the fullName is
+    // still actionable, so it degrades to an "unknown error" line, not silence.
     const deployResponse = {
-      response: { success: false, details: { componentFailures: { fileName: 'Orphan.cls' } } }
+      response: { success: false, details: { componentFailures: { fullName: 'Orphan', componentType: 'ApexClass' } } }
     };
     mockDeployMetadata.mockResolvedValue(deployResponse as any);
     const step = new DeployMetadataStep();
@@ -268,52 +313,108 @@ describe('DeployMetadataStep', () => {
     const result = await step.execute(createContext());
 
     expect(result.success).toBe(false);
-    expect(result.detail).toBeUndefined();
-    expect(result.fixable).toBe(false);
+    expect(result.detail).toBe('Orphan (ApexClass) - unknown error');
+    expect(result.fixable).toBe(true);
   });
 
-  it('extracts readable component errors from getFileResponses() and attaches them to the failure error (W-22246922)', async () => {
-    mockDeployMetadata.mockResolvedValue({
-      response: { success: false, errorMessage: 'Deploy failed' },
-      getFileResponses: () => [
-        { fullName: 'MyClass', type: 'ApexClass', state: 'Failed', error: 'line 3: unexpected token' },
-        { fullName: 'OkThing', type: 'CustomObject', state: 'Changed' }
-      ]
-    } as any);
+  it('extracts readable component errors from componentFailures and attaches them to the raw DeployResult error (W-22246922)', async () => {
+    const deployResponse = {
+      response: {
+        success: false,
+        errorMessage: 'Deploy failed',
+        details: {
+          componentFailures: {
+            fileName: 'classes/MyClass.cls',
+            fullName: 'MyClass',
+            componentType: 'ApexClass',
+            problem: 'unexpected token',
+            lineNumber: 3,
+            columnNumber: 0
+          }
+        }
+      }
+    };
+    mockDeployMetadata.mockResolvedValue(deployResponse as any);
     const step = new DeployMetadataStep();
     const context = createContext();
 
     const result = await step.execute(context);
 
     expect(result.success).toBe(false);
-    // reason is the joined component message(s), NOT "[object Object]".
-    expect(result.message).toBe('MyClass (ApexClass): line 3: unexpected token');
-    const err = result.error as Error & { componentErrors?: string[] };
-    expect(err).toBeInstanceOf(Error);
-    expect(err.componentErrors).toEqual(['MyClass (ApexClass): line 3: unexpected token']);
+    // The step message stays the generic (gated) sentence; the readable component
+    // message(s) ride along on `componentErrors[]`, NOT "[object Object]".
+    expect(result.message).toBe('Deployment failed. Preview will not be opened.');
+    // The raw DeployResult rides along as `error` (full response preserved) with
+    // componentErrors[] attached for the engine to thread into PreviewResult.
+    const err = result.error as typeof deployResponse & { componentErrors?: string[] };
+    expect(err).toBe(deployResponse);
+    expect(err.componentErrors).toEqual(['MyClass (ApexClass) - unexpected token (3:0)']);
   });
 
-  it('falls back to response.details.componentFailures when getFileResponses is unavailable', async () => {
-    mockDeployMetadata.mockResolvedValue({
+  it('preserves the Metadata API failure order so the root cause is surfaced before its cascading errors', async () => {
+    // The API lists the root cause first (the CustomField that failed to
+    // resolve), followed by the components that reference it. extractComponentErrors
+    // must NOT reorder, so the root stays at the top of the surfaced message.
+    const deployResponse = {
+      response: {
+        success: false,
+        details: {
+          componentFailures: [
+            {
+              fileName: 'objects/Tenant__c.object',
+              fullName: 'Tenant__c.Lease_End_Date__c',
+              componentType: 'CustomField',
+              problem: "Could not resolve standard field's name.",
+              lineNumber: 78,
+              columnNumber: 13
+            },
+            {
+              fileName: 'layouts/Tenant__c-Tenant Layout.layout',
+              fullName: 'Tenant__c-Tenant Layout',
+              componentType: 'Layout',
+              problem: 'In field: field - no CustomField named Tenant__c.Lease_End_Date__c found',
+              lineNumber: 71,
+              columnNumber: 26
+            }
+          ]
+        }
+      }
+    };
+    mockDeployMetadata.mockResolvedValue(deployResponse as any);
+    const step = new DeployMetadataStep();
+
+    const result = await step.execute(createContext());
+
+    const err = result.error as typeof deployResponse & { componentErrors?: string[] };
+    expect(err.componentErrors).toEqual([
+      "Tenant__c.Lease_End_Date__c (CustomField) - Could not resolve standard field's name. (78:13)",
+      'Tenant__c-Tenant Layout (Layout) - In field: field - no CustomField named Tenant__c.Lease_End_Date__c found (71:26)'
+    ]);
+  });
+
+  it('reads component failures from response.details.componentFailures', async () => {
+    const deployResponse = {
       response: {
         success: false,
         details: {
           componentFailures: {
+            fileName: 'flows/MyFlow.flow-meta.xml',
             fullName: 'MyFlow',
             componentType: 'Flow',
             problem: 'Invalid element'
           }
         }
       }
-    } as any);
+    };
+    mockDeployMetadata.mockResolvedValue(deployResponse as any);
     const step = new DeployMetadataStep();
     const context = createContext();
 
     const result = await step.execute(context);
 
-    const err = result.error as Error & { componentErrors?: string[] };
-    expect(err.componentErrors).toEqual(['MyFlow (Flow): Invalid element']);
-    expect(result.message).toBe('MyFlow (Flow): Invalid element');
+    const err = result.error as typeof deployResponse & { componentErrors?: string[] };
+    expect(err.componentErrors).toEqual(['MyFlow (Flow) - Invalid element']);
+    expect(result.message).toBe('Deployment failed. Preview will not be opened.');
   });
 
   it('returns success and persists isDeploymentDone=true via storage when deployment succeeds', async () => {

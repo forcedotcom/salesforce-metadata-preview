@@ -65,16 +65,22 @@ export class OrgManager {
   }
 
   /**
-   * Get the current preview org for the source org, or create one if none
-   * exists / the existing one is expired or has an invalid token.
+   * Reuse an existing, live preview org for the current source org + project, or
+   * return `undefined` when none is reusable. This is the reuse half of
+   * {@link getOrCreatePreviewOrg} — it NEVER creates. A read-only caller (e.g.
+   * `resolveAppUrl`) uses it directly so a missing org fails fast instead of
+   * silently kicking off a 15-30 min org clone.
    *
-   * @param onResolved Optional callback fired the moment the create-vs-reuse
-   *   decision is made — on the reuse path with the resolved record, and on the
-   *   create path BEFORE the heavy create/poll work with `record: undefined`
-   *   (a brand-new org). It lets the caller compute the dynamic stage plan (M)
-   *   and emit the org progress stage with the correct total on both paths.
+   * Runs the authoritative liveness check per candidate (`fetchFreshCredentials`
+   * + `isTokenLive`), dropping any stale record it finds. A typed error other
+   * than {@link PreviewOrgExpiredError} (e.g. TEMPORARILY_UNAVAILABLE) bubbles up
+   * for the caller to decide — it must not be swallowed as "no reusable org".
+   *
+   * @param onResolved Optional callback fired on the reuse path with the resolved
+   *   record, so a caller can compute the dynamic stage plan (M) and emit the
+   *   "Reusing..." org stage.
    */
-  async getOrCreatePreviewOrg(
+  async getExistingPreviewOrg(
     onResolved?: (resolution: { isReuse: boolean; record?: PreviewOrgRecord }) => void
   ): Promise<PreviewOrgHandle | undefined> {
     const sourceConnection = await this.getSourceConnection();
@@ -162,9 +168,17 @@ export class OrgManager {
   /**
    * Get the current preview org for the source org, or create one if none
    * exists / the existing one is expired or has an invalid token.
+   *
+   * @param onResolved Optional callback fired the moment the create-vs-reuse
+   *   decision is made — on the reuse path with the resolved record, and on the
+   *   create path BEFORE the heavy create/poll work with `record: undefined`
+   *   (a brand-new org). It lets the caller compute the dynamic stage plan (M)
+   *   and emit the org progress stage with the correct total on both paths.
    */
-  async getOrCreatePreviewOrg(): Promise<PreviewOrgHandle | undefined> {
-    const reused = await this.getExistingPreviewOrg();
+  async getOrCreatePreviewOrg(
+    onResolved?: (resolution: { isReuse: boolean; record?: PreviewOrgRecord }) => void
+  ): Promise<PreviewOrgHandle | undefined> {
+    const reused = await this.getExistingPreviewOrg(onResolved);
     if (reused) {
       return reused;
     }

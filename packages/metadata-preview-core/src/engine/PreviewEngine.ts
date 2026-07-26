@@ -290,7 +290,12 @@ export class PreviewEngine {
       // from the atomic path's org-preparation behavior.
       const outcome = await this.orchestrator.setupPreviewOrg(plugin.metadata.assignPermsets ?? false);
       if (!outcome.ok) {
-        return toFailedResult(outcome.error, 'deploy-failed');
+        // Thread the failing step's message/detail/fixable through (mirroring
+        // runPreview): the deploy step carries the raw DeployResult as `error`
+        // (not an Error), so without `outcome.reason` the surfaced reason would
+        // fall back to the generic sentinel. `componentErrors` is read off the
+        // carried error object by toFailedResult.
+        return toFailedResult(outcome.error, outcome.reason ?? 'deploy-failed', outcome.detail, outcome.fixable);
       }
       return { status: 'ok' };
     } catch (error) {
