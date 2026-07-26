@@ -2,7 +2,7 @@ import { ILogger } from '../sdk/logger';
 import { IUIService } from '../sdk/uiService';
 import { PreviewContext } from '../sdk/previewContext';
 import { PreviewPlugin } from '../sdk/previewPlugin';
-import { PreviewResult, PreviewProvisionResult, PreviewDeployResult, PreviewAppUrlResult } from '../sdk/previewResult';
+import { PreviewResult, PreviewStage, PreviewAppUrlResult } from '../sdk/previewResult';
 import { isPreviewOrgError } from '../sdk/previewOrgErrors';
 import { OrgManager } from '../runtime/orgManager/orgManager';
 import { PreviewOrchestrator } from '../runtime/orchestrator/previewOrchestrator';
@@ -147,14 +147,29 @@ export class PreviewEngine {
   }
 
   /**
-   * Run the preview pipeline.
+   * Run the preview pipeline up to the requested {@link PreviewStage}.
+   *
+   * `stopAt` (default {@link PreviewStage.Launch}) is the single knob that
+   * replaces the old separate `provision()` / `deploy()` / atomic-`preview()`
+   * entrypoints, so a dependent package can drive an individual stage without a
+   * distinct method call:
+   *  - `Provision` — get-or-create the org only (no deploy). Returns
+   *    `{ status:'ok', stage:'provision', record }` — the ~15-30 min org clone is
+   *    warmed and two callers keyed by the same project rendezvous on ONE org.
+   *  - `Deploy` — provision + deploy the project's metadata (assigning permsets
+   *    when the file's plugin opts in), no URL mint. Returns
+   *    `{ status:'ok', stage:'deploy', record }`; use {@link resolveAppUrl} later
+   *    for a launch URL, so a host can insert work (e.g. a front-end build)
+   *    between deploy and URL resolution.
+   *  - `Launch` — the full pipeline through a minted auto-auth frontdoor URL.
+   *    Returns `{ status:'ok', stage:'launch', record, frontdoorUrl }`.
    *
    * Returns a {@link PreviewResult} discriminated union the host can map to
    * its surface (an HTTP status for a web/server host, `simpleBrowser.show`
    * for VS Code). User-facing error messages are still surfaced via
    * {@link IUIService}; the discriminator is purely for programmatic routing.
    *
-   *  - `{ status: 'ok', frontdoorUrl }` — pipeline succeeded; open the URL.
+   *  - `{ status: 'ok', stage, ... }` — pipeline reached the requested stage.
    *  - `{ status: 'no-plugin' }` — no plugin handles the file (404 / 422).
    *  - `{ status: 'failed', reason }` — pipeline threw or a step failed (5xx).
    *
@@ -166,7 +181,13 @@ export class PreviewEngine {
    * home page. When `filePath` is present, behavior is unchanged: `findPlugin`
    * resolves the file-backed plugin, guarding `no-plugin` when none matches.
    */
-  async preview({ filePath }: { filePath?: string }): Promise<PreviewResult> {
+  async preview({
+    filePath,
+    stopAt = PreviewStage.Launch
+  }: {
+    filePath?: string;
+    stopAt?: PreviewStage;
+  }): Promise<PreviewResult> {
     if (filePath === undefined) {
       // No-file invocation → home-page preview. The home plugin ignores the
       // file argument, so pass an empty string; the shared runner provisions
@@ -181,7 +202,7 @@ export class PreviewEngine {
         this.ui.showError('Preview is unavailable: the home-page plugin is not registered');
         return { status: 'no-plugin' };
       }
-      return this.runPreview(homePlugin, '');
+      return this.runPreview(homePlugin, '', stopAt);
     }
 
     const plugin = this.findPlugin(filePath);
@@ -190,21 +211,30 @@ export class PreviewEngine {
       return { status: 'no-plugin' };
     }
 
-    return this.runPreview(plugin, filePath);
+    return this.runPreview(plugin, filePath, stopAt);
   }
 
   /**
-   * Shared provision→frontdoor pipeline for an already-selected plugin. Both
-   * the file-backed path and the no-file home path route here so the org
-   * setup, stage reporting, URL resolution, and failure mapping stay identical.
+   * Shared provision→(deploy)→frontdoor pipeline for an already-selected plugin,
+   * stopping at `stopAt`. Both the file-backed path and the no-file home path
+   * route here so the org setup, stage reporting, URL resolution, and failure
+   * mapping stay identical across every stop point.
    */
-  private async runPreview(plugin: PreviewPlugin, filePath: string): Promise<PreviewResult> {
+  private async runPreview(plugin: PreviewPlugin, filePath: string, stopAt: PreviewStage): Promise<PreviewResult> {
     try {
-      const outcome = await this.orchestrator.setupPreviewOrg(plugin.metadata.assignPermsets ?? false);
+      // The orchestrator maps `stopAt` to the step to stop after (Provision stops
+      // after get-or-create; Deploy runs through deploy + permsets; Launch runs
+      // the full chain). The assignPermsets decision comes from the resolved
+      // plugin so a stage-limited run can't diverge from the atomic path's
+      // org-preparation behavior.
+      const assignPermsets = plugin.metadata.assignPermsets ?? false;
+      const outcome = await this.orchestrator.setupPreviewOrg(assignPermsets, undefined, stopAt);
       if (!outcome.ok) {
         // Carry the typed classification out so the host can route on
         // code/retryable; falls back to the failing step's message (`reason`) so
         // the surfaced reason is human-usable even for a non-Error capture.
+        // `detail`/`fixable` ride along so a deploy failure's component summary
+        // reaches the engine unchanged.
         const result = toFailedResult(
           outcome.error,
           outcome.reason ?? 'org-setup-failed',
@@ -215,9 +245,16 @@ export class PreviewEngine {
         return result;
       }
 
-      // Final dynamic stage — always runs once org setup succeeds. The planner
-      // knows its precomputed index/total (M), so the stepper completes instead
-      // of hanging on the last setup stage.
+      // Provision / Deploy stop before minting a URL — the org record is the
+      // artifact those stages produce.
+      if (stopAt !== PreviewStage.Launch) {
+        return { status: 'ok', stage: stopAt, record: outcome.handle.record };
+      }
+
+      // Final dynamic stage — runs only on the Launch path (a Provision/Deploy
+      // stop must not announce a URL stage it won't run). The planner knows its
+      // precomputed index/total (M), so the stepper completes instead of hanging
+      // on the last setup stage.
       outcome.handle.stagePlanner.reportFinal();
 
       const orgUtils = new OrgUtilsImpl(outcome.handle.connection, this.logger.child(plugin.metadata.id));
@@ -227,7 +264,7 @@ export class PreviewEngine {
       const frontdoorUrl = await this.ui.withProgress('Opening org in browser...', () =>
         orgUtils.getFrontdoorUrl(relativeUrl)
       );
-      return { status: 'ok', frontdoorUrl };
+      return { status: 'ok', stage: PreviewStage.Launch, record: outcome.handle.record, frontdoorUrl };
     } catch (error) {
       // Log the original throwable before mapping: a step-originated failure
       // already logged itself, but an unexpected throw here (or a non-Error
@@ -235,72 +272,6 @@ export class PreviewEngine {
       this.logger.error('Preview pipeline threw', error);
       const result = toFailedResult(error);
       this.surfaceFailure(result);
-      return result;
-    }
-  }
-
-  /**
-   * Provision (or reuse) a preview org for the project WITHOUT deploying.
-   *
-   * Runs only the get-or-create step of the pipeline, so a host can get the
-   * ~15-30 min org clone out of the way early (e.g. at project creation) and let
-   * two independent callers — a UI and an agent, keyed by the same project —
-   * rendezvous on ONE org. Returns the persisted {@link PreviewOrgRecord} (identity
-   * + lifecycle flags); no connection or token is surfaced.
-   *
-   * Note the org clone, not its token, is what this warms: preview JWTs are
-   * short-lived and re-minted on the next reuse, so a later `deploy`/`resolveAppUrl`
-   * still re-fetches a fresh token from the org's `PreviewOrgInfo` record.
-   */
-  async provision(): Promise<PreviewProvisionResult> {
-    try {
-      const outcome = await this.orchestrator.setupPreviewOrg(false, undefined, 'getOrCreateOrg');
-      if (!outcome.ok) {
-        return toFailedResult(outcome.error, 'org-setup-failed');
-      }
-      return { status: 'ok', record: outcome.handle.record };
-    } catch (error) {
-      const result = toFailedResult(error);
-      this.ui.showError(`Provision failed: ${result.reason}`);
-      return result;
-    }
-  }
-
-  /**
-   * Provision/reuse the preview org and deploy the project's metadata to it
-   * (assigning permsets when the file's plugin opts in), WITHOUT minting a launch
-   * URL. This is the atomic `preview()` pipeline minus the final URL mint — use
-   * {@link resolveAppUrl} afterward to get a launch URL. Splitting the two lets a
-   * host insert work between provisioning and deploy (e.g. a front-end build) and
-   * lets a UI and an agent drive deploys against the same shared org.
-   *
-   * Deploy is idempotent on the record's `isDeploymentDone` flag (reset via
-   * {@link markDirty}), matching `preview()` — an unchanged re-deploy short-circuits.
-   */
-  async deploy({ filePath }: { filePath: string }): Promise<PreviewDeployResult> {
-    const plugin = this.findPlugin(filePath);
-    if (!plugin) {
-      this.ui.showError('No preview plugin handles this file');
-      return { status: 'no-plugin' };
-    }
-
-    try {
-      // Full chain (get-or-create → deploy → assign) but NO URL mint. Mirrors
-      // preview()'s assignPermsets decision so a standalone deploy can't diverge
-      // from the atomic path's org-preparation behavior.
-      const outcome = await this.orchestrator.setupPreviewOrg(plugin.metadata.assignPermsets ?? false);
-      if (!outcome.ok) {
-        // Thread the failing step's message/detail/fixable through (mirroring
-        // runPreview): the deploy step carries the raw DeployResult as `error`
-        // (not an Error), so without `outcome.reason` the surfaced reason would
-        // fall back to the generic sentinel. `componentErrors` is read off the
-        // carried error object by toFailedResult.
-        return toFailedResult(outcome.error, outcome.reason ?? 'deploy-failed', outcome.detail, outcome.fixable);
-      }
-      return { status: 'ok' };
-    } catch (error) {
-      const result = toFailedResult(error);
-      this.ui.showError(`Deploy failed: ${result.reason}`);
       return result;
     }
   }

@@ -3,6 +3,7 @@ import { IUIService } from '../../../src/sdk/uiService';
 import { IPreviewStorage, PreviewOrgRecord } from '../../../src/sdk/previewStorage';
 import { IProjectFiles } from '../../../src/sdk/projectFiles';
 import { PreviewOrchestrator } from '../../../src/runtime/orchestrator/previewOrchestrator';
+import { PreviewStage } from '../../../src/sdk/previewResult';
 import { OrgManager } from '../../../src/runtime/orgManager/orgManager';
 import { SetupStepStrategy } from '../../../src/runtime/orchestrator/contracts/setupStep';
 import { SetupContext, SetupStepResult } from '../../../src/runtime/orchestrator/contracts/setupContext';
@@ -13,8 +14,8 @@ const createUiService = (): IUIService => ({
   showError: jest.fn(),
   showWarning: jest.fn(),
   showInfo: jest.fn(),
-  withProgress: jest.fn(
-    async <T>(_title: string, callback: () => Promise<T>): Promise<T> => callback()
+  withProgress: jest.fn(async <T>(_title: string, callback: () => Promise<T>): Promise<T> =>
+    callback()
   ) as unknown as IUIService['withProgress']
 });
 
@@ -242,7 +243,7 @@ describe('PreviewOrchestrator', () => {
     registry.register(first);
     registry.register(second);
 
-    const result = await orchestrator.setupPreviewOrg(false, undefined, 'getOrCreateOrg');
+    const result = await orchestrator.setupPreviewOrg(false, undefined, PreviewStage.Provision);
 
     // Stops after the named step: first ran, second never executed, and the
     // handle from the prefix is still returned.
@@ -274,7 +275,7 @@ describe('PreviewOrchestrator', () => {
     // Seed context so setupPreviewOrg can still return a handle after the skip.
     // (shouldExecute=false means the step won't populate it, so a real caller
     // would have context.connection already; here we assert the break instead.)
-    const result = await orchestrator.setupPreviewOrg(false, undefined, 'getOrCreateOrg');
+    const result = await orchestrator.setupPreviewOrg(false, undefined, PreviewStage.Provision);
 
     expect(first.executeMock).not.toHaveBeenCalled();
     // The key assertion: deployMetadata NEVER runs past the skipped boundary.

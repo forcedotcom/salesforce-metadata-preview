@@ -2,6 +2,7 @@ import { Connection } from '@salesforce/core';
 import { ILogger } from '../../sdk/logger';
 import { IUIService } from '../../sdk/uiService';
 import { PreviewOrgRecord } from '../../sdk/previewStorage';
+import { PreviewStage } from '../../sdk/previewResult';
 import { IProjectFiles } from '../../sdk/projectFiles';
 import { OrgManager } from '../orgManager/orgManager';
 import { SetupStepRegistry } from './setupStepRegistry';
@@ -56,6 +57,20 @@ export class PreviewOrchestrator {
   private readonly rootLogger: ILogger;
   /** This orchestrator's own tagged logger. */
   private readonly logger: ILogger;
+  /**
+   * Maps a public {@link PreviewStage} stop-point to the internal step `name` to
+   * stop after (inclusive), or `undefined` to run the full chain. This is the
+   * single translation between the facade's stage vocabulary and the step
+   * registry's execution vocabulary. It is built in `registerDefaultSteps()`
+   * from the SAME step instances that get registered — reading each boundary
+   * step's own `name` — so the name lives in exactly one place (the step's
+   * `readonly name`) and the map can never drift from it:
+   *  - `Provision` stops after get-or-create (no deploy);
+   *  - `Deploy` runs through deploy + permsets (the last setup step);
+   *  - `Launch` runs everything — the URL mint that follows is the engine's job,
+   *    not a setup step, so no boundary is needed.
+   */
+  private readonly stageBoundary: Record<PreviewStage, string | undefined>;
 
   constructor(orgManager: OrgManager, projectFiles: IProjectFiles, uiService: IUIService, logger: ILogger) {
     this.orgManager = orgManager;
@@ -64,13 +79,27 @@ export class PreviewOrchestrator {
     this.rootLogger = logger;
     this.logger = logger.child('PreviewOrchestrator');
     this.stepRegistry = new SetupStepRegistry(logger);
-    this.registerDefaultSteps();
+    this.stageBoundary = this.registerDefaultSteps();
   }
 
-  private registerDefaultSteps(): void {
-    this.stepRegistry.register(new GetOrCreateOrgStep(this.orgManager));
+  /**
+   * Register the default setup steps and derive the {@link stageBoundary} from
+   * the very instances being registered, so a stage maps to a step's actual
+   * `name` (not a duplicated literal). Returns the boundary map for the
+   * constructor to hold.
+   */
+  private registerDefaultSteps(): Record<PreviewStage, string | undefined> {
+    const getOrCreateOrg = new GetOrCreateOrgStep(this.orgManager);
+    const assignPermissions = new AssignPermissionsStep();
+    this.stepRegistry.register(getOrCreateOrg);
     this.stepRegistry.register(new DeployMetadataStep());
-    this.stepRegistry.register(new AssignPermissionsStep());
+    this.stepRegistry.register(assignPermissions);
+
+    return {
+      [PreviewStage.Provision]: getOrCreateOrg.name,
+      [PreviewStage.Deploy]: assignPermissions.name,
+      [PreviewStage.Launch]: undefined
+    };
   }
 
   getStepRegistry(): SetupStepRegistry {
@@ -82,23 +111,23 @@ export class PreviewOrchestrator {
    *
    * @param assignPermsets Whether to assign permission sets.
    * @param stepConfigs Optional per-step configuration.
-
-   * @param stopAfter Optional step name to stop after (inclusive). Lets a caller
-   *   run only a prefix of the chain — e.g. `stopAfter: 'getOrCreateOrg'` to
-   *   provision/reuse an org without deploying. Steps past it are not executed.
-   *   When omitted, the full chain runs (the atomic `preview()` behavior).
-  * @returns `{ ok: true, handle }` on success, or `{ ok: false, error?, reason? }`
+   * @param stopAt How far to run, as a public {@link PreviewStage}. Mapped to the
+   *   step to stop after (inclusive) via {@link stageBoundary}: `Provision`
+   *   stops after get-or-create (no deploy); `Deploy` runs through deploy +
+   *   permsets; `Launch` (the default) runs the full chain. Steps past the
+   *   boundary are not executed.
+   * @returns `{ ok: true, handle }` on success, or `{ ok: false, error?, reason? }`
    *   carrying the failing step's captured error (so the engine can surface a
    *   typed `PreviewOrgError`'s classification) and its message as `reason` (a
    *   human-usable fallback when the error is not an `Error` instance).
-  
    */
   async setupPreviewOrg(
     assignPermsets: boolean = false,
     stepConfigs?: StepConfigMap,
-    stopAfter?: string
+    stopAt: PreviewStage = PreviewStage.Launch
   ): Promise<PreviewSetupOutcome> {
-    this.logger.info('Starting preview org setup', { assignPermsets, stopAfter });
+    const stopAfter = this.stageBoundary[stopAt];
+    this.logger.info('Starting preview org setup', { assignPermsets, stopAt, stopAfter });
 
     const stagePlanner = new StagePlanner(this.uiService, assignPermsets);
 

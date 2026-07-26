@@ -9,13 +9,8 @@
 export type { PreviewOrgRecord, IPreviewStorage } from './sdk/previewStorage';
 export type { IProjectFiles } from './sdk/projectFiles';
 export type { PreviewContext } from './sdk/previewContext';
-export type {
-  PreviewResult,
-  PreviewFailure,
-  PreviewProvisionResult,
-  PreviewDeployResult,
-  PreviewAppUrlResult
-} from './sdk/previewResult';
+export type { PreviewResult, PreviewFailure, PreviewAppUrlResult } from './sdk/previewResult';
+export { PreviewStage } from './sdk/previewResult';
 export { LogLevel } from './sdk/logger';
 export type { ILogger } from './sdk/logger';
 export type { IUIService } from './sdk/uiService';

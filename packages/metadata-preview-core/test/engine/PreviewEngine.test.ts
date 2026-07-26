@@ -3,7 +3,7 @@ import { PreviewEngine } from '../../src/engine/PreviewEngine';
 import { IUIService } from '../../src/sdk/uiService';
 import { IPreviewStorage, PreviewOrgRecord } from '../../src/sdk/previewStorage';
 import { IProjectFiles } from '../../src/sdk/projectFiles';
-import { PreviewResult } from '../../src/sdk/previewResult';
+import { PreviewResult, PreviewStage } from '../../src/sdk/previewResult';
 import { OrgManager } from '../../src/runtime/orgManager/orgManager';
 import { PreviewOrchestrator } from '../../src/runtime/orchestrator/previewOrchestrator';
 import { PluginManager } from '../../src/runtime/pluginManager';
@@ -368,13 +368,15 @@ describe('PreviewEngine', () => {
     });
 
     const result = await engine.preview({ filePath: '/foo.cls' });
-    expect(setupSpy).toHaveBeenCalledWith(true);
+    expect(setupSpy).toHaveBeenCalledWith(true, undefined, PreviewStage.Launch);
     // The final dynamic stage is emitted before grabbing the metadata URL.
     expect(reportFinal).toHaveBeenCalledTimes(1);
     expect(plugin.getMetadataUIURL).toHaveBeenCalledWith(expect.any(OrgUtilsImpl), '/foo.cls');
     expect(getFrontdoorUrl).toHaveBeenCalledWith('/lightning/setup/foo');
     expect(result).toEqual({
       status: 'ok',
+      stage: PreviewStage.Launch,
+      record,
       frontdoorUrl: 'https://example.salesforce.com/secur/frontdoor.jsp'
     });
   });
@@ -690,6 +692,8 @@ describe('PreviewEngine', () => {
       expect(homePlugin.getMetadataUIURL).toHaveBeenCalledWith(expect.any(OrgUtilsImpl), '');
       expect(result).toEqual({
         status: 'ok',
+        stage: PreviewStage.Launch,
+        record,
         frontdoorUrl: 'https://x.salesforce.com/secur/frontdoor.jsp?retURL=/lightning/page/home'
       });
     });
@@ -715,7 +719,12 @@ describe('PreviewEngine', () => {
 
       const result = await engine.preview({ filePath: undefined });
       expect(getPluginById).toHaveBeenCalledWith('salesforce.home');
-      expect(result).toEqual({ status: 'ok', frontdoorUrl: 'https://x/secur/frontdoor.jsp' });
+      expect(result).toEqual({
+        status: 'ok',
+        stage: PreviewStage.Launch,
+        record,
+        frontdoorUrl: 'https://x/secur/frontdoor.jsp'
+      });
     });
 
     it('defensively returns {status:"no-plugin"} if the home plugin is missing from the registry', async () => {
@@ -783,16 +792,20 @@ describe('PreviewEngine', () => {
     expect(hasValidPreviewOrg).toHaveBeenCalled();
   });
 
-  // --- Split API: provision / deploy / resolveAppUrl (W-23459810) ---
+  // --- Staged pipeline: preview({ stopAt }) provision / deploy stops + resolveAppUrl (W-23459810) ---
 
   const RECORD: PreviewOrgRecord = { orgId: 'org', username: 'u', recordId: 'rec', instanceUrl: 'i' };
 
-  describe('provision', () => {
-    it('runs only the get-or-create step (stopAfter getOrCreateOrg) and returns the record', async () => {
+  describe('preview({ stopAt: PreviewStage.Provision })', () => {
+    it('runs only the get-or-create step (stopAfter getOrCreateOrg) and returns the record, no URL', async () => {
+      const plugin = { metadata: { id: 'p', assignPermsets: false }, getMetadataUIURL: jest.fn() } as any;
+      MockedPluginManager.prototype.findPluginForFile = jest.fn().mockReturnValue(plugin);
       const setupSpy = jest
         .fn()
         .mockResolvedValue({ ok: true, handle: { connection: {} as Connection, record: RECORD } });
       MockedOrchestrator.prototype.setupPreviewOrg = setupSpy;
+      const getFrontdoorUrl = jest.fn();
+      MockedOrgUtilsImpl.prototype.getFrontdoorUrl = getFrontdoorUrl;
 
       const engine = new PreviewEngine({
         storage: createStorage(),
@@ -801,13 +814,18 @@ describe('PreviewEngine', () => {
         ui: createUI()
       });
 
-      const result = await engine.provision();
+      const result = await engine.preview({ filePath: '/foo.cls', stopAt: PreviewStage.Provision });
 
-      expect(setupSpy).toHaveBeenCalledWith(false, undefined, 'getOrCreateOrg');
-      expect(result).toEqual({ status: 'ok', record: RECORD });
+      expect(setupSpy).toHaveBeenCalledWith(false, undefined, PreviewStage.Provision);
+      // Provision stops before any URL mint.
+      expect(getFrontdoorUrl).not.toHaveBeenCalled();
+      expect(plugin.getMetadataUIURL).not.toHaveBeenCalled();
+      expect(result).toEqual({ status: 'ok', stage: PreviewStage.Provision, record: RECORD });
     });
 
     it('surfaces a typed org-setup failure (code/retryable) instead of throwing', async () => {
+      const plugin = { metadata: { id: 'p', assignPermsets: false }, getMetadataUIURL: jest.fn() } as any;
+      MockedPluginManager.prototype.findPluginForFile = jest.fn().mockReturnValue(plugin);
       const typed = new PreviewOrgTemporarilyUnavailableError('busy', { errorCode: 'TEMPORARILY_UNAVAILABLE' });
       MockedOrchestrator.prototype.setupPreviewOrg = jest.fn().mockResolvedValue({ ok: false, error: typed });
 
@@ -818,31 +836,15 @@ describe('PreviewEngine', () => {
         ui: createUI()
       });
 
-      const result = await engine.provision();
+      const result = await engine.preview({ filePath: '/foo.cls', stopAt: PreviewStage.Provision });
       expect(result.status).toBe('failed');
       if (result.status === 'failed') {
         expect(result.retryable).toBe(true);
       }
     });
-
-    it('catches a thrown setup error, surfaces it via UI, and returns a failed result', async () => {
-      MockedOrchestrator.prototype.setupPreviewOrg = jest.fn().mockRejectedValue(new Error('provision blew up'));
-
-      const ui = createUI();
-      const engine = new PreviewEngine({
-        storage: createStorage(),
-        projectFiles: createProjectFiles(),
-        getSourceConnection: async () => ({}) as Connection,
-        ui
-      });
-
-      const result = await engine.provision();
-      expect(result).toEqual({ status: 'failed', reason: 'provision blew up' });
-      expect(ui.showError).toHaveBeenCalledWith('Provision failed: provision blew up');
-    });
   });
 
-  describe('deploy', () => {
+  describe('preview({ stopAt: PreviewStage.Deploy })', () => {
     it('returns {status: "no-plugin"} when no plugin handles the file', async () => {
       MockedPluginManager.prototype.findPluginForFile = jest.fn().mockReturnValue(undefined);
       const engine = new PreviewEngine({
@@ -852,10 +854,12 @@ describe('PreviewEngine', () => {
         ui: createUI()
       });
 
-      expect(await engine.deploy({ filePath: '/x.cls' })).toEqual({ status: 'no-plugin' });
+      expect(await engine.preview({ filePath: '/x.cls', stopAt: PreviewStage.Deploy })).toEqual({
+        status: 'no-plugin'
+      });
     });
 
-    it('runs the full chain honoring the plugin assignPermsets flag, and returns ok with NO url', async () => {
+    it('runs the full chain honoring the plugin assignPermsets flag, and returns ok+record with NO url', async () => {
       const plugin = { metadata: { id: 'p', assignPermsets: true }, getMetadataUIURL: jest.fn() } as any;
       MockedPluginManager.prototype.findPluginForFile = jest.fn().mockReturnValue(plugin);
       const setupSpy = jest
@@ -872,14 +876,14 @@ describe('PreviewEngine', () => {
         ui: createUI()
       });
 
-      const result = await engine.deploy({ filePath: '/foo.app-meta.xml' });
+      const result = await engine.preview({ filePath: '/foo.app-meta.xml', stopAt: PreviewStage.Deploy });
 
-      // Full chain (assignPermsets from the plugin), NO stopAfter.
-      expect(setupSpy).toHaveBeenCalledWith(true);
-      // Deploy must NOT mint a URL — that's resolveAppUrl's job.
+      // Full chain (assignPermsets from the plugin), stopping at the Deploy stage.
+      expect(setupSpy).toHaveBeenCalledWith(true, undefined, PreviewStage.Deploy);
+      // Deploy stop must NOT mint a URL — that's resolveAppUrl's job.
       expect(getFrontdoorUrl).not.toHaveBeenCalled();
       expect(plugin.getMetadataUIURL).not.toHaveBeenCalled();
-      expect(result).toEqual({ status: 'ok' });
+      expect(result).toEqual({ status: 'ok', stage: PreviewStage.Deploy, record: RECORD });
     });
 
     it('carries componentErrors through a deploy failure', async () => {
@@ -897,29 +901,11 @@ describe('PreviewEngine', () => {
         ui: createUI()
       });
 
-      const result = await engine.deploy({ filePath: '/foo.cls' });
+      const result = await engine.preview({ filePath: '/foo.cls', stopAt: PreviewStage.Deploy });
       expect(result.status).toBe('failed');
       if (result.status === 'failed') {
         expect(result.componentErrors).toEqual(['MyClass (ApexClass): boom']);
       }
-    });
-
-    it('catches a thrown setup error, surfaces it via UI, and returns a failed result', async () => {
-      const plugin = { metadata: { id: 'p', assignPermsets: false }, getMetadataUIURL: jest.fn() } as any;
-      MockedPluginManager.prototype.findPluginForFile = jest.fn().mockReturnValue(plugin);
-      MockedOrchestrator.prototype.setupPreviewOrg = jest.fn().mockRejectedValue(new Error('deploy blew up'));
-
-      const ui = createUI();
-      const engine = new PreviewEngine({
-        storage: createStorage(),
-        projectFiles: createProjectFiles(),
-        getSourceConnection: async () => ({}) as Connection,
-        ui
-      });
-
-      const result = await engine.deploy({ filePath: '/foo.cls' });
-      expect(result).toEqual({ status: 'failed', reason: 'deploy blew up' });
-      expect(ui.showError).toHaveBeenCalledWith('Deploy failed: deploy blew up');
     });
   });
 

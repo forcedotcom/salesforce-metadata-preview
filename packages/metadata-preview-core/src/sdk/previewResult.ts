@@ -1,13 +1,43 @@
 import { PreviewOrgRecord } from './previewStorage';
 
 /**
+ * How far the {@link PreviewEngine.preview} pipeline should run before stopping.
+ * The values form an ordered prefix of the pipeline, so a consumer picks the
+ * furthest stage it needs and the engine runs everything up to (and including)
+ * it. This is the single knob that replaces the old separate
+ * `provision()` / `deploy()` / atomic-`preview()` entrypoints, letting a
+ * dependent package drive an individual stage without a distinct method call.
+ *
+ * String-valued (not the default numeric enum) so the wire/log/telemetry value
+ * is a stable, human-readable token that survives serialization across the
+ * package boundary.
+ *
+ *  - `Provision` — stop after get-or-create org; no metadata deploy. The org
+ *    clone (the slow ~15-30 min step) is warmed and the record returned.
+ *  - `Deploy` — provision + deploy the project's metadata (and assign permsets
+ *    when the file's plugin opts in), but do NOT mint a launch URL.
+ *  - `Launch` — the full atomic pipeline: provision + deploy + mint an
+ *    auto-authenticating frontdoor launch URL. This is the default.
+ */
+export enum PreviewStage {
+  Provision = 'provision',
+  Deploy = 'deploy',
+  Launch = 'launch'
+}
+
+/**
  * Discriminated result of {@link PreviewEngine.preview}. The shape lets hosts
  * route programmatically without leaning on `undefined` to disambiguate
  * "no plugin handles this file" from "pipeline failed". User-facing error
  * messages are still surfaced via {@link IUIService} — this type is purely
  * for programmatic routing (HTTP status codes, telemetry buckets, etc.).
  *
- *  - `ok` — pipeline succeeded; `frontdoorUrl` is ready to open.
+ *  - `ok` — pipeline succeeded up to the requested {@link PreviewStage}. `stage`
+ *    echoes how far it ran; the stage-specific artifacts are populated only by
+ *    the stages that produce them: `record` (the provisioned/reused preview org)
+ *    is present from `Provision` onward, and `frontdoorUrl` (the auto-auth launch
+ *    link) is present only for a `Launch` run. A host that stops at `Launch`
+ *    (the default) reads `frontdoorUrl` exactly as before.
  *  - `no-plugin` — no registered plugin matches the file path.
  *  - `failed` — a pipeline step or the plugin's URL resolution failed.
  *    `reason` is a human-readable string for display/logging. `code` and
@@ -50,26 +80,10 @@ export type PreviewFailure = {
   componentErrors?: string[];
 };
 
-export type PreviewResult = { status: 'ok'; frontdoorUrl: string } | { status: 'no-plugin' } | PreviewFailure;
-
-/**
- * Result of {@link PreviewEngine.provision} — get-or-create a preview org for
- * the project WITHOUT deploying. `ok` carries the persisted record (identity +
- * lifecycle flags) so a host can rendezvous on it (both a UI and an agent
- * caller keyed by the same project converge on one org). No connection or token
- * is surfaced — those stay inside the engine.
- */
-export type PreviewProvisionResult = { status: 'ok'; record: PreviewOrgRecord } | PreviewFailure;
-
-/**
- * Result of {@link PreviewEngine.deploy} — provision/reuse the org then deploy
- * the project's metadata (and assign permsets when the file's plugin opts in),
- * WITHOUT minting a launch URL. `ok` has no URL by design: resolving/​minting a
- * launch URL is {@link PreviewEngine.resolveAppUrl}'s job, so a host can deploy
- * and resolve independently (e.g. run a front-end build between provision and
- * deploy). `no-plugin` mirrors `preview()` when no plugin handles the file.
- */
-export type PreviewDeployResult = { status: 'ok' } | { status: 'no-plugin' } | PreviewFailure;
+export type PreviewResult =
+  | { status: 'ok'; stage: PreviewStage; record?: PreviewOrgRecord; frontdoorUrl?: string }
+  | { status: 'no-plugin' }
+  | PreviewFailure;
 
 /**
  * Result of {@link PreviewEngine.resolveAppUrl} — resolve the deployed app's

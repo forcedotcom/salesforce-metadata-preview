@@ -5,6 +5,7 @@
  */
 import {
   LogLevel,
+  PreviewStage,
   type ILogger,
   type IPreviewStorage,
   type IProjectFiles,
@@ -96,14 +97,16 @@ describe('@salesforce/metadata-preview-core public surface', () => {
   });
 
   it('lets a host narrow a PreviewResult discriminated union', () => {
-    const ok: PreviewResult = { status: 'ok', frontdoorUrl: 'https://x' };
+    const ok: PreviewResult = { status: 'ok', stage: PreviewStage.Launch, frontdoorUrl: 'https://x' };
     const noPlugin: PreviewResult = { status: 'no-plugin' };
     const failed: PreviewResult = { status: 'failed', reason: 'pipeline-step-x' };
 
     const route = (r: PreviewResult): string => {
       switch (r.status) {
         case 'ok':
-          return r.frontdoorUrl;
+          // `frontdoorUrl` is present only for a Launch run, so it's optional on
+          // the ok shape; a host coalesces to the stage when it's absent.
+          return r.frontdoorUrl ?? r.stage;
         case 'no-plugin':
           return '404';
         case 'failed':
