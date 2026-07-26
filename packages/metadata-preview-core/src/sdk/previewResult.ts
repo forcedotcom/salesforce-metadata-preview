@@ -32,26 +32,23 @@ import { PreviewOrgRecord } from './previewStorage';
  *    may use it to offer an agent-remediation affordance; it is gated on this
  *    flag, NOT on `detail` presence (lifecycle failures also carry `detail`).
  */
-export type PreviewResult =
-  | { status: 'ok'; frontdoorUrl: string }
-  | { status: 'no-plugin' }
-  | {
-      status: 'failed';
-      reason: string;
-      code?: string;
-      retryable?: boolean;
-      errorCode?: string;
-      detail?: string;
-      fixable?: boolean;
-      /**
-       * Human-readable component-level deploy failures, each formatted as
-       * `"FullName (Type): <message>"`. Present when the failure came from a
-       * metadata deploy step; lets a host surface preview deploy failures with
-       * the same `componentErrors[]` shape as a publish (so a "send to agent"
-       * flow can consume both paths identically).
-       */
-      componentErrors?: string[];
-    };
+export type PreviewFailure = {
+  status: 'failed';
+  reason: string;
+  code?: string;
+  retryable?: boolean;
+  errorCode?: string;
+  detail?: string;
+  fixable?: boolean;
+  /**
+   * Human-readable component-level deploy failures, each formatted as
+   * `"FullName (Type): <message>"`. Present when the failure came from a
+   * metadata deploy step; lets a host surface preview deploy failures with
+   * the same `componentErrors[]` shape as a publish (so a "send to agent"
+   * flow can consume both paths identically).
+   */
+  componentErrors?: string[];
+};
 
 export type PreviewResult = { status: 'ok'; frontdoorUrl: string } | { status: 'no-plugin' } | PreviewFailure;
 
@@ -85,6 +82,4 @@ export type PreviewDeployResult = { status: 'ok' } | { status: 'no-plugin' } | P
  *    `appUrl`; omitted when the preview-org token can't be upgraded to a session.
  */
 export type PreviewAppUrlResult =
-  | { status: 'ok'; appUrl: string; frontdoorUrl?: string }
-  | { status: 'no-plugin' }
-  | PreviewFailure;
+  { status: 'ok'; appUrl: string; frontdoorUrl?: string } | { status: 'no-plugin' } | PreviewFailure;

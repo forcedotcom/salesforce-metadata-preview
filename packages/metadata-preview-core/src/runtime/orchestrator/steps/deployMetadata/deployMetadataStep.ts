@@ -5,36 +5,46 @@ import { DeployMetadataConfig } from '../../contracts/setupStepConfig';
 import { deployMetadata } from './deployMetadata';
 
 /**
- * Aggregate component-level failure messages from an SDR DeployResult into
- * human-readable strings of the form `"FullName (Type): <message>"`.
+ * Aggregate component-level failure messages from a failed deploy response into
+ * human-readable, display-safe strings — one entry per failure, formatted as
+ * `"<FullName> (<Type>) - <message> (line:col)"`. The file path is deliberately
+ * NOT included (it's noise for the surfaced message), and the trailing
+ * `" (line:col)"` is omitted when the failure has no `lineNumber`. Returns `[]`
+ * when there are no usable component failures, so the caller can distinguish an
+ * actionable, agent-fixable deploy failure from a generic one.
  *
- * Prefers SDR's normalized `getFileResponses()` view (REST/SOAP-agnostic; each
- * failure carries `{ fullName, type, state:'Failed', error }`); falls back to
- * the raw `response.details.componentFailures` shape when that accessor is
- * unavailable. Returns `[]` when there are no component-level failures — so a
- * caller can cleanly distinguish "no component detail" from real failures.
+ * Reads the raw `response.details.componentFailures` shape directly (rather than
+ * SDR's normalized `getFileResponses()` view) for two reasons: it preserves the
+ * Metadata API's own failure ordering — which surfaces the ROOT cause before its
+ * cascading downstream errors — and it walks the known shape rather than
+ * stringifying the raw response (which would render `"[object Object]"` or a JS
+ * stack). The API returns `componentFailures` as a SINGLE object (not an array)
+ * when exactly one component fails — the common single-file preview case — so we
+ * normalize to an array first (mirroring SDR's own `ensureArray` pattern) before
+ * mapping, else the primary single-failure case would be missed.
  */
 export function extractComponentErrors(deployResult: DeployResult | undefined): string[] {
   if (!deployResult) return [];
-  try {
-    const fileResponses = typeof deployResult.getFileResponses === 'function' ? deployResult.getFileResponses() : [];
-    const fromFiles = (fileResponses ?? [])
-      .filter(f => f && (f as { error?: string }).error)
-      .map(f => {
-        const r = f as { fullName: string; type: string; error?: string };
-        return `${r.fullName} (${r.type}): ${r.error}`;
-      });
-    if (fromFiles.length > 0) return fromFiles;
-  } catch {
-    // fall through to the raw componentFailures shape
-  }
+  // Append a `(line:col)` suffix when a line number is present (col defaults to
+  // 0), so an agent/user can jump straight to the offending source location;
+  // omitted entirely when there's no line number.
+  const locSuffix = (lineNumber?: number | string, columnNumber?: number | string): string =>
+    lineNumber != null && lineNumber !== '' ? ` (${lineNumber}:${columnNumber ?? 0})` : '';
   const raw = deployResult?.response?.details?.componentFailures;
   const arr = Array.isArray(raw) ? raw : raw ? [raw] : [];
-  return arr.map(
-    c =>
-      `${c.fullName || c.componentType || '?'} (${c.componentType || '?'}): ${
-        c.problem || c.problemType || 'unknown error'
-      }`
+  return (
+    arr
+      // Keep a failure when it's identifiable (name/type) OR carries a message —
+      // it still tells the user/agent which component failed. Skip only a
+      // fully-anonymous entry (no name, type, or message): it would render as
+      // pure `? (?) - unknown error` noise with nothing actionable.
+      .filter(c => c && (c.fullName || c.componentType || c.problem || c.problemType))
+      .map(
+        c =>
+          `${c.fullName || c.componentType || '?'} (${c.componentType || '?'}) - ${
+            c.problem || c.problemType || 'unknown error'
+          }${locSuffix(c.lineNumber, c.columnNumber)}`
+      )
   );
 }
 
@@ -101,20 +111,28 @@ export class DeployMetadataStep extends BaseSetupStep {
       // raw deploy-response object rides along as `error` for diagnostics, but
       // `message` (not the object) becomes the surfaced `reason`.
       log.error('Deployment failed. Preview will not be opened.', { deployResult });
-     
+
       // Extract readable component-level failures instead of letting the raw
       // DeployResult stringify to `[object Object]` downstream (W-22246922).
+      // Keep the raw DeployResult as the carried `error` so downstream diagnostics
+      // retain the full response, but attach the readable `componentErrors[]` onto
+      // it so the engine's toFailedResult can thread them into the host
+      // PreviewResult. Only mark the failure `fixable` when there are actionable
+      // component-level errors (user-code an agent can repair); a generic deploy
+      // failure (timeout/transport, top-level errorMessage only) stays unfixable.
+
       const componentErrors = extractComponentErrors(deployResult);
-      const topLevel = deployResult?.response?.errorMessage;
-      const reason = componentErrors.length > 0 ? componentErrors.join('\n') : topLevel || 'Deployment failed';
-      
-      // // Attach structured + human-readable detail onto a real Error so the
-      // // engine's toFailedResult surfaces `reason` (via error.message) AND carries
-      // // `componentErrors[]` through to the host PreviewResult.
-      // const error = new Error(reason) as Error & { componentErrors?: string[] };
-      // error.componentErrors = componentErrors;
-      const detail = componentErrors.length > 0 ? componentErrors.join('\n') : undefined;
-      return this.createFailureResult('Deployment failed. Preview will not be opened.', deployResult, detail, !!detail);
+      const hasComponentErrors = componentErrors.length > 0;
+      if (hasComponentErrors) {
+        (deployResult as DeployResult & { componentErrors?: string[] }).componentErrors = componentErrors;
+      }
+      const detail = hasComponentErrors ? componentErrors.join('\n') : undefined;
+      return this.createFailureResult(
+        'Deployment failed. Preview will not be opened.',
+        deployResult,
+        detail,
+        hasComponentErrors
+      );
     }
 
     log.info('Deployment successful');
