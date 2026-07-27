@@ -15,4 +15,18 @@ export interface IProjectFiles {
   getSourcePaths(): Promise<{ fsPaths: string[] }>;
   /** Permission-set names (without .permissionset-meta.xml suffix) to assign. */
   listPermissionSets(): Promise<string[]>;
+  /**
+   * Read one project text file (UTF-8) given a path the plugin was already
+   * handed. Lets a plugin make a source-of-truth check against deployed
+   * metadata before an org query — e.g. detecting a UIBundle-backed
+   * CustomApplication from a `<uiBundle>` element in its `app-meta.xml` — WITHOUT
+   * the SDK reaching for `fs` directly (a non-Node host reads from wherever it
+   * sourced the file: a blob store, a mount, an in-memory workspace).
+   *
+   * Optional: a host that can't (or won't) service arbitrary file reads may omit
+   * it. Callers MUST treat both an absent method and a rejection as "couldn't
+   * read" and degrade — never fail the operation on it. Rejects on a
+   * missing/unreadable file (consistent with `getSourcePaths`).
+   */
+  readFile?(path: string): Promise<string>;
 }

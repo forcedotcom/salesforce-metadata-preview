@@ -1,7 +1,7 @@
 import { ILogger } from '../sdk/logger';
 import { IUIService } from '../sdk/uiService';
 import { PreviewContext } from '../sdk/previewContext';
-import { PreviewPlugin } from '../sdk/previewPlugin';
+import { PreviewPlugin, PluginProjectFiles } from '../sdk/previewPlugin';
 import { PreviewResult, PreviewProvisionResult, PreviewDeployResult, PreviewAppUrlResult } from '../sdk/previewResult';
 import { isPreviewOrgError } from '../sdk/previewOrgErrors';
 import { OrgManager } from '../runtime/orgManager/orgManager';
@@ -118,6 +118,13 @@ export class PreviewEngine {
   private readonly pluginManager: PluginManager;
   private readonly orgManager: OrgManager;
   private readonly orchestrator: PreviewOrchestrator;
+  /**
+   * Host file-read capability, narrowed to `readFile` and handed to plugins that
+   * inspect deployed source (e.g. customApp's UIBundle detection). Undefined-safe:
+   * `Pick<IProjectFiles,'readFile'>` where `readFile` itself is optional, so a
+   * host that omits it just makes those plugins degrade.
+   */
+  private readonly projectFiles: PluginProjectFiles;
 
   /**
    * @param ctx - Construction-time context (storage, project files, source
@@ -134,6 +141,10 @@ export class PreviewEngine {
     this.pluginManager = new PluginManager(this.ui, this.logger);
     this.orgManager = new OrgManager(ctx.storage, ctx.getSourceConnection, this.ui, this.logger, ctx.projectId);
     this.orchestrator = new PreviewOrchestrator(this.orgManager, ctx.projectFiles, this.ui, this.logger);
+    // Narrow to just `readFile` for plugins — they can't reach getSourcePaths /
+    // listPermissionSets. `readFile` stays optional, so a host that omits it
+    // makes source-inspecting plugins (customApp UIBundle detection) degrade.
+    this.projectFiles = { readFile: ctx.projectFiles.readFile?.bind(ctx.projectFiles) };
   }
 
   /** Find the plugin that handles a given file path, if any. */
@@ -217,7 +228,7 @@ export class PreviewEngine {
 
       const orgUtils = new OrgUtilsImpl(outcome.handle.connection, this.logger.child(plugin.metadata.id));
       const relativeUrl = await this.ui.withProgress('Grabbing the metadata URL...', () =>
-        plugin.getMetadataUIURL(orgUtils, filePath)
+        plugin.getMetadataUIURL(orgUtils, filePath, this.projectFiles)
       );
       const frontdoorUrl = await this.ui.withProgress('Opening org in browser...', () =>
         orgUtils.getFrontdoorUrl(relativeUrl)
@@ -335,7 +346,7 @@ export class PreviewEngine {
 
       const orgUtils = new OrgUtilsImpl(handle.connection, this.logger.child(plugin.metadata.id));
       const appUrl = await this.ui.withProgress('Grabbing the metadata URL...', () =>
-        plugin.getMetadataUIURL(orgUtils, filePath)
+        plugin.getMetadataUIURL(orgUtils, filePath, this.projectFiles)
       );
 
       // Best-effort auto-auth: a preview org the user has no credentials for is

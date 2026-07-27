@@ -31,7 +31,8 @@ describe('PreviewEngine', () => {
 
   const createProjectFiles = (): IProjectFiles => ({
     getSourcePaths: jest.fn(async () => ({ fsPaths: ['/tmp/project'] })),
-    listPermissionSets: jest.fn(async () => [])
+    listPermissionSets: jest.fn(async () => []),
+    readFile: jest.fn(async () => '<CustomApplication></CustomApplication>')
   });
 
   const createUI = (): IUIService & { reportStage: jest.Mock } => ({
@@ -371,7 +372,15 @@ describe('PreviewEngine', () => {
     expect(setupSpy).toHaveBeenCalledWith(true);
     // The final dynamic stage is emitted before grabbing the metadata URL.
     expect(reportFinal).toHaveBeenCalledTimes(1);
-    expect(plugin.getMetadataUIURL).toHaveBeenCalledWith(expect.any(OrgUtilsImpl), '/foo.cls');
+    // Wiring guard (W-23459810): the engine must thread the host's file-read
+    // capability into the plugin as the 3rd arg, narrowed to just `readFile`.
+    // If this regresses to a 2-arg call, customApp's UIBundle detection silently
+    // gets `undefined` and every UIBundle app falls back to the broken URL.
+    expect(plugin.getMetadataUIURL).toHaveBeenCalledWith(
+      expect.any(OrgUtilsImpl),
+      '/foo.cls',
+      expect.objectContaining({ readFile: expect.any(Function) })
+    );
     expect(getFrontdoorUrl).toHaveBeenCalledWith('/lightning/setup/foo');
     expect(result).toEqual({
       status: 'ok',
@@ -687,7 +696,13 @@ describe('PreviewEngine', () => {
       // The home plugin is selected explicitly — never via glob matching.
       expect(findPluginForFile).not.toHaveBeenCalled();
       // The home plugin ignores its file argument; the engine passes ''.
-      expect(homePlugin.getMetadataUIURL).toHaveBeenCalledWith(expect.any(OrgUtilsImpl), '');
+      // The engine also threads the host readFile capability as the 3rd arg
+      // (narrowed to `readFile`) at every getMetadataUIURL call site (W-23459810).
+      expect(homePlugin.getMetadataUIURL).toHaveBeenCalledWith(
+        expect.any(OrgUtilsImpl),
+        '',
+        expect.objectContaining({ readFile: expect.any(Function) })
+      );
       expect(result).toEqual({
         status: 'ok',
         frontdoorUrl: 'https://x.salesforce.com/secur/frontdoor.jsp?retURL=/lightning/page/home'
@@ -960,6 +975,14 @@ describe('PreviewEngine', () => {
       // create-capable orchestrator (which would clone a fresh org).
       expect(getExisting).toHaveBeenCalled();
       expect(setupSpy).not.toHaveBeenCalled();
+      // Wiring guard: resolveAppUrl (2nd getMetadataUIURL call site) must ALSO
+      // thread the host readFile capability into the plugin, so UIBundle
+      // detection works on the read path, not just the deploy path.
+      expect(plugin.getMetadataUIURL).toHaveBeenCalledWith(
+        expect.any(OrgUtilsImpl),
+        '/foo.app-meta.xml',
+        expect.objectContaining({ readFile: expect.any(Function) })
+      );
       expect(getFrontdoorUrl).toHaveBeenCalledWith('https://org--c.my.salesforce-app.example/app/c__App');
       expect(result).toEqual({
         status: 'ok',

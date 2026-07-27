@@ -1,9 +1,8 @@
 /**
  * Plugin for previewing Salesforce Custom Applications
  */
-import * as fs from 'fs';
 import * as path from 'path';
-import { PluginMetadata, PreviewPlugin, PluginOrgContext, SObjectRecord, escapeSoql } from '../sdk';
+import { PluginMetadata, PreviewPlugin, PluginOrgContext, PluginProjectFiles, SObjectRecord, escapeSoql } from '../sdk';
 
 interface AppDefinitionRecord extends SObjectRecord {
   DurableId: string;
@@ -24,7 +23,11 @@ export class CustomAppMetadata implements PreviewPlugin {
     assignPermsets: true
   };
 
-  async getMetadataUIURL(orgContext: PluginOrgContext, filePath: string): Promise<string> {
+  async getMetadataUIURL(
+    orgContext: PluginOrgContext,
+    filePath: string,
+    projectFiles?: PluginProjectFiles
+  ): Promise<string> {
     const appName = path.basename(filePath, '.app-meta.xml');
     if (!appName) {
       orgContext.logger.error('Failed to extract app name from file path', { filePath });
@@ -40,7 +43,7 @@ export class CustomAppMetadata implements PreviewPlugin {
     // returns a Classic `/home/home.jsp?tsid=…` URL there. Every failure mode
     // falls through to the DurableId path — a working (if suboptimal) preview
     // beats a thrown error.
-    if (this.isUiBundleApp(orgContext, filePath)) {
+    if (await this.isUiBundleApp(orgContext, filePath, projectFiles)) {
       const startUrl = await this.resolveUiBundleStartUrl(orgContext, appName);
       if (startUrl) {
         orgContext.logger.info('Generated UIBundle preview URL from AppMenuItem.StartUrl', { appName, startUrl });
@@ -65,14 +68,32 @@ export class CustomAppMetadata implements PreviewPlugin {
 
   /**
    * True if the CustomApplication at `filePath` is UIBundle-backed — detected by
-   * a `<uiBundle>` element in the app-meta.xml source. Read from disk (the source
-   * of truth for what was deployed) rather than queried, so it works before the
-   * AppMenuItem row is visible and needs no extra SOQL. Any read error is treated
-   * as "not a UIBundle app" (safe: falls back to the generic launcher).
+   * a `<uiBundle>` element in the app-meta.xml source (the source of truth for
+   * what was deployed), so it works before the AppMenuItem row is visible and
+   * needs no extra SOQL. The file is read through the host's `readFile`
+   * capability (never `fs` directly), keeping the plugin host-agnostic.
+   *
+   * Degrades to `false` ("not a UIBundle app") when the host provides no
+   * `readFile` or the read rejects — a working generic launcher beats a thrown
+   * error. (For a UIBundle app this fallback is suboptimal, but the host that
+   * omits `readFile` has opted out of the source-of-truth check.)
    */
-  private isUiBundleApp(orgContext: PluginOrgContext, filePath: string): boolean {
+  private async isUiBundleApp(
+    orgContext: PluginOrgContext,
+    filePath: string,
+    projectFiles?: PluginProjectFiles
+  ): Promise<boolean> {
+    if (!projectFiles?.readFile) {
+      orgContext.logger.debug(
+        'Host provides no readFile — cannot detect UIBundle from source, treating as non-UIBundle',
+        {
+          filePath
+        }
+      );
+      return false;
+    }
     try {
-      const xml = fs.readFileSync(filePath, 'utf-8');
+      const xml = await projectFiles.readFile(filePath);
       return /<uiBundle>[^<]+<\/uiBundle>/.test(xml);
     } catch (err) {
       orgContext.logger.warn('Could not read app-meta.xml to detect UIBundle — treating as non-UIBundle', {

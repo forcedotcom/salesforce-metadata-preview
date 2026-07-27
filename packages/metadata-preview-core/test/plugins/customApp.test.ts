@@ -1,14 +1,16 @@
-import * as fs from 'fs';
 import { CustomAppMetadata } from '../../src/plugins/customApp';
-import { PluginOrgContext } from '../../src/sdk';
+import { PluginOrgContext, PluginProjectFiles } from '../../src/sdk';
 import { createStubLogger } from '../helpers/loggerTestUtils';
-
-jest.mock('fs');
 
 describe('CustomAppMetadata', () => {
   let plugin: CustomAppMetadata;
   let mockOrgUtils: PluginOrgContext;
-  const mockReadFileSync = fs.readFileSync as jest.MockedFunction<typeof fs.readFileSync>;
+  // Host file-read capability handed to the plugin (the `Pick<IProjectFiles,'readFile'>`
+  // 3rd param). Detection reads app-meta.xml through THIS, never `fs` directly.
+  let mockProjectFiles: { readFile: jest.Mock };
+
+  const PLAIN_XML = '<CustomApplication><navType>Standard</navType></CustomApplication>';
+  const UIBUNDLE_XML = '<CustomApplication><uiBundle>c__MyApp</uiBundle></CustomApplication>';
 
   beforeEach(() => {
     plugin = new CustomAppMetadata();
@@ -17,9 +19,8 @@ describe('CustomAppMetadata', () => {
       logger: createStubLogger()
     };
     // Default: the app-meta.xml is a plain (non-UIBundle) Lightning app, so the
-    // existing DurableId-based behavior is exercised unless a test opts into a
-    // UIBundle source below.
-    mockReadFileSync.mockReturnValue('<CustomApplication></CustomApplication>');
+    // DurableId-based behavior is exercised unless a test opts into UIBundle XML.
+    mockProjectFiles = { readFile: jest.fn().mockResolvedValue(PLAIN_XML) };
   });
 
   afterEach(() => {
@@ -53,7 +54,8 @@ describe('CustomAppMetadata', () => {
 
       const url = await plugin.getMetadataUIURL(
         mockOrgUtils,
-        '/force-app/main/default/applications/MyApp.app-meta.xml'
+        '/force-app/main/default/applications/MyApp.app-meta.xml',
+        mockProjectFiles
       );
 
       expect(url).toBe('/lightning/app/06m000000000001AAA');
@@ -73,7 +75,8 @@ describe('CustomAppMetadata', () => {
 
       const url = await plugin.getMetadataUIURL(
         mockOrgUtils,
-        '/force-app/main/default/applications/SalesApp.app-meta.xml'
+        '/force-app/main/default/applications/SalesApp.app-meta.xml',
+        mockProjectFiles
       );
 
       expect(url).toBe('/lightning/app/06m000000000002AAA');
@@ -97,7 +100,11 @@ describe('CustomAppMetadata', () => {
         .mockResolvedValueOnce(undefined)
         .mockResolvedValueOnce({ DurableId: '06m000000000003AAA' });
 
-      await plugin.getMetadataUIURL(mockOrgUtils, '/force-app/main/default/applications/TestApp.app-meta.xml');
+      await plugin.getMetadataUIURL(
+        mockOrgUtils,
+        '/force-app/main/default/applications/TestApp.app-meta.xml',
+        mockProjectFiles
+      );
 
       expect(mockOrgUtils.querySingleRecord).toHaveBeenNthCalledWith(
         1,
@@ -114,7 +121,11 @@ describe('CustomAppMetadata', () => {
     it('should escape single quotes in app name', async () => {
       mockOrgUtils.querySingleRecord = jest.fn().mockResolvedValueOnce({ DurableId: '06m000000000004AAA' });
 
-      await plugin.getMetadataUIURL(mockOrgUtils, "/force-app/main/default/applications/Test'App.app-meta.xml");
+      await plugin.getMetadataUIURL(
+        mockOrgUtils,
+        "/force-app/main/default/applications/Test'App.app-meta.xml",
+        mockProjectFiles
+      );
 
       expect(mockOrgUtils.querySingleRecord).toHaveBeenCalledWith(
         "SELECT DurableId FROM AppDefinition WHERE DeveloperName = 'Test\\'App'",
@@ -127,7 +138,11 @@ describe('CustomAppMetadata', () => {
     it('strips the .app-meta.xml suffix via path.basename (consistent with the other plugins)', async () => {
       mockOrgUtils.querySingleRecord = jest.fn().mockResolvedValueOnce({ DurableId: '06m00000000000WAAY' });
 
-      await plugin.getMetadataUIURL(mockOrgUtils, '/force-app/main/default/applications/MyApp.app-meta.xml');
+      await plugin.getMetadataUIURL(
+        mockOrgUtils,
+        '/force-app/main/default/applications/MyApp.app-meta.xml',
+        mockProjectFiles
+      );
 
       expect(mockOrgUtils.querySingleRecord).toHaveBeenCalledWith(
         "SELECT DurableId FROM AppDefinition WHERE DeveloperName = 'MyApp'",
@@ -138,7 +153,11 @@ describe('CustomAppMetadata', () => {
     it('escapes a backslash in the app name so it cannot break out of the SOQL literal', async () => {
       mockOrgUtils.querySingleRecord = jest.fn().mockResolvedValueOnce({ DurableId: '06m00000000000BAAY' });
 
-      await plugin.getMetadataUIURL(mockOrgUtils, "/force-app/main/default/applications/Bad\\'App.app-meta.xml");
+      await plugin.getMetadataUIURL(
+        mockOrgUtils,
+        "/force-app/main/default/applications/Bad\\'App.app-meta.xml",
+        mockProjectFiles
+      );
 
       expect(mockOrgUtils.querySingleRecord).toHaveBeenCalledWith(
         "SELECT DurableId FROM AppDefinition WHERE DeveloperName = 'Bad\\\\\\'App'",
@@ -149,7 +168,11 @@ describe('CustomAppMetadata', () => {
     it('should use standard API (not tooling) for queries', async () => {
       mockOrgUtils.querySingleRecord = jest.fn().mockResolvedValueOnce({ DurableId: '06m000000000005AAA' });
 
-      await plugin.getMetadataUIURL(mockOrgUtils, '/force-app/main/default/applications/TestApp.app-meta.xml');
+      await plugin.getMetadataUIURL(
+        mockOrgUtils,
+        '/force-app/main/default/applications/TestApp.app-meta.xml',
+        mockProjectFiles
+      );
 
       expect(mockOrgUtils.querySingleRecord).toHaveBeenCalledWith(expect.any(String), { tooling: false });
     });
@@ -158,7 +181,11 @@ describe('CustomAppMetadata', () => {
       mockOrgUtils.querySingleRecord = jest.fn().mockResolvedValue(undefined);
 
       await expect(
-        plugin.getMetadataUIURL(mockOrgUtils, '/force-app/main/default/applications/NonExistent.app-meta.xml')
+        plugin.getMetadataUIURL(
+          mockOrgUtils,
+          '/force-app/main/default/applications/NonExistent.app-meta.xml',
+          mockProjectFiles
+        )
       ).rejects.toThrow("App 'NonExistent' not found in org");
     });
 
@@ -169,9 +196,14 @@ describe('CustomAppMetadata', () => {
       mockOrgUtils.querySingleRecord = jest.fn().mockRejectedValue(new Error('INVALID_SESSION_ID'));
 
       await expect(
-        plugin.getMetadataUIURL(mockOrgUtils, '/force-app/main/default/applications/TestApp.app-meta.xml')
+        plugin.getMetadataUIURL(
+          mockOrgUtils,
+          '/force-app/main/default/applications/TestApp.app-meta.xml',
+          mockProjectFiles
+        )
       ).rejects.toThrow('INVALID_SESSION_ID');
-      // Stops at the first query; does not mask the error by trying the Label query.
+      // Stops at the first AppDefinition query; does not mask the error by trying
+      // the Label query. (Plain app → no AppMenuItem query precedes it.)
       expect(mockOrgUtils.querySingleRecord).toHaveBeenCalledTimes(1);
     });
 
@@ -185,7 +217,11 @@ describe('CustomAppMetadata', () => {
       mockOrgUtils.querySingleRecord = jest.fn().mockResolvedValueOnce(undefined).mockRejectedValueOnce(multiple);
 
       await expect(
-        plugin.getMetadataUIURL(mockOrgUtils, '/force-app/main/default/applications/TestApp.app-meta.xml')
+        plugin.getMetadataUIURL(
+          mockOrgUtils,
+          '/force-app/main/default/applications/TestApp.app-meta.xml',
+          mockProjectFiles
+        )
       ).rejects.toThrow('The query returned more than 1 record');
     });
 
@@ -199,7 +235,8 @@ describe('CustomAppMetadata', () => {
 
       const url = await plugin.getMetadataUIURL(
         mockOrgUtils,
-        '/force-app/main/default/applications/TestApp.app-meta.xml'
+        '/force-app/main/default/applications/TestApp.app-meta.xml',
+        mockProjectFiles
       );
 
       expect(url).toBe('/lightning/app/06m000000000006AAA');
@@ -209,7 +246,7 @@ describe('CustomAppMetadata', () => {
     it('should throw error for invalid file path', async () => {
       mockOrgUtils.querySingleRecord = jest.fn().mockResolvedValue(undefined);
 
-      await expect(plugin.getMetadataUIURL(mockOrgUtils, '/invalid/path.txt')).rejects.toThrow(
+      await expect(plugin.getMetadataUIURL(mockOrgUtils, '/invalid/path.txt', mockProjectFiles)).rejects.toThrow(
         "App 'path.txt' not found in org"
       );
     });
@@ -217,9 +254,9 @@ describe('CustomAppMetadata', () => {
     it('should throw error for file path without extension', async () => {
       mockOrgUtils.querySingleRecord = jest.fn().mockResolvedValue(undefined);
 
-      await expect(plugin.getMetadataUIURL(mockOrgUtils, '/force-app/main/default/applications/MyApp')).rejects.toThrow(
-        "App 'MyApp' not found in org"
-      );
+      await expect(
+        plugin.getMetadataUIURL(mockOrgUtils, '/force-app/main/default/applications/MyApp', mockProjectFiles)
+      ).rejects.toThrow("App 'MyApp' not found in org");
     });
 
     it('should handle file path with multiple directories', async () => {
@@ -227,7 +264,8 @@ describe('CustomAppMetadata', () => {
 
       const url = await plugin.getMetadataUIURL(
         mockOrgUtils,
-        '/force-app/main/default/applications/custom/SalesApp.app-meta.xml'
+        '/force-app/main/default/applications/custom/SalesApp.app-meta.xml',
+        mockProjectFiles
       );
 
       expect(url).toBe('/lightning/app/06m000000000007AAA');
@@ -237,7 +275,11 @@ describe('CustomAppMetadata', () => {
       mockOrgUtils.querySingleRecord = jest.fn().mockResolvedValue({ DurableId: null });
 
       await expect(
-        plugin.getMetadataUIURL(mockOrgUtils, '/force-app/main/default/applications/TestApp.app-meta.xml')
+        plugin.getMetadataUIURL(
+          mockOrgUtils,
+          '/force-app/main/default/applications/TestApp.app-meta.xml',
+          mockProjectFiles
+        )
       ).rejects.toThrow("App 'TestApp' not found in org");
     });
 
@@ -246,10 +288,12 @@ describe('CustomAppMetadata', () => {
 
       const url = await plugin.getMetadataUIURL(
         mockOrgUtils,
-        '/force-app/main/default/applications/QuickApp.app-meta.xml'
+        '/force-app/main/default/applications/QuickApp.app-meta.xml',
+        mockProjectFiles
       );
 
       expect(url).toBe('/lightning/app/06m000000000008AAA');
+      // Plain app: one AppDefinition query, and NO preceding AppMenuItem query.
       expect(mockOrgUtils.querySingleRecord).toHaveBeenCalledTimes(1);
     });
 
@@ -257,38 +301,43 @@ describe('CustomAppMetadata', () => {
       mockOrgUtils.querySingleRecord = jest.fn().mockResolvedValue({});
 
       await expect(
-        plugin.getMetadataUIURL(mockOrgUtils, '/force-app/main/default/applications/TestApp.app-meta.xml')
+        plugin.getMetadataUIURL(
+          mockOrgUtils,
+          '/force-app/main/default/applications/TestApp.app-meta.xml',
+          mockProjectFiles
+        )
       ).rejects.toThrow("App 'TestApp' not found in org");
     });
 
     it('should throw error for empty file path', async () => {
-      await expect(plugin.getMetadataUIURL(mockOrgUtils, '')).rejects.toThrow(
+      await expect(plugin.getMetadataUIURL(mockOrgUtils, '', mockProjectFiles)).rejects.toThrow(
         'Unable to determine app name from file path'
       );
     });
 
     it('should throw error for file path that results in empty name', async () => {
-      await expect(plugin.getMetadataUIURL(mockOrgUtils, '/')).rejects.toThrow(
+      await expect(plugin.getMetadataUIURL(mockOrgUtils, '/', mockProjectFiles)).rejects.toThrow(
         'Unable to determine app name from file path'
       );
     });
   });
 
   describe('getMetadataUIURL — UIBundle apps (W-23272084)', () => {
-    const UIBUNDLE_XML = '<CustomApplication><uiBundle>c__MyApp</uiBundle></CustomApplication>';
-    const PLAIN_XML = '<CustomApplication><navType>Standard</navType></CustomApplication>';
-
     it('returns AppMenuItem.StartUrl verbatim for a UIBundle-backed app (never the DurableId path)', async () => {
-      mockReadFileSync.mockReturnValue(UIBUNDLE_XML);
+      // Detection reads UIBundle XML through the host readFile; StartUrl resolves.
+      mockProjectFiles.readFile.mockResolvedValue(UIBUNDLE_XML);
       const startUrl = 'https://my-org--c.sandbox.my.salesforce-setup.app/app/c__MyApp';
       mockOrgUtils.querySingleRecord = jest.fn().mockResolvedValueOnce({ StartUrl: startUrl });
 
       const url = await plugin.getMetadataUIURL(
         mockOrgUtils,
-        '/force-app/main/default/applications/MyApp.app-meta.xml'
+        '/force-app/main/default/applications/MyApp.app-meta.xml',
+        mockProjectFiles
       );
 
       expect(url).toBe(startUrl);
+      // Detection went through the host readFile, not `fs`.
+      expect(mockProjectFiles.readFile).toHaveBeenCalledWith('/force-app/main/default/applications/MyApp.app-meta.xml');
       // Resolves via AppMenuItem (standard API), keyed on the app dev-name.
       expect(mockOrgUtils.querySingleRecord).toHaveBeenCalledWith(
         "SELECT StartUrl FROM AppMenuItem WHERE Name = 'MyApp' LIMIT 1",
@@ -299,12 +348,16 @@ describe('CustomAppMetadata', () => {
     });
 
     it('does NOT read StartUrl for a plain (non-UIBundle) Lightning app — keeps the DurableId path', async () => {
-      mockReadFileSync.mockReturnValue(PLAIN_XML);
+      // GUARD against a dropped `await` on isUiBundleApp: an un-awaited Promise is
+      // truthy, which would wrongly enter the UIBundle branch and query AppMenuItem.
+      // The `not.toHaveBeenCalledWith(AppMenuItem)` assertion below fails if that regresses.
+      mockProjectFiles.readFile.mockResolvedValue(PLAIN_XML);
       mockOrgUtils.querySingleRecord = jest.fn().mockResolvedValueOnce({ DurableId: '06m000000000009AAA' });
 
       const url = await plugin.getMetadataUIURL(
         mockOrgUtils,
-        '/force-app/main/default/applications/PlainApp.app-meta.xml'
+        '/force-app/main/default/applications/PlainApp.app-meta.xml',
+        mockProjectFiles
       );
 
       expect(url).toBe('/lightning/app/06m000000000009AAA');
@@ -320,7 +373,7 @@ describe('CustomAppMetadata', () => {
     });
 
     it('falls back to /lightning/app/<DurableId> when a UIBundle app has no AppMenuItem row', async () => {
-      mockReadFileSync.mockReturnValue(UIBUNDLE_XML);
+      mockProjectFiles.readFile.mockResolvedValue(UIBUNDLE_XML);
       mockOrgUtils.querySingleRecord = jest
         .fn()
         // AppMenuItem: no row
@@ -330,14 +383,15 @@ describe('CustomAppMetadata', () => {
 
       const url = await plugin.getMetadataUIURL(
         mockOrgUtils,
-        '/force-app/main/default/applications/MyApp.app-meta.xml'
+        '/force-app/main/default/applications/MyApp.app-meta.xml',
+        mockProjectFiles
       );
 
       expect(url).toBe('/lightning/app/06m00000000000AAAA');
     });
 
     it('falls back to /lightning/app/<DurableId> when the AppMenuItem query throws (never propagates)', async () => {
-      mockReadFileSync.mockReturnValue(UIBUNDLE_XML);
+      mockProjectFiles.readFile.mockResolvedValue(UIBUNDLE_XML);
       mockOrgUtils.querySingleRecord = jest
         .fn()
         .mockRejectedValueOnce(new Error('AppMenuItem not queryable yet'))
@@ -345,31 +399,74 @@ describe('CustomAppMetadata', () => {
 
       const url = await plugin.getMetadataUIURL(
         mockOrgUtils,
-        '/force-app/main/default/applications/MyApp.app-meta.xml'
+        '/force-app/main/default/applications/MyApp.app-meta.xml',
+        mockProjectFiles
       );
 
       expect(url).toBe('/lightning/app/06m00000000000BAAA');
     });
 
     it('treats an unreadable app-meta.xml as non-UIBundle (safe fallback, no throw)', async () => {
-      mockReadFileSync.mockImplementation(() => {
-        throw new Error('ENOENT');
-      });
+      // readFile rejects (e.g. a host that streams files and this one is absent) →
+      // degrade to non-UIBundle → DurableId path. Must not throw.
+      mockProjectFiles.readFile.mockRejectedValue(new Error('ENOENT'));
       mockOrgUtils.querySingleRecord = jest.fn().mockResolvedValueOnce({ DurableId: '06m00000000000CAAA' });
 
       const url = await plugin.getMetadataUIURL(
         mockOrgUtils,
-        '/force-app/main/default/applications/MyApp.app-meta.xml'
+        '/force-app/main/default/applications/MyApp.app-meta.xml',
+        mockProjectFiles
       );
 
       expect(url).toBe('/lightning/app/06m00000000000CAAA');
+      // Never issues the AppMenuItem query when detection couldn't read the source.
+      expect(mockOrgUtils.querySingleRecord).not.toHaveBeenCalledWith(
+        expect.stringContaining('AppMenuItem'),
+        expect.anything()
+      );
+    });
+
+    it('degrades to the DurableId path when the host provides NO readFile capability', async () => {
+      // Host that omits readFile (e.g. a no-file-access surface): detection can't
+      // run, so treat as non-UIBundle rather than fail. Pass NO projectFiles.
+      mockOrgUtils.querySingleRecord = jest.fn().mockResolvedValueOnce({ DurableId: '06m00000000000DAAA' });
+
+      const url = await plugin.getMetadataUIURL(
+        mockOrgUtils,
+        '/force-app/main/default/applications/MyApp.app-meta.xml'
+        // no 3rd arg
+      );
+
+      expect(url).toBe('/lightning/app/06m00000000000DAAA');
+      expect(mockOrgUtils.querySingleRecord).not.toHaveBeenCalledWith(
+        expect.stringContaining('AppMenuItem'),
+        expect.anything()
+      );
+    });
+
+    it('degrades to the DurableId path when projectFiles is present but readFile is undefined', async () => {
+      // A Pick<IProjectFiles,'readFile'> whose optional readFile is absent.
+      const noRead: PluginProjectFiles = {};
+      mockOrgUtils.querySingleRecord = jest.fn().mockResolvedValueOnce({ DurableId: '06m00000000000EAAA' });
+
+      const url = await plugin.getMetadataUIURL(
+        mockOrgUtils,
+        '/force-app/main/default/applications/MyApp.app-meta.xml',
+        noRead
+      );
+
+      expect(url).toBe('/lightning/app/06m00000000000EAAA');
     });
 
     it('escapes single quotes in the app name for the AppMenuItem query', async () => {
-      mockReadFileSync.mockReturnValue(UIBUNDLE_XML);
+      mockProjectFiles.readFile.mockResolvedValue(UIBUNDLE_XML);
       mockOrgUtils.querySingleRecord = jest.fn().mockResolvedValueOnce({ StartUrl: 'https://x/app/c__q' });
 
-      await plugin.getMetadataUIURL(mockOrgUtils, "/force-app/main/default/applications/It's.app-meta.xml");
+      await plugin.getMetadataUIURL(
+        mockOrgUtils,
+        "/force-app/main/default/applications/It's.app-meta.xml",
+        mockProjectFiles
+      );
 
       expect(mockOrgUtils.querySingleRecord).toHaveBeenCalledWith(
         "SELECT StartUrl FROM AppMenuItem WHERE Name = 'It\\'s' LIMIT 1",
