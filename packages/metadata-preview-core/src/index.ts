@@ -19,6 +19,7 @@ export type {
 export { LogLevel } from './sdk/logger';
 export type { ILogger } from './sdk/logger';
 export type { IUIService } from './sdk/uiService';
+export type { PreviewHook, HookContext, HookPosition } from './sdk/previewHook';
 
 // Re-exported so hosts and plugin authors can type their `getSourceConnection`
 // callback and plugin SOQL paths without taking a separate transitive

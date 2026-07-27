@@ -18,3 +18,4 @@ export * from './uiService';
 export * from './previewStorage';
 export * from './projectFiles';
 export * from './previewContext';
+export * from './previewHook';

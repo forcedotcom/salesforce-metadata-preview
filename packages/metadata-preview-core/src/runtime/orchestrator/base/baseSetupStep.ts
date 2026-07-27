@@ -84,9 +84,13 @@ export abstract class BaseSetupStep implements SetupStepStrategy {
    */
   private async executeWithRetry(context: SetupContext): Promise<SetupStepResult> {
     const log = this.log(context);
-    const maxRetries = this.config.maxRetries || 0;
-    const baseDelayMs = this.config.retryDelayMs ?? 1000;
-    const maxDelayMs = this.config.maxRetryDelayMs ?? 10000;
+    // Per-step config (from `stepConfigs`) overrides the constructor-set
+    // defaults so a host can tune retries at run time — same mechanism used
+    // for `timeout` in executeWithTimeout.
+    const stepConfig = this.getStepConfig(context);
+    const maxRetries = stepConfig?.maxRetries ?? this.config.maxRetries ?? 0;
+    const baseDelayMs = stepConfig?.retryDelayMs ?? this.config.retryDelayMs ?? 1000;
+    const maxDelayMs = stepConfig?.maxRetryDelayMs ?? this.config.maxRetryDelayMs ?? 10000;
 
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
       if (attempt > 0) {

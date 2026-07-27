@@ -11,6 +11,8 @@ import { GetOrCreateOrgStep } from './steps/getOrCreateOrg';
 import { DeployMetadataStep } from './steps/deployMetadata';
 import { AssignPermissionsStep } from './steps/assignPermissions';
 import { StagePlanner } from './stagePlanner';
+import { HookSetupStep } from './hookSetupStep';
+import { PreviewHook } from '../../sdk/previewHook';
 
 /**
  * Handle returned by `setupPreviewOrg`: the connection to the prepared
@@ -57,7 +59,13 @@ export class PreviewOrchestrator {
   /** This orchestrator's own tagged logger. */
   private readonly logger: ILogger;
 
-  constructor(orgManager: OrgManager, projectFiles: IProjectFiles, uiService: IUIService, logger: ILogger) {
+  constructor(
+    orgManager: OrgManager,
+    projectFiles: IProjectFiles,
+    uiService: IUIService,
+    logger: ILogger,
+    hooks?: PreviewHook[]
+  ) {
     this.orgManager = orgManager;
     this.projectFiles = projectFiles;
     this.uiService = uiService;
@@ -65,12 +73,100 @@ export class PreviewOrchestrator {
     this.logger = logger.child('PreviewOrchestrator');
     this.stepRegistry = new SetupStepRegistry(logger);
     this.registerDefaultSteps();
+    if (hooks && hooks.length > 0) {
+      this.registerHooks(hooks);
+    }
   }
 
   private registerDefaultSteps(): void {
     this.stepRegistry.register(new GetOrCreateOrgStep(this.orgManager));
     this.stepRegistry.register(new DeployMetadataStep());
     this.stepRegistry.register(new AssignPermissionsStep());
+  }
+
+  /**
+   * Splice host-authored hooks into the step registry at their declared
+   * anchor+position. Runs at construction (never per-preview) so the ordering
+   * is stable and inspectable via `getStepRegistry()`.
+   *
+   * Contract:
+   *   - Duplicate hook names throw — same collision protection as duplicate
+   *     step names, discovered at engine construction rather than at first preview.
+   *   - `pre:<step>` hooks run in registration order before the anchor;
+   *     `post:<step>` hooks run in registration order after it.
+   *   - An anchor that isn't registered logs at info and skips the hook.
+   *     Anchor lookup runs once at construction against the steps registered at
+   *     that point; a step added to the registry after the engine is built
+   *     won't retroactively pick up hooks.
+   *   - Multiple hooks anchored to the same phase preserve the caller-supplied
+   *     `hooks` array order.
+   */
+  private registerHooks(hooks: PreviewHook[]): void {
+    // Group by (anchor, position), preserving caller-supplied order within a
+    // group. Wrapping happens later — once we know the anchor step reference —
+    // so `HookSetupStep` can hold a live anchor to gate on its shouldExecute
+    // (pre) or its recorded result (post).
+    const preByAnchor = new Map<string, PreviewHook[]>();
+    const postByAnchor = new Map<string, PreviewHook[]>();
+    const seen = new Set<string>();
+
+    for (const hook of hooks) {
+      if (seen.has(hook.name)) {
+        throw new Error(`Duplicate PreviewHook name: '${hook.name}'`);
+      }
+      seen.add(hook.name);
+      // A pre-hook anchored to `getOrCreateOrg` can never fire: `HookSetupStep`
+      // requires a live connection+record in its shouldExecute gate, and
+      // getOrCreateOrg is the step that populates them. Warn loudly rather than
+      // splicing an unreachable step into the registry — the host has almost
+      // certainly meant `post:getOrCreateOrg`.
+      if (hook.phase.position === 'pre' && hook.phase.step === 'getOrCreateOrg') {
+        this.logger.warn(
+          `PreviewHook '${hook.name}' is registered as pre:getOrCreateOrg but a pre-hook requires an ` +
+            `already-live connection/record — this hook will never fire. Register it as post:getOrCreateOrg instead.`
+        );
+        continue;
+      }
+      const bucket = hook.phase.position === 'pre' ? preByAnchor : postByAnchor;
+      const arr = bucket.get(hook.phase.step) ?? [];
+      arr.push(hook);
+      bucket.set(hook.phase.step, arr);
+    }
+
+    // Rebuild the registry with hooks spliced around their anchor steps. Doing
+    // this at construction (not per-preview) keeps the registry itself the
+    // single source of truth for step ordering — `getStepRegistry()` reflects
+    // the exact execution order, so tests and `stopAfter` behave predictably.
+    const originalSteps = this.stepRegistry.getSteps();
+    this.stepRegistry.clear();
+
+    const remainingPre = new Map(preByAnchor);
+    const remainingPost = new Map(postByAnchor);
+
+    for (const step of originalSteps) {
+      const pre = remainingPre.get(step.name);
+      if (pre) {
+        for (const hook of pre) this.stepRegistry.register(new HookSetupStep(hook, step, 'pre'));
+        remainingPre.delete(step.name);
+      }
+      this.stepRegistry.register(step);
+      const post = remainingPost.get(step.name);
+      if (post) {
+        for (const hook of post) this.stepRegistry.register(new HookSetupStep(hook, step, 'post'));
+        remainingPost.delete(step.name);
+      }
+    }
+
+    // Any anchors that didn't match a registered step: log once and drop the
+    // hook. Don't throw — treat unknown anchors as configuration warnings so a
+    // stale hook registration (e.g. anchored to a step name a host renamed)
+    // doesn't wedge every preview.
+    for (const anchor of remainingPre.keys()) {
+      this.logger.info(`Hook anchor '${anchor}' (pre) is not a registered step; hook(s) will be skipped`);
+    }
+    for (const anchor of remainingPost.keys()) {
+      this.logger.info(`Hook anchor '${anchor}' (post) is not a registered step; hook(s) will be skipped`);
+    }
   }
 
   getStepRegistry(): SetupStepRegistry {
@@ -82,12 +178,14 @@ export class PreviewOrchestrator {
    *
    * @param assignPermsets Whether to assign permission sets.
    * @param stepConfigs Optional per-step configuration.
-
-   * @param stopAfter Optional step name to stop after (inclusive). Lets a caller
-   *   run only a prefix of the chain — e.g. `stopAfter: 'getOrCreateOrg'` to
-   *   provision/reuse an org without deploying. Steps past it are not executed.
-   *   When omitted, the full chain runs (the atomic `preview()` behavior).
-  * @returns `{ ok: true, handle }` on success, or `{ ok: false, error?, reason? }`
+   * @param stopAfter Optional step name; when set the pipeline runs the prefix
+   *   up to and including that step and skips the rest. If the named step is
+   *   itself skipped by its `shouldExecute` (e.g. its precondition already
+   *   holds), the boundary still fires — a `stopAfter: 'getOrCreateOrg'` means
+   *   "definitely nothing past getOrCreateOrg", not "past getOrCreateOrg only
+   *   if it ran". Unknown names throw up-front (typos would otherwise silently
+   *   run the whole chain).
+   * @returns `{ ok: true, handle }` on success, or `{ ok: false, error?, reason? }`
    *   carrying the failing step's captured error (so the engine can surface a
    *   typed `PreviewOrgError`'s classification) and its message as `reason` (a
    *   human-usable fallback when the error is not an `Error` instance).
@@ -114,6 +212,12 @@ export class PreviewOrchestrator {
     };
 
     const steps = this.stepRegistry.getSteps();
+    // Validate stopAfter up-front — a typo would otherwise silently run the
+    // full chain (the loop never sees the name, so no boundary fires).
+    if (stopAfter && !steps.some(s => s.name === stopAfter)) {
+      const registered = steps.map(s => s.name).join(', ');
+      throw new Error(`stopAfter='${stopAfter}' does not match any registered setup step. Registered: [${registered}]`);
+    }
     this.logger.debug(`Executing ${steps.length} setup steps`);
 
     for (const step of steps) {

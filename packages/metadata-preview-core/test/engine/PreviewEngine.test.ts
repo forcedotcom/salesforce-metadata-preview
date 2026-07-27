@@ -69,7 +69,13 @@ describe('PreviewEngine', () => {
       logger,
       undefined
     );
-    expect(MockedOrchestrator).toHaveBeenCalledWith(expect.anything(), expect.anything(), expect.anything(), logger);
+    expect(MockedOrchestrator).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.anything(),
+      expect.anything(),
+      logger,
+      undefined
+    );
   });
 
   it('falls back to a console-backed logger when none is supplied', () => {

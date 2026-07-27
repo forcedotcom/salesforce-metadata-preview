@@ -3,6 +3,7 @@ import type { IPreviewStorage } from './previewStorage';
 import type { IProjectFiles } from './projectFiles';
 import type { ILogger } from './logger';
 import type { IUIService } from './uiService';
+import type { PreviewHook } from './previewHook';
 
 /**
  * Construction-time context the host wires once (or per-request, for stateless
@@ -41,4 +42,15 @@ export interface PreviewContext {
    * Omitting it preserves today's source-org-only behavior (additive, non-breaking).
    */
   projectId?: string;
+  /**
+   * Optional host-authored pipeline hooks that run in the same execution
+   * machinery as built-in steps (retries, timeouts, `stopAfter`, error
+   * propagation). Each hook attaches to a step by name + position — see
+   * {@link PreviewHook} for the ordering contract.
+   *
+   * Use hooks to run metadata-type-specific publish work after
+   * `deployMetadata` (e.g. AiAuthoringBundle publish, Flow activation) without
+   * fork/patching the core lib. Omit for today's atomic pipeline behavior.
+   */
+  hooks?: PreviewHook[];
 }

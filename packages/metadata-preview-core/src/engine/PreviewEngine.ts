@@ -140,7 +140,7 @@ export class PreviewEngine {
     this.ui = ctx.ui ?? noopUIService;
     this.pluginManager = new PluginManager(this.ui, this.logger);
     this.orgManager = new OrgManager(ctx.storage, ctx.getSourceConnection, this.ui, this.logger, ctx.projectId);
-    this.orchestrator = new PreviewOrchestrator(this.orgManager, ctx.projectFiles, this.ui, this.logger);
+    this.orchestrator = new PreviewOrchestrator(this.orgManager, ctx.projectFiles, this.ui, this.logger, ctx.hooks);
     // Narrow to just `readFile` for plugins — they can't reach getSourcePaths /
     // listPermissionSets. `readFile` stays optional, so a host that omits it
     // makes source-inspecting plugins (customApp UIBundle detection) degrade.
