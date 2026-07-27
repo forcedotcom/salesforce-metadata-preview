@@ -166,11 +166,12 @@ describe('DeployMetadataStep', () => {
 
     expect(result.success).toBe(false);
     expect(result.fixable).toBe(true);
-    expect(result.detail).toBe(
-      "Foo__c (CustomObject) - Entity 'Foo__c' not found (14:5)\n" + 'MyClass (ApexClass) - Unexpected token (42:0)'
-    );
+    expect(result.detail).toEqual([
+      "Foo__c (CustomObject) - Entity 'Foo__c' not found (14:5)",
+      'MyClass (ApexClass) - Unexpected token (42:0)'
+    ]);
     // The summary is human-readable — never the raw object stringified.
-    expect(result.detail).not.toContain('[object Object]');
+    expect(result.detail?.join('\n')).not.toContain('[object Object]');
   });
 
   it('omits the (line:col) suffix for a component failure with no lineNumber', async () => {
@@ -195,7 +196,7 @@ describe('DeployMetadataStep', () => {
     const result = await step.execute(createContext());
 
     expect(result.fixable).toBe(true);
-    expect(result.detail).toBe('MyLabels (CustomLabels) - Duplicate label');
+    expect(result.detail).toEqual(['MyLabels (CustomLabels) - Duplicate label']);
   });
 
   it('normalizes a SINGLE (non-array) componentFailures object into a fixable summary', async () => {
@@ -224,7 +225,7 @@ describe('DeployMetadataStep', () => {
 
     expect(result.success).toBe(false);
     expect(result.fixable).toBe(true);
-    expect(result.detail).toBe('MyClass (ApexClass) - Unexpected token (42:3)');
+    expect(result.detail).toEqual(['MyClass (ApexClass) - Unexpected token (42:3)']);
   });
 
   it('defaults columnNumber to 0 when a failure carries a lineNumber but no columnNumber', async () => {
@@ -247,7 +248,7 @@ describe('DeployMetadataStep', () => {
 
     const result = await step.execute(createContext());
 
-    expect(result.detail).toBe('MyClass (ApexClass) - Unexpected token (7:0)');
+    expect(result.detail).toEqual(['MyClass (ApexClass) - Unexpected token (7:0)']);
   });
 
   it('substitutes ? placeholders for missing name/type and "unknown error" for a missing problem, but keeps identifiable entries', async () => {
@@ -270,8 +271,8 @@ describe('DeployMetadataStep', () => {
     const result = await step.execute(createContext());
 
     expect(result.fixable).toBe(true);
-    expect(result.detail).toBe('? (?) - Something broke\nApexClass (ApexClass) - unknown error');
-    expect(result.detail).not.toContain('undefined');
+    expect(result.detail).toEqual(['? (?) - Something broke', 'ApexClass (ApexClass) - unknown error']);
+    expect(result.detail?.join('\n')).not.toContain('undefined');
   });
 
   it('skips a fully-anonymous failure with no file/name/type/problem (pure noise)', async () => {
@@ -313,11 +314,11 @@ describe('DeployMetadataStep', () => {
     const result = await step.execute(createContext());
 
     expect(result.success).toBe(false);
-    expect(result.detail).toBe('Orphan (ApexClass) - unknown error');
+    expect(result.detail).toEqual(['Orphan (ApexClass) - unknown error']);
     expect(result.fixable).toBe(true);
   });
 
-  it('extracts readable component errors from componentFailures and attaches them to the raw DeployResult error (W-22246922)', async () => {
+  it('extracts readable component errors from componentFailures and surfaces them as detail (W-22246922)', async () => {
     const deployResponse = {
       response: {
         success: false,
@@ -342,13 +343,13 @@ describe('DeployMetadataStep', () => {
 
     expect(result.success).toBe(false);
     // The step message stays the generic (gated) sentence; the readable component
-    // message(s) ride along on `componentErrors[]`, NOT "[object Object]".
+    // message(s) ride along on `detail`, NOT "[object Object]".
     expect(result.message).toBe('Deployment failed. Preview will not be opened.');
-    // The raw DeployResult rides along as `error` (full response preserved) with
-    // componentErrors[] attached for the engine to thread into PreviewResult.
-    const err = result.error as typeof deployResponse & { componentErrors?: string[] };
-    expect(err).toBe(deployResponse);
-    expect(err.componentErrors).toEqual(['MyClass (ApexClass) - unexpected token (3:0)']);
+    // The raw DeployResult rides along as `error` (full response preserved); the
+    // readable summary is surfaced as `detail` for the engine to thread into
+    // PreviewResult.
+    expect(result.error).toBe(deployResponse);
+    expect(result.detail).toEqual(['MyClass (ApexClass) - unexpected token (3:0)']);
   });
 
   it('preserves the Metadata API failure order so the root cause is surfaced before its cascading errors', async () => {
@@ -385,8 +386,7 @@ describe('DeployMetadataStep', () => {
 
     const result = await step.execute(createContext());
 
-    const err = result.error as typeof deployResponse & { componentErrors?: string[] };
-    expect(err.componentErrors).toEqual([
+    expect(result.detail).toEqual([
       "Tenant__c.Lease_End_Date__c (CustomField) - Could not resolve standard field's name. (78:13)",
       'Tenant__c-Tenant Layout (Layout) - In field: field - no CustomField named Tenant__c.Lease_End_Date__c found (71:26)'
     ]);
@@ -412,8 +412,7 @@ describe('DeployMetadataStep', () => {
 
     const result = await step.execute(context);
 
-    const err = result.error as typeof deployResponse & { componentErrors?: string[] };
-    expect(err.componentErrors).toEqual(['MyFlow (Flow) - Invalid element']);
+    expect(result.detail).toEqual(['MyFlow (Flow) - Invalid element']);
     expect(result.message).toBe('Deployment failed. Preview will not be opened.');
   });
 

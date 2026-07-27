@@ -226,7 +226,7 @@ describe('PreviewEngine', () => {
 
     const result = (await engine.preview({ filePath: '/foo.cls' })) as Extract<PreviewResult, { status: 'failed' }>;
     expect(result.code).toBe('PREVIEW_ORG_INELIGIBLE');
-    expect(result.detail).toBe('Error: boom\n    at somewhere');
+    expect(result.detail).toEqual(['Error: boom\n    at somewhere']);
   });
 
   it('falls back to the cause message for `detail` when the cause carries no stack', async () => {
@@ -250,7 +250,7 @@ describe('PreviewEngine', () => {
     });
 
     const result = (await engine.preview({ filePath: '/foo.cls' })) as Extract<PreviewResult, { status: 'failed' }>;
-    expect(result.detail).toBe('no-stack cause');
+    expect(result.detail).toEqual(['no-stack cause']);
   });
 
   it('lifts orchestrator detail and fixable into a deploy failure result', async () => {
@@ -264,7 +264,7 @@ describe('PreviewEngine', () => {
       ok: false,
       error: { response: { success: false } },
       reason: 'Deployment failed. Preview will not be opened.',
-      detail: 'MyClass.cls: Unexpected token (42:0)',
+      detail: ['MyClass.cls: Unexpected token (42:0)'],
       fixable: true
     });
 
@@ -276,7 +276,7 @@ describe('PreviewEngine', () => {
     });
 
     const result = (await engine.preview({ filePath: '/foo.cls' })) as Extract<PreviewResult, { status: 'failed' }>;
-    expect(result.detail).toBe('MyClass.cls: Unexpected token (42:0)');
+    expect(result.detail).toEqual(['MyClass.cls: Unexpected token (42:0)']);
     expect(result.fixable).toBe(true);
   });
 
@@ -292,7 +292,7 @@ describe('PreviewEngine', () => {
     MockedOrchestrator.prototype.setupPreviewOrg = jest.fn().mockResolvedValue({
       ok: false,
       reason: 'Org creation failed',
-      detail: 'some lifecycle diagnostic'
+      detail: ['some lifecycle diagnostic']
     });
 
     const engine = new PreviewEngine({
@@ -303,7 +303,7 @@ describe('PreviewEngine', () => {
     });
 
     const result = (await engine.preview({ filePath: '/foo.cls' })) as Extract<PreviewResult, { status: 'failed' }>;
-    expect(result.detail).toBe('some lifecycle diagnostic');
+    expect(result.detail).toEqual(['some lifecycle diagnostic']);
     expect(result.fixable).toBeUndefined();
   });
 
@@ -321,7 +321,7 @@ describe('PreviewEngine', () => {
     MockedOrchestrator.prototype.setupPreviewOrg = jest.fn().mockResolvedValue({
       ok: false,
       error: typed,
-      detail: 'orchestrator detail (should be ignored)',
+      detail: ['orchestrator detail (should be ignored)'],
       fixable: true
     });
 
@@ -333,7 +333,7 @@ describe('PreviewEngine', () => {
     });
 
     const result = (await engine.preview({ filePath: '/foo.cls' })) as Extract<PreviewResult, { status: 'failed' }>;
-    expect(result.detail).toBe('Error: boom\n    at somewhere');
+    expect(result.detail).toEqual(['Error: boom\n    at somewhere']);
     expect(result.fixable).toBe(true);
   });
 
@@ -882,13 +882,18 @@ describe('PreviewEngine', () => {
       expect(result).toEqual({ status: 'ok' });
     });
 
-    it('carries componentErrors through a deploy failure', async () => {
+    it('threads a deploy failure component summary through as detail', async () => {
       const plugin = { metadata: { id: 'p', assignPermsets: false }, getMetadataUIURL: jest.fn() } as any;
       MockedPluginManager.prototype.findPluginForFile = jest.fn().mockReturnValue(plugin);
-      const err = Object.assign(new Error('MyClass (ApexClass): boom'), {
-        componentErrors: ['MyClass (ApexClass): boom']
+      // The deploy step carries the raw DeployResult as `error` and its readable
+      // component-failure summary as `detail` (a per-line chain) + `fixable`.
+      MockedOrchestrator.prototype.setupPreviewOrg = jest.fn().mockResolvedValue({
+        ok: false,
+        error: { response: { success: false } },
+        reason: 'Deployment failed. Preview will not be opened.',
+        detail: ['MyClass (ApexClass): boom'],
+        fixable: true
       });
-      MockedOrchestrator.prototype.setupPreviewOrg = jest.fn().mockResolvedValue({ ok: false, error: err });
 
       const engine = new PreviewEngine({
         storage: createStorage(),
@@ -900,7 +905,8 @@ describe('PreviewEngine', () => {
       const result = await engine.deploy({ filePath: '/foo.cls' });
       expect(result.status).toBe('failed');
       if (result.status === 'failed') {
-        expect(result.componentErrors).toEqual(['MyClass (ApexClass): boom']);
+        expect(result.detail).toEqual(['MyClass (ApexClass): boom']);
+        expect(result.fixable).toBe(true);
       }
     });
 

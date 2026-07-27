@@ -41,8 +41,9 @@ const FALLBACK_TITLE = 'Failed to load Preview.';
  *    reinterpret the engine's failure text).
  *  - `showRetry` is keyed strictly off the `retryable` flag (never message
  *    strings — the server's wording is expected to drift).
- *  - `detail` is passed through untouched; the panel omits the collapsible
- *    stack-trace section when it is undefined.
+ *  - `detail` is the engine's per-line diagnostic chain (`string[]`), joined into
+ *    a single newline-delimited string for display; the panel omits the
+ *    collapsible stack-trace section when it is empty/undefined.
  *  - `showFixWithVibes` is keyed strictly off the `fixable` flag — NOT off
  *    `detail` presence. Preview-org lifecycle failures (expiry, ineligibility)
  *    also carry `detail` (from their typed error's cause) but are not user-code
@@ -53,6 +54,6 @@ export const mapErrorView = (result: Extract<PreviewResult, { status: 'failed' }
   title: (result.code && TITLE_BY_CODE[result.code]) || FALLBACK_TITLE,
   message: result.reason,
   showRetry: result.retryable === true,
-  detail: result.detail,
+  detail: result.detail?.length ? result.detail.join('\n') : undefined,
   showFixWithVibes: result.fixable === true
 });

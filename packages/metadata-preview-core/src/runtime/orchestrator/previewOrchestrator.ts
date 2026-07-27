@@ -45,7 +45,7 @@ export interface PreviewSetupHandle {
  */
 export type PreviewSetupOutcome =
   | { ok: true; handle: PreviewSetupHandle }
-  | { ok: false; error?: unknown; reason?: string; detail?: string; fixable?: boolean };
+  | { ok: false; error?: unknown; reason?: string; detail?: string[]; fixable?: boolean };
 
 export class PreviewOrchestrator {
   private readonly orgManager: OrgManager;

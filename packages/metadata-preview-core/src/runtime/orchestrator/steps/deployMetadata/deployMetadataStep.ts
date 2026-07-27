@@ -115,18 +115,15 @@ export class DeployMetadataStep extends BaseSetupStep {
       // Extract readable component-level failures instead of letting the raw
       // DeployResult stringify to `[object Object]` downstream (W-22246922).
       // Keep the raw DeployResult as the carried `error` so downstream diagnostics
-      // retain the full response, but attach the readable `componentErrors[]` onto
-      // it so the engine's toFailedResult can thread them into the host
-      // PreviewResult. Only mark the failure `fixable` when there are actionable
-      // component-level errors (user-code an agent can repair); a generic deploy
-      // failure (timeout/transport, top-level errorMessage only) stays unfixable.
-
+      // retain the full response, and pass the readable component failures as the
+      // `detail` chain (one entry per failing component) so the engine's
+      // toFailedResult can thread them into the host PreviewResult. Only mark the
+      // failure `fixable` when there are actionable component-level errors
+      // (user-code an agent can repair); a generic deploy failure
+      // (timeout/transport, top-level errorMessage only) stays unfixable.
       const componentErrors = extractComponentErrors(deployResult);
       const hasComponentErrors = componentErrors.length > 0;
-      if (hasComponentErrors) {
-        (deployResult as DeployResult & { componentErrors?: string[] }).componentErrors = componentErrors;
-      }
-      const detail = hasComponentErrors ? componentErrors.join('\n') : undefined;
+      const detail = hasComponentErrors ? componentErrors : undefined;
       return this.createFailureResult(
         'Deployment failed. Preview will not be opened.',
         deployResult,

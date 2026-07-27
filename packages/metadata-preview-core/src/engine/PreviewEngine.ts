@@ -17,14 +17,14 @@ import { OrgUtilsImpl } from '../runtime/utils/orgUtilsImpl';
  * (treat as a generic failure). `fallbackReason` is used when no error object
  * is available (e.g. a step failed without capturing a throwable).
  *
- * `detail` (a diagnostic chain a host can show in a collapsible box) reaches the
- * result two ways, and BOTH branches can set it:
+ * `detail` (a diagnostic chain a host can show in a collapsible box, ONE entry
+ * per line) reaches the result two ways, and BOTH branches can set it:
  *  - the caller-supplied `detail` argument (the orchestrator outcome — e.g. the
- *    deploy step's formatted component-failure summary) is threaded through in
- *    EVERY branch, typed or generic; and
+ *    deploy step's formatted component-failure summary, one entry per failing
+ *    component) is threaded through in EVERY branch, typed or generic; and
  *  - in the typed-error branch ONLY, if that typed error carried an `Error`
- *    `cause`, the cause's `stack` (falling back to its `message`) is lifted and
- *    takes precedence over the argument (`errorDetail ?? detail`).
+ *    `cause`, the cause's `stack` (falling back to its `message`) is lifted as a
+ *    single-entry chain and takes precedence over the argument (`errorDetail ?? detail`).
  * We deliberately do NOT synthesize `detail` from a top-level error's own JS
  * stack (a construction-site stack is developer noise and needlessly widens the
  * surface a hostile server string could ride in on) — so a typed error with no
@@ -48,16 +48,17 @@ import { OrgUtilsImpl } from '../runtime/utils/orgUtilsImpl';
 const toFailedResult = (
   error: unknown,
   fallbackReason = 'Preview failed',
-  detail?: string,
+  detail?: string[],
   fixable?: boolean
 ): Extract<PreviewResult, { status: 'failed' }> => {
   if (isPreviewOrgError(error)) {
     // `cause` is stored as a property on the base class (the ES2022 `Error`
     // `cause` option is unavailable under the es2020 lib target), so it isn't on
     // the `Error` type here — read it through a cast. Only lift a diagnostic
-    // chain when the cause is a real `Error` (its stack, else its message).
+    // chain when the cause is a real `Error` (its stack, else its message),
+    // wrapped as a single-entry chain to match `detail`'s per-line shape.
     const cause = (error as Error & { cause?: unknown }).cause;
-    const errorDetail = cause instanceof Error ? (cause.stack ?? cause.message) : undefined;
+    const errorDetail = cause instanceof Error ? [cause.stack ?? cause.message] : undefined;
     return {
       status: 'failed',
       reason: error.message,
@@ -69,13 +70,7 @@ const toFailedResult = (
     };
   }
   const reason = error instanceof Error ? error.message : fallbackReason;
-  const componentErrors =
-    error && Array.isArray((error as { componentErrors?: unknown }).componentErrors)
-      ? (error as { componentErrors: string[] }).componentErrors
-      : undefined;
-  return componentErrors && componentErrors.length > 0
-    ? { status: 'failed', reason, detail, fixable, componentErrors }
-    : { status: 'failed', reason, detail, fixable };
+  return { status: 'failed', reason, detail, fixable };
 };
 
 /**
@@ -293,8 +288,8 @@ export class PreviewEngine {
         // Thread the failing step's message/detail/fixable through (mirroring
         // runPreview): the deploy step carries the raw DeployResult as `error`
         // (not an Error), so without `outcome.reason` the surfaced reason would
-        // fall back to the generic sentinel. `componentErrors` is read off the
-        // carried error object by toFailedResult.
+        // fall back to the generic sentinel. The component-failure summary rides
+        // through as `outcome.detail` (a per-line chain).
         return toFailedResult(outcome.error, outcome.reason ?? 'deploy-failed', outcome.detail, outcome.fixable);
       }
       return { status: 'ok' };
