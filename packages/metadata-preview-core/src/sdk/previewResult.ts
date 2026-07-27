@@ -19,12 +19,17 @@ import { PreviewOrgRecord } from './previewStorage';
  *    `code`/`retryable` are absent for non-typed failures (a generic step
  *    failure or a non-PreviewOrgError throw); treat that as a generic 5xx.
  *    `errorCode` is the raw server code (e.g. `'TEMPORARILY_UNAVAILABLE'`) when known.
- *    `detail` is an optional diagnostic detail chain. For a typed
- *    {@link PreviewOrgError} it is lifted from the error's `cause` (its `stack`,
- *    falling back to its `message`); for a deploy-stage failure it is the
- *    formatted component-failure summary. Absent for generic errors and typed
- *    errors with no cause. Hosts render it in an optional collapsible section;
- *    it is diagnostic detail, never a raw top-level JS stack, never `"[object Object]"`.
+ *    `detail` is an optional diagnostic detail chain, ONE entry per line. For a
+ *    typed {@link PreviewOrgError} it is the error's `cause` (its `stack`, falling
+ *    back to its `message`) as a single entry; for a deploy-stage failure it is
+ *    the formatted component-failure summary — one entry per failing component,
+ *    each `"FullName (Type) - <message>"`. This is the same per-component shape a
+ *    publish surfaces, so a "send to agent" flow can consume both paths
+ *    identically; a consumer wanting ONLY the deploy component errors gates on
+ *    `fixable === true` (which marks exactly that case). Absent for generic errors
+ *    and typed errors with no cause. Hosts render it in an optional collapsible
+ *    section (joining the entries for display); it is diagnostic detail, never a
+ *    raw top-level JS stack, never `"[object Object]"`.
  *    `fixable`, when `true`, marks the failure as a user-code error an agent can
  *    repair by editing source (deploy component failures) — as opposed to a
  *    preview-org lifecycle failure (expiry, ineligibility, transient
@@ -38,16 +43,8 @@ export type PreviewFailure = {
   code?: string;
   retryable?: boolean;
   errorCode?: string;
-  detail?: string;
+  detail?: string[];
   fixable?: boolean;
-  /**
-   * Human-readable component-level deploy failures, each formatted as
-   * `"FullName (Type): <message>"`. Present when the failure came from a
-   * metadata deploy step; lets a host surface preview deploy failures with
-   * the same `componentErrors[]` shape as a publish (so a "send to agent"
-   * flow can consume both paths identically).
-   */
-  componentErrors?: string[];
 };
 
 export type PreviewResult = { status: 'ok'; frontdoorUrl: string } | { status: 'no-plugin' } | PreviewFailure;

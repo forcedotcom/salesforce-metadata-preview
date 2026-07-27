@@ -64,12 +64,16 @@ describe('mapErrorView', () => {
   });
 
   describe('detail passthrough', () => {
-    it('passes detail through when present', () => {
-      expect(mapErrorView(failed({ detail: 'Error: boom\n    at x' })).detail).toBe('Error: boom\n    at x');
+    it('joins the per-line detail chain into a newline-delimited string when present', () => {
+      expect(mapErrorView(failed({ detail: ['Error: boom', '    at x'] })).detail).toBe('Error: boom\n    at x');
     });
 
     it('leaves detail undefined when absent', () => {
       expect(mapErrorView(failed()).detail).toBeUndefined();
+    });
+
+    it('leaves detail undefined for an empty chain', () => {
+      expect(mapErrorView(failed({ detail: [] })).detail).toBeUndefined();
     });
   });
 
@@ -90,7 +94,7 @@ describe('mapErrorView', () => {
       // A preview-org lifecycle failure (e.g. expiry) surfaces `detail` from its
       // typed error's cause but is not agent-repairable, so the button must not
       // appear. This is the key guard: gate on `fixable`, never on `detail`.
-      const view = mapErrorView(failed({ detail: 'Error: org expired\n    at x' }));
+      const view = mapErrorView(failed({ detail: ['Error: org expired', '    at x'] }));
       expect(view.detail).toBe('Error: org expired\n    at x');
       expect(view.showFixWithVibes).toBe(false);
     });

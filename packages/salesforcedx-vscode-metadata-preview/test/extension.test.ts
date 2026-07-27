@@ -290,7 +290,7 @@ describe('extension', () => {
       previewMock.mockResolvedValue({
         status: 'failed',
         reason: 'Deployment failed. Preview will not be opened.',
-        detail: 'MyClass.cls: Unexpected token (42:0)',
+        detail: ['MyClass.cls: Unexpected token (42:0)'],
         fixable: true
       });
       activate(createContext());

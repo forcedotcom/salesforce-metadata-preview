@@ -13,8 +13,8 @@ const createUiService = (): IUIService => ({
   showError: jest.fn(),
   showWarning: jest.fn(),
   showInfo: jest.fn(),
-  withProgress: jest.fn(
-    async <T>(_title: string, callback: () => Promise<T>): Promise<T> => callback()
+  withProgress: jest.fn(async <T>(_title: string, callback: () => Promise<T>): Promise<T> =>
+    callback()
   ) as unknown as IUIService['withProgress']
 });
 
@@ -189,7 +189,7 @@ describe('PreviewOrchestrator', () => {
       success: false,
       message: 'Deployment failed. Preview will not be opened.',
       error: { response: { success: false } },
-      detail: 'MyClass.cls: Unexpected token (42:0)',
+      detail: ['MyClass.cls: Unexpected token (42:0)'],
       fixable: true
     });
     registry.register(s1);
@@ -197,7 +197,7 @@ describe('PreviewOrchestrator', () => {
     const result = await orchestrator.setupPreviewOrg();
 
     expect(result.ok).toBe(false);
-    expect(result.ok === false && result.detail).toBe('MyClass.cls: Unexpected token (42:0)');
+    expect(result.ok === false && result.detail).toEqual(['MyClass.cls: Unexpected token (42:0)']);
     expect(result.ok === false && result.fixable).toBe(true);
   });
 

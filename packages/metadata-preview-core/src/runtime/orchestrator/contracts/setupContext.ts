@@ -16,11 +16,12 @@ export interface SetupStepResult {
   data?: any;
   /**
    * Optional human-readable diagnostic chain a step can surface alongside its
-   * `message`. Unlike `error` (the raw capture, kept for telemetry/routing) this
-   * is a formatted, display-safe string (e.g. a deploy component-failure
-   * summary) — never a raw JS stack, never `"[object Object]"`.
+   * `message`, ONE entry per line. Unlike `error` (the raw capture, kept for
+   * telemetry/routing) these are formatted, display-safe strings (e.g. a deploy
+   * component-failure summary, one entry per failing component) — never a raw JS
+   * stack, never `"[object Object]"`.
    */
-  detail?: string;
+  detail?: string[];
   /**
    * Signals that the failure is a user-code error an agent can repair by editing
    * source (deploy component failures) — as opposed to a preview-org lifecycle
