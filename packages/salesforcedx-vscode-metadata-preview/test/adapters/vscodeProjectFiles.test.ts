@@ -5,7 +5,8 @@ import { VSCodeProjectFiles } from '../../src/adapters/vscodeProjectFiles';
 
 jest.mock('fs', () => ({
   existsSync: jest.fn(),
-  readdirSync: jest.fn()
+  readdirSync: jest.fn(),
+  promises: { readFile: jest.fn() }
 }));
 
 describe('VSCodeProjectFiles', () => {
@@ -43,5 +44,24 @@ describe('VSCodeProjectFiles', () => {
     const files = new VSCodeProjectFiles();
     const result = await files.listPermissionSets();
     expect(result).toEqual([]);
+  });
+
+  it('readFile returns the file contents (UTF-8)', async () => {
+    (fs.promises.readFile as jest.Mock).mockResolvedValue(
+      '<CustomApplication><uiBundle>c__X</uiBundle></CustomApplication>'
+    );
+    const files = new VSCodeProjectFiles();
+    const result = await files.readFile('/workspace/force-app/main/default/applications/X.app-meta.xml');
+    expect(result).toBe('<CustomApplication><uiBundle>c__X</uiBundle></CustomApplication>');
+    expect(fs.promises.readFile).toHaveBeenCalledWith(
+      '/workspace/force-app/main/default/applications/X.app-meta.xml',
+      'utf-8'
+    );
+  });
+
+  it('readFile propagates a missing-file error (ENOENT)', async () => {
+    (fs.promises.readFile as jest.Mock).mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
+    const files = new VSCodeProjectFiles();
+    await expect(files.readFile('/nope.xml')).rejects.toThrow('ENOENT');
   });
 });

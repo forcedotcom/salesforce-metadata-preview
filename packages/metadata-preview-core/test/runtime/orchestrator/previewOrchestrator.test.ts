@@ -13,8 +13,8 @@ const createUiService = (): IUIService => ({
   showError: jest.fn(),
   showWarning: jest.fn(),
   showInfo: jest.fn(),
-  withProgress: jest.fn(
-    async <T>(_title: string, callback: () => Promise<T>): Promise<T> => callback()
+  withProgress: jest.fn(async <T>(_title: string, callback: () => Promise<T>): Promise<T> =>
+    callback()
   ) as unknown as IUIService['withProgress']
 });
 
@@ -189,7 +189,7 @@ describe('PreviewOrchestrator', () => {
       success: false,
       message: 'Deployment failed. Preview will not be opened.',
       error: { response: { success: false } },
-      detail: 'MyClass.cls: Unexpected token (42:0)',
+      detail: ['MyClass.cls: Unexpected token (42:0)'],
       fixable: true
     });
     registry.register(s1);
@@ -197,7 +197,7 @@ describe('PreviewOrchestrator', () => {
     const result = await orchestrator.setupPreviewOrg();
 
     expect(result.ok).toBe(false);
-    expect(result.ok === false && result.detail).toBe('MyClass.cls: Unexpected token (42:0)');
+    expect(result.ok === false && result.detail).toEqual(['MyClass.cls: Unexpected token (42:0)']);
     expect(result.ok === false && result.fixable).toBe(true);
   });
 
@@ -220,5 +220,68 @@ describe('PreviewOrchestrator', () => {
     // back to the 'org-setup-failed' sentinel (the "reason is always usable"
     // contract holds on every failure branch, not just step-originated ones).
     expect(result.ok === false && result.reason).toBe('Preview setup did not produce a usable org connection');
+  });
+
+  it('stopAfter runs only the prefix through the named step and skips the rest (W-23459810)', async () => {
+    const orchestrator = new PreviewOrchestrator(
+      { storage: createStorage() } as unknown as OrgManager,
+      createProjectFiles(),
+      createUiService(),
+      logger
+    );
+    const registry = orchestrator.getStepRegistry();
+    registry.clear();
+
+    const first = createStep('getOrCreateOrg');
+    first.executeMock.mockImplementation(async context => {
+      context.connection = {} as Connection;
+      context.record = { orgId: 'x', username: 'u', recordId: 'r', instanceUrl: 'i' } as PreviewOrgRecord;
+      return { success: true };
+    });
+    const second = createStep('deployMetadata');
+    registry.register(first);
+    registry.register(second);
+
+    const result = await orchestrator.setupPreviewOrg(false, undefined, 'getOrCreateOrg');
+
+    // Stops after the named step: first ran, second never executed, and the
+    // handle from the prefix is still returned.
+    expect(result.ok).toBe(true);
+    expect(first.executeMock).toHaveBeenCalledTimes(1);
+    expect(second.executeMock).not.toHaveBeenCalled();
+  });
+
+  it('stopAfter honors the boundary even when the named step is SKIPPED (no run-past footgun)', async () => {
+    const orchestrator = new PreviewOrchestrator(
+      { storage: createStorage() } as unknown as OrgManager,
+      createProjectFiles(),
+      createUiService(),
+      logger
+    );
+    const registry = orchestrator.getStepRegistry();
+    registry.clear();
+
+    // getOrCreateOrg is SKIPPED (e.g. its precondition already holds — a reused
+    // org means context.connection is set). The context already carries a usable
+    // connection/record. The boundary must still fire so downstream steps
+    // (deploy/assign) do NOT run past a `stopAfter: 'getOrCreateOrg'`.
+    const first = createStep('getOrCreateOrg');
+    first.shouldExecuteMock.mockReturnValue(false);
+    const second = createStep('deployMetadata');
+    registry.register(first);
+    registry.register(second);
+
+    // Seed context so setupPreviewOrg can still return a handle after the skip.
+    // (shouldExecute=false means the step won't populate it, so a real caller
+    // would have context.connection already; here we assert the break instead.)
+    const result = await orchestrator.setupPreviewOrg(false, undefined, 'getOrCreateOrg');
+
+    expect(first.executeMock).not.toHaveBeenCalled();
+    // The key assertion: deployMetadata NEVER runs past the skipped boundary.
+    expect(second.shouldExecuteMock).not.toHaveBeenCalled();
+    expect(second.executeMock).not.toHaveBeenCalled();
+    // No connection/record was set (step skipped, none seeded) → ok:false, but
+    // that's the "run only the prefix" contract, not a run-past.
+    expect(result.ok).toBe(false);
   });
 });

@@ -26,6 +26,10 @@ export class VSCodeProjectFiles implements IProjectFiles {
       .map(f => f.replace('.permissionset-meta.xml', ''));
   }
 
+  async readFile(filePath: string): Promise<string> {
+    return fs.promises.readFile(filePath, 'utf-8');
+  }
+
   private resolveSourceRoot(): string {
     const folder = vscode.workspace.workspaceFolders?.[0];
     if (!folder) {

@@ -189,11 +189,16 @@ export abstract class BaseSetupStep implements SetupStepStrategy {
 
   /**
    * Helper to create failure result. `detail` carries an optional formatted,
-   * display-safe diagnostic chain (e.g. a deploy component-failure summary) and
-   * `fixable` marks a user-code error an agent can repair; both default to unset
-   * so steps without actionable detail omit them.
+   * display-safe diagnostic chain (e.g. a deploy component-failure summary, one
+   * entry per failing component) and `fixable` marks a user-code error an agent
+   * can repair; both default to unset so steps without actionable detail omit them.
    */
-  protected createFailureResult(message: string, error?: unknown, detail?: string, fixable?: boolean): SetupStepResult {
+  protected createFailureResult(
+    message: string,
+    error?: unknown,
+    detail?: string[],
+    fixable?: boolean
+  ): SetupStepResult {
     return {
       success: false,
       message,

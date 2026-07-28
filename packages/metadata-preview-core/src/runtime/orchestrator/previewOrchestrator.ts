@@ -45,7 +45,7 @@ export interface PreviewSetupHandle {
  */
 export type PreviewSetupOutcome =
   | { ok: true; handle: PreviewSetupHandle }
-  | { ok: false; error?: unknown; reason?: string; detail?: string; fixable?: boolean };
+  | { ok: false; error?: unknown; reason?: string; detail?: string[]; fixable?: boolean };
 
 export class PreviewOrchestrator {
   private readonly orgManager: OrgManager;
@@ -82,13 +82,23 @@ export class PreviewOrchestrator {
    *
    * @param assignPermsets Whether to assign permission sets.
    * @param stepConfigs Optional per-step configuration.
-   * @returns `{ ok: true, handle }` on success, or `{ ok: false, error?, reason? }`
+
+   * @param stopAfter Optional step name to stop after (inclusive). Lets a caller
+   *   run only a prefix of the chain — e.g. `stopAfter: 'getOrCreateOrg'` to
+   *   provision/reuse an org without deploying. Steps past it are not executed.
+   *   When omitted, the full chain runs (the atomic `preview()` behavior).
+  * @returns `{ ok: true, handle }` on success, or `{ ok: false, error?, reason? }`
    *   carrying the failing step's captured error (so the engine can surface a
    *   typed `PreviewOrgError`'s classification) and its message as `reason` (a
    *   human-usable fallback when the error is not an `Error` instance).
+  
    */
-  async setupPreviewOrg(assignPermsets: boolean = false, stepConfigs?: StepConfigMap): Promise<PreviewSetupOutcome> {
-    this.logger.info('Starting preview org setup', { assignPermsets });
+  async setupPreviewOrg(
+    assignPermsets: boolean = false,
+    stepConfigs?: StepConfigMap,
+    stopAfter?: string
+  ): Promise<PreviewSetupOutcome> {
+    this.logger.info('Starting preview org setup', { assignPermsets, stopAfter });
 
     const stagePlanner = new StagePlanner(this.uiService, assignPermsets);
 
@@ -110,6 +120,17 @@ export class PreviewOrchestrator {
       const shouldExecute = await step.shouldExecute(context);
       if (!shouldExecute) {
         this.logger.debug(`Skipping step: ${step.name}`);
+        // Honor `stopAfter` even when the named step is SKIPPED (e.g. its
+        // precondition already holds — a reused org makes getOrCreateOrg skip):
+        // "stop after this step" means "don't run anything past it", regardless
+        // of whether it executed. Checking only after execute() would run the
+        // rest of the chain when the boundary step no-ops. `context` already
+        // carries what a skip implies (e.g. a live connection/record), so the
+        // caller still gets a usable handle below.
+        if (stopAfter && step.name === stopAfter) {
+          this.logger.info(`Stopping after skipped step '${step.name}' as requested`);
+          break;
+        }
         continue;
       }
 
@@ -136,6 +157,11 @@ export class PreviewOrchestrator {
       }
 
       this.logger.info(`Step '${step.name}' completed successfully`);
+
+      if (stopAfter && step.name === stopAfter) {
+        this.logger.info(`Stopping after step '${step.name}' as requested`);
+        break;
+      }
     }
 
     if (!context.connection || !context.record) {

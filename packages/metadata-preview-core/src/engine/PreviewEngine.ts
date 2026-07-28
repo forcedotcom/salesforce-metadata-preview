@@ -1,8 +1,8 @@
 import { ILogger } from '../sdk/logger';
 import { IUIService } from '../sdk/uiService';
 import { PreviewContext } from '../sdk/previewContext';
-import { PreviewPlugin } from '../sdk/previewPlugin';
-import { PreviewResult } from '../sdk/previewResult';
+import { PreviewPlugin, PluginProjectFiles } from '../sdk/previewPlugin';
+import { PreviewResult, PreviewProvisionResult, PreviewDeployResult, PreviewAppUrlResult } from '../sdk/previewResult';
 import { isPreviewOrgError } from '../sdk/previewOrgErrors';
 import { OrgManager } from '../runtime/orgManager/orgManager';
 import { PreviewOrchestrator } from '../runtime/orchestrator/previewOrchestrator';
@@ -17,14 +17,14 @@ import { OrgUtilsImpl } from '../runtime/utils/orgUtilsImpl';
  * (treat as a generic failure). `fallbackReason` is used when no error object
  * is available (e.g. a step failed without capturing a throwable).
  *
- * `detail` (a diagnostic chain a host can show in a collapsible box) reaches the
- * result two ways, and BOTH branches can set it:
+ * `detail` (a diagnostic chain a host can show in a collapsible box, ONE entry
+ * per line) reaches the result two ways, and BOTH branches can set it:
  *  - the caller-supplied `detail` argument (the orchestrator outcome — e.g. the
- *    deploy step's formatted component-failure summary) is threaded through in
- *    EVERY branch, typed or generic; and
+ *    deploy step's formatted component-failure summary, one entry per failing
+ *    component) is threaded through in EVERY branch, typed or generic; and
  *  - in the typed-error branch ONLY, if that typed error carried an `Error`
- *    `cause`, the cause's `stack` (falling back to its `message`) is lifted and
- *    takes precedence over the argument (`errorDetail ?? detail`).
+ *    `cause`, the cause's `stack` (falling back to its `message`) is lifted as a
+ *    single-entry chain and takes precedence over the argument (`errorDetail ?? detail`).
  * We deliberately do NOT synthesize `detail` from a top-level error's own JS
  * stack (a construction-site stack is developer noise and needlessly widens the
  * surface a hostile server string could ride in on) — so a typed error with no
@@ -48,16 +48,17 @@ import { OrgUtilsImpl } from '../runtime/utils/orgUtilsImpl';
 const toFailedResult = (
   error: unknown,
   fallbackReason = 'Preview failed',
-  detail?: string,
+  detail?: string[],
   fixable?: boolean
 ): Extract<PreviewResult, { status: 'failed' }> => {
   if (isPreviewOrgError(error)) {
     // `cause` is stored as a property on the base class (the ES2022 `Error`
     // `cause` option is unavailable under the es2020 lib target), so it isn't on
     // the `Error` type here — read it through a cast. Only lift a diagnostic
-    // chain when the cause is a real `Error` (its stack, else its message).
+    // chain when the cause is a real `Error` (its stack, else its message),
+    // wrapped as a single-entry chain to match `detail`'s per-line shape.
     const cause = (error as Error & { cause?: unknown }).cause;
-    const errorDetail = cause instanceof Error ? (cause.stack ?? cause.message) : undefined;
+    const errorDetail = cause instanceof Error ? [cause.stack ?? cause.message] : undefined;
     return {
       status: 'failed',
       reason: error.message,
@@ -117,6 +118,13 @@ export class PreviewEngine {
   private readonly pluginManager: PluginManager;
   private readonly orgManager: OrgManager;
   private readonly orchestrator: PreviewOrchestrator;
+  /**
+   * Host file-read capability, narrowed to `readFile` and handed to plugins that
+   * inspect deployed source (e.g. customApp's UIBundle detection). Undefined-safe:
+   * `Pick<IProjectFiles,'readFile'>` where `readFile` itself is optional, so a
+   * host that omits it just makes those plugins degrade.
+   */
+  private readonly projectFiles: PluginProjectFiles;
 
   /**
    * @param ctx - Construction-time context (storage, project files, source
@@ -133,6 +141,10 @@ export class PreviewEngine {
     this.pluginManager = new PluginManager(this.ui, this.logger);
     this.orgManager = new OrgManager(ctx.storage, ctx.getSourceConnection, this.ui, this.logger, ctx.projectId);
     this.orchestrator = new PreviewOrchestrator(this.orgManager, ctx.projectFiles, this.ui, this.logger);
+    // Narrow to just `readFile` for plugins — they can't reach getSourcePaths /
+    // listPermissionSets. `readFile` stays optional, so a host that omits it
+    // makes source-inspecting plugins (customApp UIBundle detection) degrade.
+    this.projectFiles = { readFile: ctx.projectFiles.readFile?.bind(ctx.projectFiles) };
   }
 
   /** Find the plugin that handles a given file path, if any. */
@@ -216,7 +228,7 @@ export class PreviewEngine {
 
       const orgUtils = new OrgUtilsImpl(outcome.handle.connection, this.logger.child(plugin.metadata.id));
       const relativeUrl = await this.ui.withProgress('Grabbing the metadata URL...', () =>
-        plugin.getMetadataUIURL(orgUtils, filePath)
+        plugin.getMetadataUIURL(orgUtils, filePath, this.projectFiles)
       );
       const frontdoorUrl = await this.ui.withProgress('Opening org in browser...', () =>
         orgUtils.getFrontdoorUrl(relativeUrl)
@@ -229,6 +241,132 @@ export class PreviewEngine {
       this.logger.error('Preview pipeline threw', error);
       const result = toFailedResult(error);
       this.surfaceFailure(result);
+      return result;
+    }
+  }
+
+  /**
+   * Provision (or reuse) a preview org for the project WITHOUT deploying.
+   *
+   * Runs only the get-or-create step of the pipeline, so a host can get the
+   * ~15-30 min org clone out of the way early (e.g. at project creation) and let
+   * two independent callers — a UI and an agent, keyed by the same project —
+   * rendezvous on ONE org. Returns the persisted {@link PreviewOrgRecord} (identity
+   * + lifecycle flags); no connection or token is surfaced.
+   *
+   * Note the org clone, not its token, is what this warms: preview JWTs are
+   * short-lived and re-minted on the next reuse, so a later `deploy`/`resolveAppUrl`
+   * still re-fetches a fresh token from the org's `PreviewOrgInfo` record.
+   */
+  async provision(): Promise<PreviewProvisionResult> {
+    try {
+      const outcome = await this.orchestrator.setupPreviewOrg(false, undefined, 'getOrCreateOrg');
+      if (!outcome.ok) {
+        return toFailedResult(outcome.error, 'org-setup-failed');
+      }
+      return { status: 'ok', record: outcome.handle.record };
+    } catch (error) {
+      const result = toFailedResult(error);
+      this.ui.showError(`Provision failed: ${result.reason}`);
+      return result;
+    }
+  }
+
+  /**
+   * Provision/reuse the preview org and deploy the project's metadata to it
+   * (assigning permsets when the file's plugin opts in), WITHOUT minting a launch
+   * URL. This is the atomic `preview()` pipeline minus the final URL mint — use
+   * {@link resolveAppUrl} afterward to get a launch URL. Splitting the two lets a
+   * host insert work between provisioning and deploy (e.g. a front-end build) and
+   * lets a UI and an agent drive deploys against the same shared org.
+   *
+   * Deploy is idempotent on the record's `isDeploymentDone` flag (reset via
+   * {@link markDirty}), matching `preview()` — an unchanged re-deploy short-circuits.
+   */
+  async deploy({ filePath }: { filePath: string }): Promise<PreviewDeployResult> {
+    const plugin = this.findPlugin(filePath);
+    if (!plugin) {
+      this.ui.showError('No preview plugin handles this file');
+      return { status: 'no-plugin' };
+    }
+
+    try {
+      // Full chain (get-or-create → deploy → assign) but NO URL mint. Mirrors
+      // preview()'s assignPermsets decision so a standalone deploy can't diverge
+      // from the atomic path's org-preparation behavior.
+      const outcome = await this.orchestrator.setupPreviewOrg(plugin.metadata.assignPermsets ?? false);
+      if (!outcome.ok) {
+        // Thread the failing step's message/detail/fixable through (mirroring
+        // runPreview): the deploy step carries the raw DeployResult as `error`
+        // (not an Error), so without `outcome.reason` the surfaced reason would
+        // fall back to the generic sentinel. The component-failure summary rides
+        // through as `outcome.detail` (a per-line chain).
+        return toFailedResult(outcome.error, outcome.reason ?? 'deploy-failed', outcome.detail, outcome.fixable);
+      }
+      return { status: 'ok' };
+    } catch (error) {
+      const result = toFailedResult(error);
+      this.ui.showError(`Deploy failed: ${result.reason}`);
+      return result;
+    }
+  }
+
+  /**
+   * Resolve the deployed app's launch URL(s) for an EXISTING preview org at read
+   * time, WITHOUT deploying. Reuses (NEVER creates — a missing org is a failure,
+   * not a silent 15-30 min reprovision) the project's org, asks the file's plugin
+   * for the stable launch URL live from that org, and best-effort mints a fresh
+   * auto-authenticating frontdoor link into it.
+   *
+   *  - `{ status: 'ok', appUrl, frontdoorUrl? }` — `appUrl` is the stable URL;
+   *    `frontdoorUrl` is present only when the session mint succeeded.
+   *  - `{ status: 'no-plugin' }` — no plugin handles the file.
+   *  - `{ status: 'failed', ... }` — no reusable org (nothing deployed to
+   *    resolve), or the URL couldn't be resolved from the org.
+   */
+  async resolveAppUrl({ filePath }: { filePath: string }): Promise<PreviewAppUrlResult> {
+    const plugin = this.findPlugin(filePath);
+    if (!plugin) {
+      this.ui.showError('No preview plugin handles this file');
+      return { status: 'no-plugin' };
+    }
+
+    try {
+      // Reuse ONLY. Going through the orchestrator's getOrCreateOrg step would
+      // fall through to createOrg() when no live record exists, silently kicking
+      // off an org clone just to read a URL. `getExistingPreviewOrg` runs only
+      // the reuse loop and returns undefined when nothing is reusable — which we
+      // surface as a failure (there is nothing deployed to resolve).
+      const handle = await this.orgManager.getExistingPreviewOrg();
+      if (!handle) {
+        const reason = 'No existing preview org to resolve a URL from; deploy first';
+        this.ui.showError(reason);
+        return { status: 'failed', reason };
+      }
+
+      const orgUtils = new OrgUtilsImpl(handle.connection, this.logger.child(plugin.metadata.id));
+      const appUrl = await this.ui.withProgress('Grabbing the metadata URL...', () =>
+        plugin.getMetadataUIURL(orgUtils, filePath, this.projectFiles)
+      );
+
+      // Best-effort auto-auth: a preview org the user has no credentials for is
+      // unusable without it, but a host can still open `appUrl` and authenticate
+      // normally, so a mint failure must NOT fail the whole resolve.
+      let frontdoorUrl: string | undefined;
+      try {
+        frontdoorUrl = await this.ui.withProgress('Minting an auto-auth link...', () =>
+          orgUtils.getFrontdoorUrl(appUrl)
+        );
+      } catch (mintError) {
+        this.logger.info('Frontdoor mint unavailable; returning stable appUrl without auto-auth', {
+          reason: mintError instanceof Error ? mintError.message : String(mintError)
+        });
+      }
+
+      return { status: 'ok', appUrl, frontdoorUrl };
+    } catch (error) {
+      const result = toFailedResult(error);
+      this.ui.showError(`Resolve app URL failed: ${result.reason}`);
       return result;
     }
   }

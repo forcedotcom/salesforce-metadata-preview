@@ -65,16 +65,22 @@ export class OrgManager {
   }
 
   /**
-   * Get the current preview org for the source org, or create one if none
-   * exists / the existing one is expired or has an invalid token.
+   * Reuse an existing, live preview org for the current source org + project, or
+   * return `undefined` when none is reusable. This is the reuse half of
+   * {@link getOrCreatePreviewOrg} — it NEVER creates. A read-only caller (e.g.
+   * `resolveAppUrl`) uses it directly so a missing org fails fast instead of
+   * silently kicking off a 15-30 min org clone.
    *
-   * @param onResolved Optional callback fired the moment the create-vs-reuse
-   *   decision is made — on the reuse path with the resolved record, and on the
-   *   create path BEFORE the heavy create/poll work with `record: undefined`
-   *   (a brand-new org). It lets the caller compute the dynamic stage plan (M)
-   *   and emit the org progress stage with the correct total on both paths.
+   * Runs the authoritative liveness check per candidate (`fetchFreshCredentials`
+   * + `isTokenLive`), dropping any stale record it finds. A typed error other
+   * than {@link PreviewOrgExpiredError} (e.g. TEMPORARILY_UNAVAILABLE) bubbles up
+   * for the caller to decide — it must not be swallowed as "no reusable org".
+   *
+   * @param onResolved Optional callback fired on the reuse path with the resolved
+   *   record, so a caller can compute the dynamic stage plan (M) and emit the
+   *   "Reusing..." org stage.
    */
-  async getOrCreatePreviewOrg(
+  async getExistingPreviewOrg(
     onResolved?: (resolution: { isReuse: boolean; record?: PreviewOrgRecord }) => void
   ): Promise<PreviewOrgHandle | undefined> {
     const sourceConnection = await this.getSourceConnection();
@@ -106,8 +112,8 @@ export class OrgManager {
         // server-side refresh job re-mints the token into the PreviewOrgInfo
         // record, but if `retrieve()` ever hands back an expired token,
         // `buildConnection` (a JWT identity call rejects it) or the `refreshAuth`
-        // probe will reject it. Either way, treat it as expired and recreate
-        // rather than surfacing a raw auth error.
+        // probe will reject it. Either way, treat it as expired (drop the stale
+        // record) rather than surfacing a raw auth error.
         let connection: Connection;
         try {
           connection = await buildConnection(credentials);
@@ -118,7 +124,7 @@ export class OrgManager {
           if (buildError instanceof PreviewOrgExpiredError) {
             throw buildError;
           }
-          this.logger.info('Preview-org token could not authenticate; recreating', {
+          this.logger.info('Preview-org token could not authenticate; dropping stale record', {
             username: record.username,
             // Library error messages are out of our control; scrub any embedded token.
             reason: scrubSecrets(buildError instanceof Error ? buildError.message : String(buildError))
@@ -135,8 +141,8 @@ export class OrgManager {
       } catch (error) {
         if (error instanceof PreviewOrgExpiredError) {
           // Drop the stale record so later passes don't keep finding it, then
-          // fall through to the next candidate / create path. A delete failure
-          // shouldn't block recreating a working org, so it's tolerated.
+          // try the next candidate. A delete failure shouldn't block reuse of a
+          // later working candidate, so it's tolerated.
           this.logger.info('Preview org no longer available; deleting stale record', {
             username: record.username
           });
@@ -149,9 +155,40 @@ export class OrgManager {
           continue;
         }
         // TEMPORARILY_UNAVAILABLE (and any other typed error) bubbles up for the
-        // step-retry layer to decide — it must not trigger a recreate here.
+        // caller to decide — it must not be swallowed as "no reusable org".
         throw error;
       }
+    }
+
+    // No reusable candidate. This method never creates — the caller decides
+    // whether to create (getOrCreatePreviewOrg) or fail (a read-only resolve).
+    return undefined;
+  }
+
+  /**
+   * Get the current preview org for the source org, or create one if none
+   * exists / the existing one is expired or has an invalid token.
+   *
+   * @param onResolved Optional callback fired the moment the create-vs-reuse
+   *   decision is made — on the reuse path with the resolved record, and on the
+   *   create path BEFORE the heavy create/poll work with `record: undefined`
+   *   (a brand-new org). It lets the caller compute the dynamic stage plan (M)
+   *   and emit the org progress stage with the correct total on both paths.
+   */
+  async getOrCreatePreviewOrg(
+    onResolved?: (resolution: { isReuse: boolean; record?: PreviewOrgRecord }) => void
+  ): Promise<PreviewOrgHandle | undefined> {
+    const reused = await this.getExistingPreviewOrg(onResolved);
+    if (reused) {
+      return reused;
+    }
+
+    const sourceConnection = await this.getSourceConnection();
+    const sourceOrgId = sourceConnection.getAuthInfoFields().orgId;
+    // getExistingPreviewOrg already logged + returned undefined for a missing
+    // sourceOrgId; guard here too so we never create an org we can't key.
+    if (!sourceOrgId) {
+      return undefined;
     }
 
     this.logger.info('Creating a new preview org');

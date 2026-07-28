@@ -2,10 +2,14 @@
  * Plugin for previewing Salesforce Custom Applications
  */
 import * as path from 'path';
-import { PluginMetadata, PreviewPlugin, PluginOrgContext, SObjectRecord, escapeSoql } from '../sdk';
+import { PluginMetadata, PreviewPlugin, PluginOrgContext, PluginProjectFiles, SObjectRecord, escapeSoql } from '../sdk';
 
 interface AppDefinitionRecord extends SObjectRecord {
   DurableId: string;
+}
+
+interface AppMenuItemRecord extends SObjectRecord {
+  StartUrl?: string;
 }
 
 export class CustomAppMetadata implements PreviewPlugin {
@@ -19,11 +23,36 @@ export class CustomAppMetadata implements PreviewPlugin {
     assignPermsets: true
   };
 
-  async getMetadataUIURL(orgContext: PluginOrgContext, filePath: string): Promise<string> {
+  async getMetadataUIURL(
+    orgContext: PluginOrgContext,
+    filePath: string,
+    projectFiles?: PluginProjectFiles
+  ): Promise<string> {
     const appName = path.basename(filePath, '.app-meta.xml');
     if (!appName) {
       orgContext.logger.error('Failed to extract app name from file path', { filePath });
       throw new Error('Unable to determine app name from file path');
+    }
+
+    // W-23272084: a UIBundle-backed CustomApplication (an LWR/React app) launches
+    // via `AppMenuItem.StartUrl` — the fully-resolved cross-host `/app/c__<name>`
+    // salesforce.app URL core computes. The generic `/lightning/app/<DurableId>`
+    // path below lands a UIBundle app at Lightning HOME, and on `*.wb.crm.dev`
+    // preview-org hosts it 404s on the plain `my.salesforce.com` host entirely.
+    // For a plain (tab-based) Lightning app we must NOT read StartUrl: core
+    // returns a Classic `/home/home.jsp?tsid=…` URL there. Every failure mode
+    // falls through to the DurableId path — a working (if suboptimal) preview
+    // beats a thrown error.
+    if (await this.isUiBundleApp(orgContext, filePath, projectFiles)) {
+      const startUrl = await this.resolveUiBundleStartUrl(orgContext, appName);
+      if (startUrl) {
+        orgContext.logger.info('Generated UIBundle preview URL from AppMenuItem.StartUrl', { appName, startUrl });
+        return startUrl;
+      }
+      orgContext.logger.warn(
+        'UIBundle app but no AppMenuItem.StartUrl resolved — falling back to /lightning/app/<DurableId>',
+        { appName }
+      );
     }
 
     const durableId = await this.getAppDefinitionDurableId(orgContext, appName);
@@ -35,6 +64,68 @@ export class CustomAppMetadata implements PreviewPlugin {
     const previewUrl = `/lightning/app/${durableId}`;
     orgContext.logger.info('Generated preview URL', { appName, previewUrl });
     return previewUrl;
+  }
+
+  /**
+   * True if the CustomApplication at `filePath` is UIBundle-backed — detected by
+   * a `<uiBundle>` element in the app-meta.xml source (the source of truth for
+   * what was deployed), so it works before the AppMenuItem row is visible and
+   * needs no extra SOQL. The file is read through the host's `readFile`
+   * capability (never `fs` directly), keeping the plugin host-agnostic.
+   *
+   * Degrades to `false` ("not a UIBundle app") when the host provides no
+   * `readFile` or the read rejects — a working generic launcher beats a thrown
+   * error. (For a UIBundle app this fallback is suboptimal, but the host that
+   * omits `readFile` has opted out of the source-of-truth check.)
+   */
+  private async isUiBundleApp(
+    orgContext: PluginOrgContext,
+    filePath: string,
+    projectFiles?: PluginProjectFiles
+  ): Promise<boolean> {
+    if (!projectFiles?.readFile) {
+      orgContext.logger.debug(
+        'Host provides no readFile — cannot detect UIBundle from source, treating as non-UIBundle',
+        {
+          filePath
+        }
+      );
+      return false;
+    }
+    try {
+      const xml = await projectFiles.readFile(filePath);
+      return /<uiBundle>[^<]+<\/uiBundle>/.test(xml);
+    } catch (err) {
+      orgContext.logger.warn('Could not read app-meta.xml to detect UIBundle — treating as non-UIBundle', {
+        filePath,
+        error: err instanceof Error ? err.message : String(err)
+      });
+      return false;
+    }
+  }
+
+  /**
+   * Resolve a UIBundle app's launch URL via `SELECT StartUrl FROM AppMenuItem`.
+   * Core computes the fully-resolved cross-host `/app/c__<name>` URL; return it
+   * verbatim (constructing it host-side is brittle and breaks on non
+   * salesforce.com hosts like `*.wb.crm.dev`). Returns undefined on no row / no
+   * StartUrl / query error so the caller can fall back.
+   */
+  private async resolveUiBundleStartUrl(orgContext: PluginOrgContext, appName: string): Promise<string | undefined> {
+    try {
+      const escapedAppName = escapeSoql(appName);
+      const result = await orgContext.querySingleRecord<AppMenuItemRecord>(
+        `SELECT StartUrl FROM AppMenuItem WHERE Name = '${escapedAppName}' LIMIT 1`,
+        { tooling: false }
+      );
+      return result?.StartUrl || undefined;
+    } catch (err) {
+      orgContext.logger.warn('AppMenuItem.StartUrl query failed — falling back', {
+        appName,
+        error: err instanceof Error ? err.message : String(err)
+      });
+      return undefined;
+    }
   }
 
   private async getAppDefinitionDurableId(orgContext: PluginOrgContext, appName: string): Promise<string | undefined> {
