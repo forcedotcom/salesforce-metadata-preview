@@ -17,8 +17,8 @@ describe('OrgManager', () => {
     showError: jest.fn(),
     showWarning: jest.fn(),
     showInfo: jest.fn(),
-    withProgress: jest.fn(
-      async <T>(_title: string, cb: () => Promise<T>): Promise<T> => cb()
+    withProgress: jest.fn(async <T>(_title: string, cb: () => Promise<T>): Promise<T> =>
+      cb()
     ) as unknown as IUIService['withProgress']
   });
 
@@ -383,6 +383,25 @@ describe('OrgManager', () => {
 
     await expect(manager.getOrCreatePreviewOrg()).rejects.toThrow(/temporarily unavailable/i);
     expect(mockedCreateOrg).not.toHaveBeenCalled();
+    expect(storage.deleteMock).not.toHaveBeenCalled();
+  });
+
+  it('getExistingPreviewOrg itself rethrows TEMPORARILY_UNAVAILABLE rather than returning undefined', async () => {
+    // Pins the contract directly on getExistingPreviewOrg (not just through
+    // getOrCreatePreviewOrg): a future refactor that swallows this error and
+    // returns `{ handle: undefined }` would silently let the caller recreate
+    // the org even though the server said "wait" — this test fails loudly if
+    // that ever happens, independent of getOrCreatePreviewOrg's own behavior.
+    const record = baseRecord();
+    const storage = createStorage([record]);
+    const { conn } = createSourceConnection('00Dsrc000000000AAA', async () => ({
+      Status: 'FAILED',
+      ErrorCode: 'TEMPORARILY_UNAVAILABLE'
+    }));
+
+    const manager = new OrgManager(storage, async () => conn, createUiService(), logger);
+
+    await expect(manager.getExistingPreviewOrg()).rejects.toThrow(/temporarily unavailable/i);
     expect(storage.deleteMock).not.toHaveBeenCalled();
   });
 

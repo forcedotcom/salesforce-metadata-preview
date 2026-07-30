@@ -7,6 +7,7 @@ import { OrgManager } from '../orgManager/orgManager';
 import { SetupStepRegistry } from './setupStepRegistry';
 import { SetupContext } from './contracts/setupContext';
 import { StepConfigMap } from './contracts/setupStepConfig';
+import { StepName } from './steps/stepNameEnum';
 import { GetOrCreateOrgStep } from './steps/getOrCreateOrg';
 import { DeployMetadataStep } from './steps/deployMetadata';
 import { AssignPermissionsStep } from './steps/assignPermissions';
@@ -84,7 +85,7 @@ export class PreviewOrchestrator {
    * @param stepConfigs Optional per-step configuration.
 
    * @param stopAfter Optional step name to stop after (inclusive). Lets a caller
-   *   run only a prefix of the chain — e.g. `stopAfter: 'getOrCreateOrg'` to
+   *   run only a prefix of the chain — e.g. `stopAfter: StepName.GetOrCreateOrg` to
    *   provision/reuse an org without deploying. Steps past it are not executed.
    *   When omitted, the full chain runs (the atomic `preview()` behavior).
   * @returns `{ ok: true, handle }` on success, or `{ ok: false, error?, reason? }`
@@ -96,9 +97,20 @@ export class PreviewOrchestrator {
   async setupPreviewOrg(
     assignPermsets: boolean = false,
     stepConfigs?: StepConfigMap,
-    stopAfter?: string
+    stopAfter?: StepName
   ): Promise<PreviewSetupOutcome> {
     this.logger.info('Starting preview org setup', { assignPermsets, stopAfter });
+
+    // Validate `stopAfter` against registered step names to turn a silent no-op
+    // into a loud error: step names are runtime-registry-driven with no
+    // compile-time linkage, so a typo or renamed/disabled step would otherwise
+    // run the full chain without surfacing the bad parameter.
+    if (stopAfter) {
+      const validStepNames = this.stepRegistry.getSteps().map(s => s.name);
+      if (!validStepNames.includes(stopAfter)) {
+        throw new Error(`Invalid stopAfter step '${stopAfter}'. Valid steps: ${validStepNames.join(', ')}`);
+      }
+    }
 
     const stagePlanner = new StagePlanner(this.uiService, assignPermsets);
 

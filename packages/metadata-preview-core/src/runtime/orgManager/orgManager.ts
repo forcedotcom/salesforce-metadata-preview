@@ -82,13 +82,13 @@ export class OrgManager {
    */
   async getExistingPreviewOrg(
     onResolved?: (resolution: { isReuse: boolean; record?: PreviewOrgRecord }) => void
-  ): Promise<PreviewOrgHandle | undefined> {
+  ): Promise<{ handle?: PreviewOrgHandle; sourceConnection: Connection }> {
     const sourceConnection = await this.getSourceConnection();
     const sourceOrgId = sourceConnection.getAuthInfoFields().orgId;
 
     if (!sourceOrgId) {
       this.logger.warn('Source connection is missing orgId; cannot resolve preview org');
-      return undefined;
+      return { sourceConnection };
     }
 
     const records = await this.storage.list();
@@ -137,7 +137,7 @@ export class OrgManager {
         // can compute M and emit the "Reusing..." org stage. This MUST fire so
         // the stepper doesn't hang at stage 0 on a warm org.
         onResolved?.({ isReuse: true, record });
-        return { connection, record };
+        return { handle: { connection, record }, sourceConnection };
       } catch (error) {
         if (error instanceof PreviewOrgExpiredError) {
           // Drop the stale record so later passes don't keep finding it, then
@@ -162,7 +162,7 @@ export class OrgManager {
 
     // No reusable candidate. This method never creates — the caller decides
     // whether to create (getOrCreatePreviewOrg) or fail (a read-only resolve).
-    return undefined;
+    return { sourceConnection };
   }
 
   /**
@@ -178,12 +178,11 @@ export class OrgManager {
   async getOrCreatePreviewOrg(
     onResolved?: (resolution: { isReuse: boolean; record?: PreviewOrgRecord }) => void
   ): Promise<PreviewOrgHandle | undefined> {
-    const reused = await this.getExistingPreviewOrg(onResolved);
-    if (reused) {
-      return reused;
+    const { handle, sourceConnection } = await this.getExistingPreviewOrg(onResolved);
+    if (handle) {
+      return handle;
     }
 
-    const sourceConnection = await this.getSourceConnection();
     const sourceOrgId = sourceConnection.getAuthInfoFields().orgId;
     // getExistingPreviewOrg already logged + returned undefined for a missing
     // sourceOrgId; guard here too so we never create an org we can't key.
