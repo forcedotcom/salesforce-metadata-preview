@@ -1,6 +1,7 @@
 import { BaseSetupStep } from '../../base/baseSetupStep';
 import { SetupContext, SetupStepResult } from '../../contracts/setupContext';
 import { AssignPermissionsConfig } from '../../contracts/setupStepConfig';
+import { StepName } from '../stepNameEnum';
 import { assignPermset } from './assignPermset';
 
 /**
@@ -9,7 +10,7 @@ import { assignPermset } from './assignPermset';
  * `isPermsetAssignmentDone`, and persists that flag on success.
  */
 export class AssignPermissionsStep extends BaseSetupStep {
-  readonly name = 'assignPermissions';
+  readonly name = StepName.AssignPermissions;
 
   constructor(config?: AssignPermissionsConfig) {
     super('AssignPermissionsStep', config);

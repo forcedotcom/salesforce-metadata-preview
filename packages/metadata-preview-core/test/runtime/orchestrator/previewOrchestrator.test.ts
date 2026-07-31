@@ -3,6 +3,7 @@ import { IUIService } from '../../../src/sdk/uiService';
 import { IPreviewStorage, PreviewOrgRecord } from '../../../src/sdk/previewStorage';
 import { IProjectFiles } from '../../../src/sdk/projectFiles';
 import { PreviewOrchestrator } from '../../../src/runtime/orchestrator/previewOrchestrator';
+import { StepName } from '../../../src/runtime/orchestrator/steps/stepNameEnum';
 import { OrgManager } from '../../../src/runtime/orgManager/orgManager';
 import { SetupStepStrategy } from '../../../src/runtime/orchestrator/contracts/setupStep';
 import { SetupContext, SetupStepResult } from '../../../src/runtime/orchestrator/contracts/setupContext';
@@ -73,7 +74,7 @@ describe('PreviewOrchestrator', () => {
       .getStepRegistry()
       .getSteps()
       .map(step => step.name);
-    expect(names).toEqual(['getOrCreateOrg', 'deployMetadata', 'assignPermissions']);
+    expect(names).toEqual([StepName.GetOrCreateOrg, StepName.DeployMetadata, StepName.AssignPermissions]);
   });
 
   it('executes registered steps in order and returns handle from context', async () => {
@@ -99,7 +100,7 @@ describe('PreviewOrchestrator', () => {
     registry.register(s2);
 
     const result = await orchestrator.setupPreviewOrg(true, {
-      deployMetadata: { timeout: 1234 }
+      [StepName.DeployMetadata]: { timeout: 1234 }
     });
 
     expect(result.ok).toBe(true);
@@ -232,17 +233,17 @@ describe('PreviewOrchestrator', () => {
     const registry = orchestrator.getStepRegistry();
     registry.clear();
 
-    const first = createStep('getOrCreateOrg');
+    const first = createStep(StepName.GetOrCreateOrg);
     first.executeMock.mockImplementation(async context => {
       context.connection = {} as Connection;
       context.record = { orgId: 'x', username: 'u', recordId: 'r', instanceUrl: 'i' } as PreviewOrgRecord;
       return { success: true };
     });
-    const second = createStep('deployMetadata');
+    const second = createStep(StepName.DeployMetadata);
     registry.register(first);
     registry.register(second);
 
-    const result = await orchestrator.setupPreviewOrg(false, undefined, 'getOrCreateOrg');
+    const result = await orchestrator.setupPreviewOrg(false, undefined, StepName.GetOrCreateOrg);
 
     // Stops after the named step: first ran, second never executed, and the
     // handle from the prefix is still returned.
@@ -265,16 +266,16 @@ describe('PreviewOrchestrator', () => {
     // org means context.connection is set). The context already carries a usable
     // connection/record. The boundary must still fire so downstream steps
     // (deploy/assign) do NOT run past a `stopAfter: 'getOrCreateOrg'`.
-    const first = createStep('getOrCreateOrg');
+    const first = createStep(StepName.GetOrCreateOrg);
     first.shouldExecuteMock.mockReturnValue(false);
-    const second = createStep('deployMetadata');
+    const second = createStep(StepName.DeployMetadata);
     registry.register(first);
     registry.register(second);
 
     // Seed context so setupPreviewOrg can still return a handle after the skip.
     // (shouldExecute=false means the step won't populate it, so a real caller
     // would have context.connection already; here we assert the break instead.)
-    const result = await orchestrator.setupPreviewOrg(false, undefined, 'getOrCreateOrg');
+    const result = await orchestrator.setupPreviewOrg(false, undefined, StepName.GetOrCreateOrg);
 
     expect(first.executeMock).not.toHaveBeenCalled();
     // The key assertion: deployMetadata NEVER runs past the skipped boundary.

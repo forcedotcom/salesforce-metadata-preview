@@ -6,6 +6,7 @@ import { IProjectFiles } from '../../src/sdk/projectFiles';
 import { PreviewResult } from '../../src/sdk/previewResult';
 import { OrgManager } from '../../src/runtime/orgManager/orgManager';
 import { PreviewOrchestrator } from '../../src/runtime/orchestrator/previewOrchestrator';
+import { StepName } from '../../src/runtime/orchestrator/steps/stepNameEnum';
 import { PluginManager } from '../../src/runtime/pluginManager';
 import { OrgUtilsImpl } from '../../src/runtime/utils/orgUtilsImpl';
 import { PreviewOrgTemporarilyUnavailableError, PreviewOrgIneligibleError } from '../../src/sdk/previewOrgErrors';
@@ -818,7 +819,7 @@ describe('PreviewEngine', () => {
 
       const result = await engine.provision();
 
-      expect(setupSpy).toHaveBeenCalledWith(false, undefined, 'getOrCreateOrg');
+      expect(setupSpy).toHaveBeenCalledWith(false, undefined, StepName.GetOrCreateOrg);
       expect(result).toEqual({ status: 'ok', record: RECORD });
     });
 
@@ -953,7 +954,10 @@ describe('PreviewEngine', () => {
       MockedPluginManager.prototype.findPluginForFile = jest.fn().mockReturnValue(plugin);
       // resolveAppUrl must go through the reuse-ONLY OrgManager path, never the
       // create-capable orchestrator chain.
-      const getExisting = jest.fn().mockResolvedValue({ connection: {} as Connection, record: RECORD });
+      const getExisting = jest.fn().mockResolvedValue({
+        handle: { connection: {} as Connection, record: RECORD },
+        sourceConnection: {} as Connection
+      });
       MockedOrgManager.prototype.getExistingPreviewOrg = getExisting;
       const setupSpy = jest.fn();
       MockedOrchestrator.prototype.setupPreviewOrg = setupSpy;
@@ -996,10 +1000,11 @@ describe('PreviewEngine', () => {
         metadata: { id: 'p', assignPermsets: false },
         getMetadataUIURL: jest.fn().mockResolvedValue('/lightning/app/06mX')
       } as any;
+      const sourceConnection = {} as Connection;
       MockedPluginManager.prototype.findPluginForFile = jest.fn().mockReturnValue(plugin);
       MockedOrgManager.prototype.getExistingPreviewOrg = jest
         .fn()
-        .mockResolvedValue({ connection: {} as Connection, record: RECORD });
+        .mockResolvedValue({ handle: { connection: {} as Connection, record: RECORD }, sourceConnection });
       MockedOrgUtilsImpl.prototype.getFrontdoorUrl = jest.fn().mockRejectedValue(new Error('singleaccess 403'));
 
       const engine = new PreviewEngine({

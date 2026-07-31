@@ -6,6 +6,7 @@ import { PreviewResult, PreviewProvisionResult, PreviewDeployResult, PreviewAppU
 import { isPreviewOrgError } from '../sdk/previewOrgErrors';
 import { OrgManager } from '../runtime/orgManager/orgManager';
 import { PreviewOrchestrator } from '../runtime/orchestrator/previewOrchestrator';
+import { StepName } from '../runtime/orchestrator/steps/stepNameEnum';
 import { PluginManager } from '../runtime/pluginManager';
 import { OrgUtilsImpl } from '../runtime/utils/orgUtilsImpl';
 
@@ -260,7 +261,7 @@ export class PreviewEngine {
    */
   async provision(): Promise<PreviewProvisionResult> {
     try {
-      const outcome = await this.orchestrator.setupPreviewOrg(false, undefined, 'getOrCreateOrg');
+      const outcome = await this.orchestrator.setupPreviewOrg(false, undefined, StepName.GetOrCreateOrg);
       if (!outcome.ok) {
         return toFailedResult(outcome.error, 'org-setup-failed');
       }
@@ -337,7 +338,7 @@ export class PreviewEngine {
       // off an org clone just to read a URL. `getExistingPreviewOrg` runs only
       // the reuse loop and returns undefined when nothing is reusable — which we
       // surface as a failure (there is nothing deployed to resolve).
-      const handle = await this.orgManager.getExistingPreviewOrg();
+      const { handle } = await this.orgManager.getExistingPreviewOrg();
       if (!handle) {
         const reason = 'No existing preview org to resolve a URL from; deploy first';
         this.ui.showError(reason);

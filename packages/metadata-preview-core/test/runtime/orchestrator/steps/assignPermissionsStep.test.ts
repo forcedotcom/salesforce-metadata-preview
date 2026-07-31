@@ -3,6 +3,7 @@ import { IUIService } from '../../../../src/sdk/uiService';
 import { IPreviewStorage, PreviewOrgRecord } from '../../../../src/sdk/previewStorage';
 import { IProjectFiles } from '../../../../src/sdk/projectFiles';
 import { AssignPermissionsStep } from '../../../../src/runtime/orchestrator/steps/assignPermissions/assignPermissionsStep';
+import { StepName } from '../../../../src/runtime/orchestrator/steps/stepNameEnum';
 import { SetupContext } from '../../../../src/runtime/orchestrator/contracts/setupContext';
 import { assignPermset } from '../../../../src/runtime/orchestrator/steps/assignPermissions/assignPermset';
 import { createStubLogger } from '../../../helpers/loggerTestUtils';
@@ -18,8 +19,8 @@ describe('AssignPermissionsStep', () => {
     showError: jest.fn(),
     showWarning: jest.fn(),
     showInfo: jest.fn(),
-    withProgress: jest.fn(
-      async <T>(_title: string, cb: () => Promise<T>): Promise<T> => cb()
+    withProgress: jest.fn(async <T>(_title: string, cb: () => Promise<T>): Promise<T> =>
+      cb()
     ) as unknown as IUIService['withProgress']
   });
 
@@ -105,7 +106,7 @@ describe('AssignPermissionsStep', () => {
     const step = new AssignPermissionsStep();
     const context = createContext(['Admin', 'Viewer', 'Other']);
     context.stepConfigs = {
-      assignPermissions: {
+      [StepName.AssignPermissions]: {
         allowedPermsets: ['Admin', 'Viewer'],
         excludedPermsets: ['Viewer']
       }

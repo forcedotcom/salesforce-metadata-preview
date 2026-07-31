@@ -2,6 +2,7 @@ import { DeployResult } from '@salesforce/source-deploy-retrieve';
 import { BaseSetupStep } from '../../base/baseSetupStep';
 import { SetupContext, SetupStepResult } from '../../contracts/setupContext';
 import { DeployMetadataConfig } from '../../contracts/setupStepConfig';
+import { StepName } from '../stepNameEnum';
 import { deployMetadata } from './deployMetadata';
 
 /**
@@ -54,7 +55,7 @@ export function extractComponentErrors(deployResult: DeployResult | undefined): 
  * success.
  */
 export class DeployMetadataStep extends BaseSetupStep {
-  readonly name = 'deployMetadata';
+  readonly name = StepName.DeployMetadata;
 
   constructor(config?: DeployMetadataConfig) {
     super('DeployMetadataStep', config);

@@ -1,6 +1,7 @@
 import { BaseSetupStep } from '../../base/baseSetupStep';
 import { SetupContext, SetupStepResult } from '../../contracts/setupContext';
 import { GetOrCreateOrgConfig } from '../../contracts/setupStepConfig';
+import { StepName } from '../stepNameEnum';
 import { PREVIEW_ORG_POLL_TIMEOUT_MS } from '../../../orgManager/previewOrgPollConfig';
 import { OrgManager } from '../../../orgManager/orgManager';
 import { isRetryablePreviewOrgError, PreviewOrgTemporarilyUnavailableError } from '../../../../sdk/previewOrgErrors';
@@ -21,7 +22,7 @@ import { isRetryablePreviewOrgError, PreviewOrgTemporarilyUnavailableError } fro
  * `PreviewOrgCreatePollTimeout`. See the `timeout` value below.
  */
 export class GetOrCreateOrgStep extends BaseSetupStep {
-  readonly name = 'getOrCreateOrg';
+  readonly name = StepName.GetOrCreateOrg;
   private readonly orgManager: OrgManager;
 
   constructor(orgManager: OrgManager, config?: GetOrCreateOrgConfig) {

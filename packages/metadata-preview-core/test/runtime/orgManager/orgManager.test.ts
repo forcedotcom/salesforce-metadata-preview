@@ -17,8 +17,8 @@ describe('OrgManager', () => {
     showError: jest.fn(),
     showWarning: jest.fn(),
     showInfo: jest.fn(),
-    withProgress: jest.fn(
-      async <T>(_title: string, cb: () => Promise<T>): Promise<T> => cb()
+    withProgress: jest.fn(async <T>(_title: string, cb: () => Promise<T>): Promise<T> =>
+      cb()
     ) as unknown as IUIService['withProgress']
   });
 
@@ -386,6 +386,25 @@ describe('OrgManager', () => {
     expect(storage.deleteMock).not.toHaveBeenCalled();
   });
 
+  it('getExistingPreviewOrg itself rethrows TEMPORARILY_UNAVAILABLE rather than returning undefined', async () => {
+    // Pins the contract directly on getExistingPreviewOrg (not just through
+    // getOrCreatePreviewOrg): a future refactor that swallows this error and
+    // returns `{ handle: undefined }` would silently let the caller recreate
+    // the org even though the server said "wait" — this test fails loudly if
+    // that ever happens, independent of getOrCreatePreviewOrg's own behavior.
+    const record = baseRecord();
+    const storage = createStorage([record]);
+    const { conn } = createSourceConnection('00Dsrc000000000AAA', async () => ({
+      Status: 'FAILED',
+      ErrorCode: 'TEMPORARILY_UNAVAILABLE'
+    }));
+
+    const manager = new OrgManager(storage, async () => conn, createUiService(), logger);
+
+    await expect(manager.getExistingPreviewOrg()).rejects.toThrow(/temporarily unavailable/i);
+    expect(storage.deleteMock).not.toHaveBeenCalled();
+  });
+
   it('creates a new preview org when none exists', async () => {
     const storage = createStorage([]);
     const { conn } = createSourceConnection();
@@ -395,11 +414,19 @@ describe('OrgManager', () => {
     jest.spyOn(AuthInfo, 'create').mockResolvedValue({ update: jest.fn() } as any);
     jest.spyOn(Connection, 'create').mockResolvedValue({} as any);
 
-    const manager = new OrgManager(storage, async () => conn, createUiService(), logger);
+    // Spy on the injected connection provider so we can prove the create path
+    // reuses the connection getExistingPreviewOrg already fetched, rather than
+    // paying for a second getSourceConnection() call.
+    const getSourceConnection = jest.fn(async () => conn);
+    const manager = new OrgManager(storage, getSourceConnection, createUiService(), logger);
     const handle = await manager.getOrCreatePreviewOrg();
 
     expect(handle?.record).toBe(newRecord);
+    // createOrg receives the SAME connection instance, threaded through from the
+    // reuse pre-check — not a freshly fetched one.
     expect(mockedCreateOrg).toHaveBeenCalledWith(conn, storage, expect.anything(), undefined);
+    // Fetched exactly once across the whole reuse-then-create flow.
+    expect(getSourceConnection).toHaveBeenCalledTimes(1);
   });
 
   it('throws (never re-leaks the token) when the orgId is not 00D-shaped', async () => {
