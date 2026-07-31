@@ -414,11 +414,19 @@ describe('OrgManager', () => {
     jest.spyOn(AuthInfo, 'create').mockResolvedValue({ update: jest.fn() } as any);
     jest.spyOn(Connection, 'create').mockResolvedValue({} as any);
 
-    const manager = new OrgManager(storage, async () => conn, createUiService(), logger);
+    // Spy on the injected connection provider so we can prove the create path
+    // reuses the connection getExistingPreviewOrg already fetched, rather than
+    // paying for a second getSourceConnection() call.
+    const getSourceConnection = jest.fn(async () => conn);
+    const manager = new OrgManager(storage, getSourceConnection, createUiService(), logger);
     const handle = await manager.getOrCreatePreviewOrg();
 
     expect(handle?.record).toBe(newRecord);
+    // createOrg receives the SAME connection instance, threaded through from the
+    // reuse pre-check — not a freshly fetched one.
     expect(mockedCreateOrg).toHaveBeenCalledWith(conn, storage, expect.anything(), undefined);
+    // Fetched exactly once across the whole reuse-then-create flow.
+    expect(getSourceConnection).toHaveBeenCalledTimes(1);
   });
 
   it('throws (never re-leaks the token) when the orgId is not 00D-shaped', async () => {

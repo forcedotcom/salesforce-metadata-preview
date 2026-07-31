@@ -956,7 +956,7 @@ describe('PreviewEngine', () => {
       // create-capable orchestrator chain.
       const getExisting = jest.fn().mockResolvedValue({
         handle: { connection: {} as Connection, record: RECORD },
-        sourceConnection: async () => ({}) as Connection
+        sourceConnection: {} as Connection
       });
       MockedOrgManager.prototype.getExistingPreviewOrg = getExisting;
       const setupSpy = jest.fn();
@@ -1000,7 +1000,7 @@ describe('PreviewEngine', () => {
         metadata: { id: 'p', assignPermsets: false },
         getMetadataUIURL: jest.fn().mockResolvedValue('/lightning/app/06mX')
       } as any;
-      const sourceConnection = async () => ({}) as Connection;
+      const sourceConnection = {} as Connection;
       MockedPluginManager.prototype.findPluginForFile = jest.fn().mockReturnValue(plugin);
       MockedOrgManager.prototype.getExistingPreviewOrg = jest
         .fn()

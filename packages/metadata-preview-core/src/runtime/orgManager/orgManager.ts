@@ -65,20 +65,27 @@ export class OrgManager {
   }
 
   /**
-   * Reuse an existing, live preview org for the current source org + project, or
-   * return `undefined` when none is reusable. This is the reuse half of
-   * {@link getOrCreatePreviewOrg} — it NEVER creates. A read-only caller (e.g.
-   * `resolveAppUrl`) uses it directly so a missing org fails fast instead of
-   * silently kicking off a 15-30 min org clone.
+   * Reuse an existing, live preview org for the current source org + project.
+   * This is the reuse half of {@link getOrCreatePreviewOrg} — it NEVER creates.
+   * A read-only caller (e.g. `resolveAppUrl`) uses it directly so a missing org
+   * fails fast instead of silently kicking off a 15-30 min org clone.
    *
    * Runs the authoritative liveness check per candidate (`fetchFreshCredentials`
    * + `isTokenLive`), dropping any stale record it finds. A typed error other
    * than {@link PreviewOrgExpiredError} (e.g. TEMPORARILY_UNAVAILABLE) bubbles up
    * for the caller to decide — it must not be swallowed as "no reusable org".
    *
+   * Always returns the resolved `sourceConnection`, with `handle` present only
+   * when a reusable org was found (otherwise `handle` is undefined — the two
+   * fields are independent). The connection is surfaced deliberately: this method
+   * already pays for a `getSourceConnection()` call to look up the source orgId,
+   * so it hands that connection back to let {@link getOrCreatePreviewOrg} reuse
+   * it on the create path instead of fetching a second one.
+   *
    * @param onResolved Optional callback fired on the reuse path with the resolved
    *   record, so a caller can compute the dynamic stage plan (M) and emit the
    *   "Reusing..." org stage.
+   * @returns `sourceConnection` always; `handle` when a live org was reused.
    */
   async getExistingPreviewOrg(
     onResolved?: (resolution: { isReuse: boolean; record?: PreviewOrgRecord }) => void
