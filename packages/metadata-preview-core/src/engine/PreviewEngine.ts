@@ -3,7 +3,8 @@ import { IUIService } from '../sdk/uiService';
 import { PreviewContext } from '../sdk/previewContext';
 import { PreviewPlugin, PluginProjectFiles } from '../sdk/previewPlugin';
 import { PreviewResult, PreviewProvisionResult, PreviewDeployResult, PreviewAppUrlResult } from '../sdk/previewResult';
-import { isPreviewOrgError } from '../sdk/previewOrgErrors';
+import { isPreviewOrgError, PreviewOrgExpiredError } from '../sdk/previewOrgErrors';
+import { SObjectInput, PreviewOrgWriteResult } from '../sdk/previewOrgWrite';
 import { OrgManager } from '../runtime/orgManager/orgManager';
 import { PreviewOrchestrator } from '../runtime/orchestrator/previewOrchestrator';
 import { StepName } from '../runtime/orchestrator/steps/stepNameEnum';
@@ -405,5 +406,55 @@ export class PreviewEngine {
    */
   async hasValidPreviewOrg(): Promise<boolean> {
     return this.orgManager.hasValidPreviewOrg();
+  }
+
+  /**
+   * Insert records of a single SObject type into the current live preview org
+   * for data seeding.
+   *
+   * Intended for automation (e.g. an Agentforce agent, or an external repo
+   * consuming this package directly) that needs to write to an
+   * already-provisioned preview org. It authenticates against the live org
+   * behind the scenes — the access token is never exposed — and does NOT create
+   * an org: if no live preview org exists for the current source org it throws
+   * a {@link PreviewOrgExpiredError}, so run `preview()` or `provision()` first
+   * to provision one.
+   *
+   * Insert-only. The return carries one {@link PreviewOrgWriteResult} per input
+   * record, in input order. Records that fail the first insert are retried once
+   * automatically and flagged `retried`.
+   *
+   * @param objectType - SObject API name (e.g. `Account`, `My_Object__c`).
+   * @param records - Records to insert for this object type.
+   */
+  async writeToPreviewOrg(objectType: string, records: SObjectInput[]): Promise<PreviewOrgWriteResult[]> {
+    return this.orgManager.writeToPreviewOrg(objectType, records);
+  }
+
+  /**
+   * Resolve the current live preview org's public coordinates for the source
+   * org, WITHOUT creating one. Lets automation (e.g. an Agentforce agent, or an
+   * external repo consuming this package directly) probe whether a writable
+   * org exists before attempting a {@link writeToPreviewOrg}.
+   *
+   * Only the non-sensitive identifiers are returned — the access token and the
+   * underlying `Connection` stay inside the engine and are never surfaced.
+   *
+   * @throws {@link PreviewOrgExpiredError} when no live preview org exists for
+   * the current source org (run `preview()` or `provision()` first to
+   * provision one).
+   */
+  async getLivePreviewOrg(): Promise<{ orgId: string; username: string; instanceUrl: string }> {
+    const { handle } = await this.orgManager.getExistingPreviewOrg();
+    if (!handle) {
+      throw new PreviewOrgExpiredError(
+        'No live preview org exists for the current source org; run a preview to create one first'
+      );
+    }
+    return {
+      orgId: handle.record.orgId,
+      username: handle.record.username,
+      instanceUrl: handle.connection.instanceUrl
+    };
   }
 }

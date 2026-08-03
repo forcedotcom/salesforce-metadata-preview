@@ -836,4 +836,166 @@ describe('OrgManager', () => {
       await expect(manager.hasValidPreviewOrg()).resolves.toBe(true);
     });
   });
+
+  describe('writeToPreviewOrg', () => {
+    /**
+     * Stand up a live preview org whose Connection's `sobject(type).create` is
+     * driven by `createImpl`, so tests control DML outcomes. Reuses the same
+     * refresh-on-fetch reuse path as the rest of the suite (CREATED + fresh
+     * token → Connection.create → refreshAuth liveness probe passes).
+     */
+    const setupLiveOrg = (createImpl: (records: unknown) => Promise<unknown>) => {
+      const record = baseRecord();
+      const storage = createStorage([record]);
+      const { conn } = createSourceConnection('00Dsrc000000000AAA', async () => ({
+        Status: 'CREATED',
+        AccessToken: 'FRESH-token',
+        LoginUrl: 'https://fresh.my.salesforce.com'
+      }));
+      const create = jest.fn(createImpl);
+      const sobject = jest.fn((_type: string) => ({ create }));
+      jest.spyOn(AuthInfo, 'create').mockResolvedValue({ update: jest.fn() } as any);
+      jest
+        .spyOn(Connection, 'create')
+        .mockResolvedValue({ refreshAuth: jest.fn(async () => undefined), sobject } as any);
+      const manager = new OrgManager(storage, async () => conn, createUiService(), logger);
+      return { manager, create, sobject };
+    };
+
+    const ok = (id: string) => ({ success: true, id, errors: [] });
+    const fail = (errorCode: string, message: string) => ({ success: false, errors: [{ errorCode, message }] });
+
+    it('inserts records for the given object type and returns per-record results in order', async () => {
+      const { manager, sobject } = setupLiveOrg(async records => (records as unknown[]).map((_, i) => ok(`00${i}`)));
+
+      const result = await manager.writeToPreviewOrg('Account', [{ Name: 'Acme' }, { Name: 'Globex' }]);
+
+      expect(sobject.mock.calls.map(c => c[0])).toEqual(['Account']);
+      expect(result).toEqual([
+        { success: true, id: '000' },
+        { success: true, id: '001' }
+      ]);
+    });
+
+    it('maps jsforce errorCode to statusCode on failures', async () => {
+      const { manager } = setupLiveOrg(async () => [fail('REQUIRED_FIELD_MISSING', 'Required fields are missing')]);
+
+      const results = await manager.writeToPreviewOrg('Account', [{}]);
+      // Both attempts fail (retry re-runs the same impl), so the record is flagged retried.
+      expect(results).toEqual([
+        {
+          success: false,
+          errors: [{ statusCode: 'REQUIRED_FIELD_MISSING', message: 'Required fields are missing', fields: undefined }],
+          retried: true
+        }
+      ]);
+    });
+
+    it('retries only the failed records once and flags them retried on recovery', async () => {
+      // First attempt: record 0 ok, record 1 fails. Retry pass (just record 1) succeeds.
+      let attempt = 0;
+      const { manager, create } = setupLiveOrg(async records => {
+        attempt += 1;
+        if (attempt === 1) {
+          return (records as unknown[]).map((_, i) => (i === 1 ? fail('UNABLE_TO_LOCK_ROW', 'locked') : ok('000')));
+        }
+        return [ok('001')]; // retry batch carries only the previously-failed record
+      });
+
+      const results = await manager.writeToPreviewOrg('Account', [{ Name: 'A' }, { Name: 'B' }]);
+
+      // Two create calls: initial (2 records) + retry (1 record).
+      expect(create).toHaveBeenCalledTimes(2);
+      expect((create.mock.calls[1][0] as unknown[]).length).toBe(1);
+      expect(results[0]).toEqual({ success: true, id: '000' });
+      expect(results[1]).toEqual({ success: true, id: '001', retried: true });
+    });
+
+    it('does not retry when every record succeeds on the first attempt', async () => {
+      const { manager, create } = setupLiveOrg(async records => (records as unknown[]).map(() => ok('000')));
+
+      await manager.writeToPreviewOrg('Account', [{ Name: 'A' }]);
+      expect(create).toHaveBeenCalledTimes(1);
+    });
+
+    it('degrades a thrown create call into per-record failures instead of rejecting', async () => {
+      const { manager } = setupLiveOrg(async () => {
+        throw new Error('network blip');
+      });
+
+      const results = await manager.writeToPreviewOrg('Account', [{ Name: 'A' }, { Name: 'B' }]);
+
+      // Every record fails on both attempts (throw), so all are flagged retried.
+      expect(results).toEqual([
+        { success: false, errors: [{ message: 'network blip' }], retried: true },
+        { success: false, errors: [{ message: 'network blip' }], retried: true }
+      ]);
+    });
+
+    it('returns an empty results array for no records (no create call)', async () => {
+      const { manager, create } = setupLiveOrg(async () => []);
+
+      const result = await manager.writeToPreviewOrg('Account', []);
+      expect(result).toEqual([]);
+      expect(create).not.toHaveBeenCalled();
+    });
+
+    it('chunks >200 records into multiple create calls and returns results in input order', async () => {
+      // 450 records → 200 + 200 + 50 across three create calls. Each call's
+      // SaveResults are keyed off the record's own index so we can assert order.
+      const records = Array.from({ length: 450 }, (_, i) => ({ Name: `R${i}` }));
+      let seen = 0;
+      const { manager, create } = setupLiveOrg(async chunk => {
+        const base = seen;
+        seen += (chunk as unknown[]).length;
+        return (chunk as unknown[]).map((_, i) => ok(String(base + i)));
+      });
+
+      const results = await manager.writeToPreviewOrg('Account', records);
+
+      // Three create calls, chunked 200 / 200 / 50 (never exceeding the ceiling).
+      expect(create).toHaveBeenCalledTimes(3);
+      expect((create.mock.calls[0][0] as unknown[]).length).toBe(200);
+      expect((create.mock.calls[1][0] as unknown[]).length).toBe(200);
+      expect((create.mock.calls[2][0] as unknown[]).length).toBe(50);
+      // One result per input record, in input order, with no retry (all ok).
+      expect(results).toHaveLength(450);
+      expect(results[0]).toEqual({ success: true, id: '0' });
+      expect(results[449]).toEqual({ success: true, id: '449' });
+    });
+
+    it('a thrown chunk fails only its own records; other chunks keep their real outcomes', async () => {
+      // 250 records → chunk 0 (200) succeeds, chunk 1 (50) throws on the first
+      // pass. The 50 failed records retry as their own single pass (≤200), so
+      // they end up flagged retried; the 200 successes are untouched.
+      const records = Array.from({ length: 250 }, (_, i) => ({ Name: `R${i}` }));
+      const { manager, create } = setupLiveOrg(async chunk => {
+        const arr = chunk as unknown[];
+        if (arr.length === 50) {
+          throw new Error('chunk blip');
+        }
+        return arr.map((_, i) => ok(String(i)));
+      });
+
+      const results = await manager.writeToPreviewOrg('Account', records);
+
+      expect(results).toHaveLength(250);
+      // The first 200 (chunk 0) succeeded on the first pass — never retried.
+      expect(results[0]).toEqual({ success: true, id: '0' });
+      expect(results[199]).toEqual({ success: true, id: '199' });
+      // The last 50 (chunk 1) threw on both the initial and the retry pass.
+      expect(results[200]).toEqual({ success: false, errors: [{ message: 'chunk blip' }], retried: true });
+      expect(results[249]).toEqual({ success: false, errors: [{ message: 'chunk blip' }], retried: true });
+      // Calls: initial 200-chunk (ok) + initial 50-chunk (throw) + retry 50-chunk (throw) = 3.
+      expect(create).toHaveBeenCalledTimes(3);
+    });
+
+    it('throws PreviewOrgExpiredError when no live preview org exists', async () => {
+      const storage = createStorage([]);
+      const { conn } = createSourceConnection('00Dsrc000000000AAA');
+      const manager = new OrgManager(storage, async () => conn, createUiService(), logger);
+
+      await expect(manager.writeToPreviewOrg('Account', [{ Name: 'A' }])).rejects.toThrow('No live preview org exists');
+    });
+  });
 });

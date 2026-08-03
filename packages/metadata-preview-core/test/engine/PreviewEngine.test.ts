@@ -799,6 +799,62 @@ describe('PreviewEngine', () => {
     expect(hasValidPreviewOrg).toHaveBeenCalled();
   });
 
+  it('writeToPreviewOrg delegates objectType and records to OrgManager.writeToPreviewOrg', async () => {
+    const results = [{ success: true, id: '001' }];
+    const writeToPreviewOrg = jest.fn().mockResolvedValue(results);
+    MockedOrgManager.prototype.writeToPreviewOrg = writeToPreviewOrg;
+
+    const engine = new PreviewEngine({
+      storage: createStorage(),
+      projectFiles: createProjectFiles(),
+      getSourceConnection: async () => ({}) as Connection
+    });
+
+    const records = [{ Name: 'Acme' }];
+    const result = await engine.writeToPreviewOrg('Account', records);
+    expect(writeToPreviewOrg).toHaveBeenCalledWith('Account', records);
+    expect(result).toEqual(results);
+  });
+
+  it('getLivePreviewOrg returns only the non-sensitive org coordinates (never the token)', async () => {
+    const getExisting = jest.fn().mockResolvedValue({
+      handle: {
+        connection: { instanceUrl: 'https://x.my.salesforce.com', accessToken: 'SECRET' } as Connection,
+        record: { orgId: '00Dxx', username: 'preview@user' } as unknown as PreviewOrgRecord
+      },
+      sourceConnection: {} as Connection
+    });
+    MockedOrgManager.prototype.getExistingPreviewOrg = getExisting;
+
+    const engine = new PreviewEngine({
+      storage: createStorage(),
+      projectFiles: createProjectFiles(),
+      getSourceConnection: async () => ({}) as Connection
+    });
+
+    const result = await engine.getLivePreviewOrg();
+    expect(result).toEqual({
+      orgId: '00Dxx',
+      username: 'preview@user',
+      instanceUrl: 'https://x.my.salesforce.com'
+    });
+    // The access token must never leak through the facade.
+    expect(JSON.stringify(result)).not.toContain('SECRET');
+  });
+
+  it('getLivePreviewOrg throws PreviewOrgExpiredError when no live preview org exists (never creates one)', async () => {
+    const getExisting = jest.fn().mockResolvedValue({ sourceConnection: {} as Connection });
+    MockedOrgManager.prototype.getExistingPreviewOrg = getExisting;
+
+    const engine = new PreviewEngine({
+      storage: createStorage(),
+      projectFiles: createProjectFiles(),
+      getSourceConnection: async () => ({}) as Connection
+    });
+
+    await expect(engine.getLivePreviewOrg()).rejects.toThrow('No live preview org exists');
+  });
+
   // --- Split API: provision / deploy / resolveAppUrl (W-23459810) ---
 
   const RECORD: PreviewOrgRecord = { orgId: 'org', username: 'u', recordId: 'rec', instanceUrl: 'i' };
