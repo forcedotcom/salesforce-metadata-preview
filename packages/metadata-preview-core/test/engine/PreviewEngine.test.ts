@@ -799,8 +799,8 @@ describe('PreviewEngine', () => {
     expect(hasValidPreviewOrg).toHaveBeenCalled();
   });
 
-  it('writeToPreviewOrg delegates objectType and records to OrgManager.writeToPreviewOrg', async () => {
-    const results = [{ success: true, id: '001' }];
+  it('writeToPreviewOrg delegates the groups map to OrgManager.writeToPreviewOrg', async () => {
+    const results = { Account: [{ success: true, id: '001' }] };
     const writeToPreviewOrg = jest.fn().mockResolvedValue(results);
     MockedOrgManager.prototype.writeToPreviewOrg = writeToPreviewOrg;
 
@@ -810,9 +810,9 @@ describe('PreviewEngine', () => {
       getSourceConnection: async () => ({}) as Connection
     });
 
-    const records = [{ Name: 'Acme' }];
-    const result = await engine.writeToPreviewOrg('Account', records);
-    expect(writeToPreviewOrg).toHaveBeenCalledWith('Account', records);
+    const groups = { Account: [{ Name: 'Acme' }] };
+    const result = await engine.writeToPreviewOrg(groups);
+    expect(writeToPreviewOrg).toHaveBeenCalledWith(groups);
     expect(result).toEqual(results);
   });
 

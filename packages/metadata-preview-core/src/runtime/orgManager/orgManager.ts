@@ -230,46 +230,118 @@ export class OrgManager {
   }
 
   /**
-   * Insert records of a single SObject type into the current live preview org
-   * for data seeding.
+   * Write records for one or more SObject types into the current live preview
+   * org for data seeding, REPLACING any existing records of each type.
    *
    * Reuses the exact liveness logic of {@link getOrCreatePreviewOrg} (via
    * {@link getExistingPreviewOrg}), but NEVER creates an org: if none is
    * currently live for the source org, throws instead of silently spinning one
-   * up. Inserts through the org's non-persisting {@link Connection} — no CLI,
-   * and the access token is never surfaced to the caller. Insert-only (no
-   * update/upsert/Bulk API).
+   * up. Writes through the org's non-persisting {@link Connection} — no CLI, and
+   * the access token is never surfaced to the caller.
    *
-   * The return carries one {@link PreviewOrgWriteResult} per input record, in
-   * input order.
+   * **Replace semantics (idempotent re-seed).** For each SObject type in
+   * `groups`, this FIRST deletes every existing record of that type in the
+   * preview org, THEN inserts the supplied records. Re-running with the same (or
+   * different) data therefore leaves the org holding exactly the latest seed —
+   * no duplicate accumulation and no stale rows from a prior metadata shape. This
+   * is what makes seeding safe on a REUSED preview org (e.g. one shared across
+   * projects): the caller no longer has to gate on new-vs-reuse. NOTE: clearing a
+   * standard object also removes any sample data the org shipped with — intended,
+   * since a preview org is disposable and the goal is a deterministic seed state.
    *
-   * **Unbounded input:** the caller may pass any number of records — they are
-   * chunked internally into ≤{@link MAX_RECORDS_PER_CREATE_CALL}-record `create`
-   * calls to respect the platform's per-call ceiling — so callers never have to
-   * pre-slice or know the limit.
+   * **Order.** Types are cleared in REVERSE `groups` order and inserted in
+   * FORWARD order, so a child type is deleted before its parent (avoiding
+   * lookup/master-detail delete errors) and parents are inserted before children.
+   * Cross-type lookup wiring within a child's records still requires the caller
+   * to seed in separate calls (parents first, capture ids, build children) —
+   * batching independent types into one `groups` map does not let a child in the
+   * same map reference a parent inserted in that same call.
    *
-   * **Tool-level retry:** any record that fails the first insert is collected
-   * and re-attempted once automatically. The final result reflects that retry
-   * and flags the record with `retried: true`. This absorbs transient failures
-   * (row locks, `UNABLE_TO_LOCK_ROW`) so the caller only has to handle failures
-   * that survived a second attempt.
+   * **Unbounded input:** each type's records may be any length — they are chunked
+   * internally into ≤{@link MAX_RECORDS_PER_CREATE_CALL}-record calls to respect
+   * the platform's per-call ceiling — so callers never pre-slice.
    *
-   * @param objectType - SObject API name (e.g. `Account`, `My_Object__c`).
-   * @param records - Records to insert for this object type.
+   * **Tool-level retry:** any record that fails the first insert is collected and
+   * re-attempted once automatically. The final result reflects that retry and
+   * flags the record with `retried: true`, absorbing transient failures (row
+   * locks, `UNABLE_TO_LOCK_ROW`).
+   *
+   * @param groups - Map of SObject API name → records to insert for that type.
+   *   Iteration order defines clear/insert order (see **Order** above).
+   * @returns Map of the same SObject API names → one {@link PreviewOrgWriteResult}
+   *   per input record for that type, in input order.
    * @throws {@link PreviewOrgExpiredError} when no live preview org exists for
    * the current source org (including when the source connection has no orgId
    * to key on).
    * @throws {@link PreviewOrgTemporarilyUnavailableError} (bubbled from the
    * reuse probe) when the preview service is transiently unavailable.
    */
-  async writeToPreviewOrg(objectType: string, records: SObjectInput[]): Promise<PreviewOrgWriteResult[]> {
+  async writeToPreviewOrg(groups: Record<string, SObjectInput[]>): Promise<Record<string, PreviewOrgWriteResult[]>> {
     const { handle } = await this.getExistingPreviewOrg();
     if (!handle) {
       throw new PreviewOrgExpiredError(
         'No live preview org exists for the current source org; run a preview to create one first'
       );
     }
-    return this.insertBatchWithRetry(handle.connection, objectType, records);
+
+    const objectTypes = Object.keys(groups);
+    // Validate every SObject name up front (fail before any DML). Names are
+    // interpolated into a SOQL clear query below, so restrict to the SObject
+    // API-name character set — this also closes the interpolation as an
+    // injection vector.
+    for (const objectType of objectTypes) {
+      if (!isValidSObjectName(objectType)) {
+        throw new Error(`Invalid SObject API name for preview-org write: '${objectType}'`);
+      }
+    }
+
+    // Clear children-before-parents (reverse order) so a lookup/master-detail
+    // child is gone before we delete its parent.
+    for (const objectType of [...objectTypes].reverse()) {
+      await this.clearRecords(handle.connection, objectType);
+    }
+
+    // Insert parents-before-children (forward order); return results per type.
+    const out: Record<string, PreviewOrgWriteResult[]> = {};
+    for (const objectType of objectTypes) {
+      out[objectType] = await this.insertBatchWithRetry(handle.connection, objectType, groups[objectType]);
+    }
+    return out;
+  }
+
+  /**
+   * Delete every existing record of one SObject type from the preview org, so a
+   * subsequent insert yields a clean, non-duplicated seed. Best-effort per
+   * chunk: a delete failure (e.g. a locked row) is logged and skipped rather
+   * than aborting the whole re-seed — worst case a few stale rows survive
+   * alongside the fresh insert, which is preferable to blocking seeding entirely.
+   * `objectType` is assumed already validated by {@link writeToPreviewOrg}.
+   */
+  private async clearRecords(connection: Connection, objectType: string): Promise<void> {
+    let ids: string[];
+    try {
+      const existing = await connection.query<{ Id: string }>(`SELECT Id FROM ${objectType}`);
+      ids = existing.records.map(r => r.Id).filter((id): id is string => Boolean(id));
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      this.logger.warn(`Could not query existing ${objectType} records to clear before reseed: ${message}`);
+      return;
+    }
+    if (ids.length === 0) {
+      return;
+    }
+    let cleared = 0;
+    for (let start = 0; start < ids.length; start += MAX_RECORDS_PER_CREATE_CALL) {
+      const chunk = ids.slice(start, start + MAX_RECORDS_PER_CREATE_CALL);
+      try {
+        await connection.sobject(objectType).destroy(chunk as never);
+        cleared += chunk.length;
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        this.logger.warn(`Failed to clear a chunk of ${objectType} records before reseed: ${message}`);
+      }
+    }
+    this.logger.info('Cleared existing preview-org records before reseed', { objectType, cleared });
   }
 
   /**
@@ -457,6 +529,15 @@ export class OrgManager {
     this.logger.info(`Deleted ${matching.length} preview org(s)`);
   }
 }
+
+/**
+ * Whether a string is a syntactically valid SObject API name — letters, digits,
+ * and underscores only (covers standard names like `Account` and custom ones
+ * like `My_Object__c`). Used to guard `writeToPreviewOrg`'s clear step, which
+ * interpolates the name into a SOQL `FROM` clause; rejecting anything else keeps
+ * that interpolation from being an injection vector.
+ */
+const isValidSObjectName = (name: string): boolean => /^[A-Za-z0-9_]+$/.test(name);
 
 /**
  * Map a jsforce `SaveResult` to the public {@link PreviewOrgWriteResult}, so the

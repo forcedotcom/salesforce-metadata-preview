@@ -844,7 +844,19 @@ describe('OrgManager', () => {
      * refresh-on-fetch reuse path as the rest of the suite (CREATED + fresh
      * token → Connection.create → refreshAuth liveness probe passes).
      */
-    const setupLiveOrg = (createImpl: (records: unknown) => Promise<unknown>) => {
+    /**
+     * Stand up a live preview org whose Connection's `sobject(type).create` is
+     * driven by `createImpl`, so tests control insert outcomes. Also wires the
+     * clear step: `query` resolves the ids named in `existingByType` (default:
+     * none, so clear is a no-op) and `sobject(type).destroy` records the ids it
+     * was asked to delete. `create`/`destroy`/`query` are shared across object
+     * types; `sobject.mock.calls` records the type per call so tests can assert
+     * clear/insert order across multiple types.
+     */
+    const setupLiveOrg = (
+      createImpl: (records: unknown, type: string) => Promise<unknown>,
+      existingByType: Record<string, string[]> = {}
+    ) => {
       const record = baseRecord();
       const storage = createStorage([record]);
       const { conn } = createSourceConnection('00Dsrc000000000AAA', async () => ({
@@ -852,35 +864,98 @@ describe('OrgManager', () => {
         AccessToken: 'FRESH-token',
         LoginUrl: 'https://fresh.my.salesforce.com'
       }));
-      const create = jest.fn(createImpl);
-      const sobject = jest.fn((_type: string) => ({ create }));
+      // Track the type of the current sobject(type) call so create/destroy can
+      // resolve the right per-type behavior even though the fns are shared.
+      let currentType = '';
+      const create = jest.fn((records: unknown) => createImpl(records, currentType));
+      const destroy = jest.fn(async (_ids: unknown) => undefined);
+      const sobject = jest.fn((type: string) => {
+        currentType = type;
+        return { create, destroy };
+      });
+      const query = jest.fn(async (soql: string) => {
+        // SELECT Id FROM <Type>
+        const type = soql.trim().split(/\s+/).pop() ?? '';
+        const ids = existingByType[type] ?? [];
+        return { records: ids.map(Id => ({ Id })) };
+      });
       jest.spyOn(AuthInfo, 'create').mockResolvedValue({ update: jest.fn() } as any);
       jest
         .spyOn(Connection, 'create')
-        .mockResolvedValue({ refreshAuth: jest.fn(async () => undefined), sobject } as any);
+        .mockResolvedValue({ refreshAuth: jest.fn(async () => undefined), sobject, query } as any);
       const manager = new OrgManager(storage, async () => conn, createUiService(), logger);
-      return { manager, create, sobject };
+      return { manager, create, destroy, sobject, query };
     };
 
     const ok = (id: string) => ({ success: true, id, errors: [] });
     const fail = (errorCode: string, message: string) => ({ success: false, errors: [{ errorCode, message }] });
 
-    it('inserts records for the given object type and returns per-record results in order', async () => {
+    it('inserts records for the given object type and returns per-record results keyed by type', async () => {
       const { manager, sobject } = setupLiveOrg(async records => (records as unknown[]).map((_, i) => ok(`00${i}`)));
 
-      const result = await manager.writeToPreviewOrg('Account', [{ Name: 'Acme' }, { Name: 'Globex' }]);
+      const result = await manager.writeToPreviewOrg({ Account: [{ Name: 'Acme' }, { Name: 'Globex' }] });
 
+      // No existing records → clear step queries but never calls sobject().destroy,
+      // so sobject() is invoked once, for the insert.
       expect(sobject.mock.calls.map(c => c[0])).toEqual(['Account']);
-      expect(result).toEqual([
-        { success: true, id: '000' },
-        { success: true, id: '001' }
-      ]);
+      expect(result).toEqual({
+        Account: [
+          { success: true, id: '000' },
+          { success: true, id: '001' }
+        ]
+      });
+    });
+
+    it('clears existing records of each type before inserting (replace semantics)', async () => {
+      const { manager, destroy, query } = setupLiveOrg(
+        async records => (records as unknown[]).map((_, i) => ok(`n${i}`)),
+        {
+          Account: ['001OLD1', '001OLD2']
+        }
+      );
+
+      await manager.writeToPreviewOrg({ Account: [{ Name: 'Fresh' }] });
+
+      // Queried existing ids, then destroyed them before the insert.
+      expect(query).toHaveBeenCalledWith('SELECT Id FROM Account');
+      expect(destroy).toHaveBeenCalledTimes(1);
+      expect(destroy.mock.calls[0][0]).toEqual(['001OLD1', '001OLD2']);
+    });
+
+    it('skips destroy when a type has no existing records', async () => {
+      const { manager, destroy } = setupLiveOrg(async records => (records as unknown[]).map(() => ok('n0')));
+
+      await manager.writeToPreviewOrg({ Account: [{ Name: 'A' }] });
+      expect(destroy).not.toHaveBeenCalled();
+    });
+
+    it('clears children-before-parents and inserts parents-before-children across types', async () => {
+      const { manager, sobject } = setupLiveOrg(async records => (records as unknown[]).map(() => ok('id')), {
+        Account: ['001OLD'],
+        Contact: ['003OLD']
+      });
+
+      await manager.writeToPreviewOrg({ Account: [{ Name: 'A' }], Contact: [{ LastName: 'C' }] });
+
+      // Clear order = reverse map order (Contact, Account); insert order = forward (Account, Contact).
+      expect(sobject.mock.calls.map(c => c[0])).toEqual(['Contact', 'Account', 'Account', 'Contact']);
+    });
+
+    it('does not clear or insert when the object name is not a valid SObject API name', async () => {
+      const { manager, destroy, create } = setupLiveOrg(async () => []);
+
+      await expect(manager.writeToPreviewOrg({ 'Account; DROP': [{ Name: 'A' }] })).rejects.toThrow(
+        'Invalid SObject API name'
+      );
+      // Validation runs before any DML — nothing cleared, nothing inserted.
+      expect(destroy).not.toHaveBeenCalled();
+      expect(create).not.toHaveBeenCalled();
     });
 
     it('maps jsforce errorCode to statusCode on failures', async () => {
       const { manager } = setupLiveOrg(async () => [fail('REQUIRED_FIELD_MISSING', 'Required fields are missing')]);
 
-      const results = await manager.writeToPreviewOrg('Account', [{}]);
+      const { Account: results } = await manager.writeToPreviewOrg({ Account: [{}] });
       // Both attempts fail (retry re-runs the same impl), so the record is flagged retried.
       expect(results).toEqual([
         {
@@ -902,7 +977,7 @@ describe('OrgManager', () => {
         return [ok('001')]; // retry batch carries only the previously-failed record
       });
 
-      const results = await manager.writeToPreviewOrg('Account', [{ Name: 'A' }, { Name: 'B' }]);
+      const { Account: results } = await manager.writeToPreviewOrg({ Account: [{ Name: 'A' }, { Name: 'B' }] });
 
       // Two create calls: initial (2 records) + retry (1 record).
       expect(create).toHaveBeenCalledTimes(2);
@@ -914,7 +989,7 @@ describe('OrgManager', () => {
     it('does not retry when every record succeeds on the first attempt', async () => {
       const { manager, create } = setupLiveOrg(async records => (records as unknown[]).map(() => ok('000')));
 
-      await manager.writeToPreviewOrg('Account', [{ Name: 'A' }]);
+      await manager.writeToPreviewOrg({ Account: [{ Name: 'A' }] });
       expect(create).toHaveBeenCalledTimes(1);
     });
 
@@ -923,7 +998,7 @@ describe('OrgManager', () => {
         throw new Error('network blip');
       });
 
-      const results = await manager.writeToPreviewOrg('Account', [{ Name: 'A' }, { Name: 'B' }]);
+      const { Account: results } = await manager.writeToPreviewOrg({ Account: [{ Name: 'A' }, { Name: 'B' }] });
 
       // Every record fails on both attempts (throw), so all are flagged retried.
       expect(results).toEqual([
@@ -932,11 +1007,11 @@ describe('OrgManager', () => {
       ]);
     });
 
-    it('returns an empty results array for no records (no create call)', async () => {
+    it('returns an empty results array for a type with no records (no create call)', async () => {
       const { manager, create } = setupLiveOrg(async () => []);
 
-      const result = await manager.writeToPreviewOrg('Account', []);
-      expect(result).toEqual([]);
+      const result = await manager.writeToPreviewOrg({ Account: [] });
+      expect(result).toEqual({ Account: [] });
       expect(create).not.toHaveBeenCalled();
     });
 
@@ -951,7 +1026,7 @@ describe('OrgManager', () => {
         return (chunk as unknown[]).map((_, i) => ok(String(base + i)));
       });
 
-      const results = await manager.writeToPreviewOrg('Account', records);
+      const { Account: results } = await manager.writeToPreviewOrg({ Account: records });
 
       // Three create calls, chunked 200 / 200 / 50 (never exceeding the ceiling).
       expect(create).toHaveBeenCalledTimes(3);
@@ -977,7 +1052,7 @@ describe('OrgManager', () => {
         return arr.map((_, i) => ok(String(i)));
       });
 
-      const results = await manager.writeToPreviewOrg('Account', records);
+      const { Account: results } = await manager.writeToPreviewOrg({ Account: records });
 
       expect(results).toHaveLength(250);
       // The first 200 (chunk 0) succeeded on the first pass — never retried.
@@ -995,7 +1070,9 @@ describe('OrgManager', () => {
       const { conn } = createSourceConnection('00Dsrc000000000AAA');
       const manager = new OrgManager(storage, async () => conn, createUiService(), logger);
 
-      await expect(manager.writeToPreviewOrg('Account', [{ Name: 'A' }])).rejects.toThrow('No live preview org exists');
+      await expect(manager.writeToPreviewOrg({ Account: [{ Name: 'A' }] })).rejects.toThrow(
+        'No live preview org exists'
+      );
     });
   });
 });

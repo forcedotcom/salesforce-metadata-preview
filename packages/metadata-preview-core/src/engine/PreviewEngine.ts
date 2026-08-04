@@ -409,8 +409,8 @@ export class PreviewEngine {
   }
 
   /**
-   * Insert records of a single SObject type into the current live preview org
-   * for data seeding.
+   * Write records for one or more SObject types into the current live preview
+   * org for data seeding, REPLACING any existing records of each type.
    *
    * Intended for automation (e.g. an Agentforce agent, or an external repo
    * consuming this package directly) that needs to write to an
@@ -420,15 +420,20 @@ export class PreviewEngine {
    * a {@link PreviewOrgExpiredError}, so run `preview()` or `provision()` first
    * to provision one.
    *
-   * Insert-only. The return carries one {@link PreviewOrgWriteResult} per input
-   * record, in input order. Records that fail the first insert are retried once
-   * automatically and flagged `retried`.
+   * **Replace semantics:** for each SObject type in `groups`, existing records
+   * of that type are deleted first, then the supplied records are inserted, so a
+   * re-seed is idempotent (no duplicates, no stale rows) and safe on a reused
+   * preview org. Types are cleared children-first (reverse `groups` order) and
+   * inserted parents-first (forward order). Records that fail the first insert
+   * are retried once automatically and flagged `retried`. See
+   * {@link OrgManager.writeToPreviewOrg} for the full contract.
    *
-   * @param objectType - SObject API name (e.g. `Account`, `My_Object__c`).
-   * @param records - Records to insert for this object type.
+   * @param groups - Map of SObject API name → records to insert for that type.
+   * @returns Map of the same SObject API names → one {@link PreviewOrgWriteResult}
+   *   per input record for that type, in input order.
    */
-  async writeToPreviewOrg(objectType: string, records: SObjectInput[]): Promise<PreviewOrgWriteResult[]> {
-    return this.orgManager.writeToPreviewOrg(objectType, records);
+  async writeToPreviewOrg(groups: Record<string, SObjectInput[]>): Promise<Record<string, PreviewOrgWriteResult[]>> {
+    return this.orgManager.writeToPreviewOrg(groups);
   }
 
   /**
