@@ -3,6 +3,12 @@ import { ILogger } from '../../sdk/logger';
 import { IUIService } from '../../sdk/uiService';
 import { IPreviewStorage, PreviewOrgRecord } from '../../sdk/previewStorage';
 import {
+  SObjectInput,
+  PreviewOrgWriteResult,
+  PreviewOrgWriteResponse,
+  PreviewOrgWriteError
+} from '../../sdk/previewOrgWrite';
+import {
   PreviewOrgExpiredError,
   PreviewOrgTemporarilyUnavailableError,
   PREVIEW_TEMPORARILY_UNAVAILABLE_CODE,
@@ -10,6 +16,18 @@ import {
 } from '../../sdk/previewOrgErrors';
 import { scrubSecrets } from '../utils/utils';
 import { createOrg } from './createOrg';
+
+/**
+ * Salesforce's SObject Collections `create`/`upsert` accept at most 200 records
+ * per call; jsforce rejects (or the API 400s) a larger array. `writeRecords`
+ * therefore slices any input into chunks of this size and issues one DML call
+ * per chunk, so a caller can hand `writeToPreviewOrg` an arbitrarily large
+ * record set without knowing the platform ceiling.
+ */
+const MAX_RECORDS_PER_CALL = 200;
+
+/** Which DML `writeToPreviewOrg` issues for a given object type's records. */
+type WriteOperation = 'insert' | 'upsert';
 
 /** Live credentials for a preview org, used to build a `Connection`. */
 interface PreviewOrgCredentials {
@@ -220,6 +238,226 @@ export class OrgManager {
   }
 
   /**
+   * Write records for one or more SObject types into the current live preview
+   * org for data seeding, upserting the records that carry an `Id` and inserting
+   * those that do not.
+   *
+   * Reuses the exact liveness logic of {@link getOrCreatePreviewOrg} (via
+   * {@link getExistingPreviewOrg}), but NEVER creates an org: if none is
+   * currently live for the source org, throws instead of silently spinning one
+   * up. Writes through the org's non-persisting {@link Connection} — no CLI, and
+   * the access token is never surfaced to the caller.
+   *
+   * **Upsert-or-insert semantics.** The decision is made PER RECORD from the
+   * record itself — this never queries the org for existing rows:
+   * - a record WITH an `Id` → `upsert` keyed on `Id` (the row with that `Id` is
+   *   updated in place, or created if it doesn't exist).
+   * - a record WITHOUT an `Id` → plain `create` (insert) of a new row.
+   *
+   * A single type's `groups` entry may freely mix the two — they are partitioned
+   * internally and each partition is written with its own operation. This never
+   * deletes: rows the caller doesn't reference by `Id` are left untouched.
+   *
+   * **Order.** Types are written in FORWARD `groups` order so parents are written
+   * before children. Cross-type lookup wiring within a child's records still
+   * requires the caller to seed in separate calls (parents first, capture ids,
+   * build children) — batching independent types into one `groups` map does not
+   * let a child in the same map reference a parent written in that same call.
+   *
+   * **Unbounded input:** each type's records may be any length — they are chunked
+   * internally into ≤{@link MAX_RECORDS_PER_CALL}-record calls to respect the
+   * platform's per-call ceiling — so callers never pre-slice.
+   *
+   * **Tool-level retry:** any record that fails the first write is collected and
+   * re-attempted once automatically (via the same operation). The final result
+   * reflects that retry and flags the record with `retried: true`, absorbing
+   * transient failures (row locks, `UNABLE_TO_LOCK_ROW`).
+   *
+   * @param groups - Map of SObject API name → records to write for that type.
+   *   Iteration order defines write order (see **Order** above).
+   * @returns The live preview org's `orgId` plus a map of the same SObject API
+   *   names → one {@link PreviewOrgWriteResult} per input record for that type,
+   *   in input order.
+   * @throws {@link PreviewOrgExpiredError} when no live preview org exists for
+   * the current source org (including when the source connection has no orgId
+   * to key on).
+   * @throws {@link PreviewOrgTemporarilyUnavailableError} (bubbled from the
+   * reuse probe) when the preview service is transiently unavailable.
+   */
+  async writeToPreviewOrg(groups: Record<string, SObjectInput[]>): Promise<PreviewOrgWriteResponse> {
+    const objectTypes = Object.keys(groups);
+    // Validate every SObject name up front (fail before any DML). Names are
+    // interpolated into a SOQL query on the read path, so restrict to the SObject
+    // API-name character set — this also closes the interpolation as an
+    // injection vector.
+    for (const objectType of objectTypes) {
+      if (!isValidSObjectName(objectType)) {
+        throw new Error(`Invalid SObject API name for preview-org write: '${objectType}'`);
+      }
+    }
+
+    // Self-gate via the reuse probe (never creates). A missing/expired org
+    // throws PreviewOrgExpiredError.
+    const { connection, record } = await this.resolveLiveOrg();
+
+    // Write parents-before-children (forward order); return results per type.
+    const records: Record<string, PreviewOrgWriteResult[]> = {};
+    for (const objectType of objectTypes) {
+      records[objectType] = await this.writeBatchWithRetry(connection, objectType, groups[objectType]);
+    }
+    return { orgId: record.orgId, records };
+  }
+
+  /**
+   * Resolve the current live preview org's handle via the reuse probe, throwing
+   * {@link PreviewOrgExpiredError} when none is live. The single self-gate for
+   * the read/write entrypoints; NEVER creates an org.
+   */
+  private async resolveLiveOrg(): Promise<PreviewOrgHandle> {
+    const { handle } = await this.getExistingPreviewOrg();
+    if (!handle) {
+      throw new PreviewOrgExpiredError(
+        'No live preview org exists for the current source org; run a preview to create one first'
+      );
+    }
+    return handle;
+  }
+
+  /**
+   * Write one object type's records, then re-attempt (once) any that failed.
+   *
+   * Each record picks its own operation from whether it carries an `Id`: records
+   * with an `Id` upsert (update in place, keyed on `Id`), records without one
+   * insert. The two partitions are written independently, then their per-record
+   * outcomes are stitched back into the caller's original input order. Any index
+   * that failed the first pass is re-written in a second call (same operation)
+   * and its slot overwritten with the second outcome, flagged `retried: true`,
+   * whether it ultimately succeeded or not. A whole-call throw (e.g. a network
+   * blip) is folded into per-record failures so one bad batch never rejects the
+   * surrounding call.
+   */
+  private async writeBatchWithRetry(
+    connection: Connection,
+    objectType: string,
+    records: SObjectInput[]
+  ): Promise<PreviewOrgWriteResult[]> {
+    if (records.length === 0) {
+      return [];
+    }
+
+    // Partition by Id presence, remembering each record's original index so the
+    // two operations' outcomes can be stitched back into input order.
+    const inserts: Array<{ index: number; record: SObjectInput }> = [];
+    const upserts: Array<{ index: number; record: SObjectInput }> = [];
+    records.forEach((record, index) => {
+      (hasId(record) ? upserts : inserts).push({ index, record });
+    });
+
+    const results = new Array<PreviewOrgWriteResult>(records.length);
+    await Promise.all([
+      this.writePartitionWithRetry(connection, objectType, inserts, 'insert', results),
+      this.writePartitionWithRetry(connection, objectType, upserts, 'upsert', results)
+    ]);
+    return results;
+  }
+
+  /**
+   * Write one partition (all-insert or all-upsert) of an object type's records
+   * with a single retry pass, placing each outcome into `results` at the
+   * record's original index (so a mixed insert/upsert batch reassembles in input
+   * order). No-ops for an empty partition.
+   */
+  private async writePartitionWithRetry(
+    connection: Connection,
+    objectType: string,
+    entries: Array<{ index: number; record: SObjectInput }>,
+    operation: WriteOperation,
+    results: PreviewOrgWriteResult[]
+  ): Promise<void> {
+    if (entries.length === 0) {
+      return;
+    }
+
+    const records = entries.map(e => e.record);
+    const written = await this.writeRecords(connection, objectType, records, operation);
+    entries.forEach((entry, pos) => {
+      results[entry.index] = written[pos];
+    });
+
+    // Collect the entries that failed the first attempt for a single retry pass.
+    const retryEntries = entries.filter((_, pos) => !written[pos].success);
+    if (retryEntries.length === 0) {
+      return;
+    }
+
+    this.logger.info('Retrying failed writes once', { objectType, operation, retryCount: retryEntries.length });
+    const retryResults = await this.writeRecords(
+      connection,
+      objectType,
+      retryEntries.map(e => e.record),
+      operation
+    );
+    retryEntries.forEach((entry, retryPos) => {
+      results[entry.index] = { ...retryResults[retryPos], retried: true };
+    });
+  }
+
+  /**
+   * Write one object type's records via the given operation, chunking into
+   * ≤{@link MAX_RECORDS_PER_CALL}-record calls (the platform's per-call ceiling)
+   * and concatenating outcomes in input order. Maps jsforce `SaveResult`s to
+   * {@link PreviewOrgWriteResult}s.
+   *
+   * A thrown call (auth/transport) degrades to a uniform failure per record so
+   * the retry/bulk layers stay total. Degradation is scoped to the chunk that
+   * threw: one bad chunk fails only its own records, and the surrounding chunks'
+   * real outcomes are preserved — a transient blip on chunk 3 doesn't discard
+   * chunks 1–2's successes.
+   */
+  private async writeRecords(
+    connection: Connection,
+    objectType: string,
+    records: SObjectInput[],
+    operation: WriteOperation
+  ): Promise<PreviewOrgWriteResult[]> {
+    const results: PreviewOrgWriteResult[] = [];
+    for (let start = 0; start < records.length; start += MAX_RECORDS_PER_CALL) {
+      const chunk = records.slice(start, start + MAX_RECORDS_PER_CALL);
+      results.push(...(await this.writeChunk(connection, objectType, chunk, operation)));
+    }
+    return results;
+  }
+
+  /**
+   * Single DML call for one object-type chunk (≤{@link MAX_RECORDS_PER_CALL}
+   * records): `create` for insert, `upsert` keyed on `Id` for upsert. Maps
+   * jsforce `SaveResult`s to {@link PreviewOrgWriteResult}s; a thrown call
+   * degrades to a uniform failure per record in the chunk.
+   */
+  private async writeChunk(
+    connection: Connection,
+    objectType: string,
+    records: SObjectInput[],
+    operation: WriteOperation
+  ): Promise<PreviewOrgWriteResult[]> {
+    try {
+      // Passing an array yields SaveResult[] in input order; normalize the
+      // single-element case (jsforce may hand back a lone object) to an array.
+      const sobject = connection.sobject(objectType);
+      const raw =
+        operation === 'upsert'
+          ? await sobject.upsert(records as never, 'Id' as never)
+          : await sobject.create(records as never);
+      const saveResults = Array.isArray(raw) ? raw : [raw];
+      return saveResults.map(toWriteResult);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      const failure: PreviewOrgWriteError = { message };
+      return records.map(() => ({ success: false, errors: [failure] }));
+    }
+  }
+
+  /**
    * Whether a reusable preview org already exists for the current source org +
    * project, judged by the persisted record alone — no network round-trip.
    *
@@ -316,6 +554,45 @@ export class OrgManager {
     this.logger.info(`Deleted ${matching.length} preview org(s)`);
   }
 }
+
+/**
+ * Whether a string is a syntactically valid SObject API name — letters, digits,
+ * and underscores only (covers standard names like `Account` and custom ones
+ * like `My_Object__c`). Used to guard the SObject names interpolated into the
+ * `SELECT Id FROM <name>` existence query, so rejecting anything else keeps that
+ * interpolation from being an injection vector.
+ */
+const isValidSObjectName = (name: string): boolean => /^[A-Za-z0-9_]+$/.test(name);
+
+/**
+ * Whether a record carries a non-empty `Id`, which decides its write operation:
+ * a record with an `Id` is upserted (updated in place), one without is inserted.
+ * Guards against a blank/whitespace `Id` that would upsert against nothing.
+ */
+const hasId = (record: SObjectInput): boolean => typeof record.Id === 'string' && record.Id.trim().length > 0;
+
+/**
+ * Map a jsforce `SaveResult` to the public {@link PreviewOrgWriteResult}, so the
+ * host/agent-facing API stays decoupled from jsforce's DML types. jsforce names
+ * its per-error code `errorCode`; the public type exposes it as `statusCode`.
+ */
+const toWriteResult = (raw: {
+  success: boolean;
+  id?: string;
+  errors?: Array<{ errorCode?: string; statusCode?: string; message: string; fields?: string[] }>;
+}): PreviewOrgWriteResult => {
+  if (raw.success && raw.id) {
+    return { success: true, id: raw.id };
+  }
+  return {
+    success: false,
+    errors: (raw.errors ?? []).map(e => ({
+      statusCode: e.errorCode ?? e.statusCode,
+      message: e.message,
+      fields: e.fields
+    }))
+  };
+};
 
 /**
  * Build an in-memory `Connection` from preview-org credentials without touching

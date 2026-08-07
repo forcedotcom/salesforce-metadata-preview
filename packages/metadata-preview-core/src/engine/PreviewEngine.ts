@@ -4,6 +4,7 @@ import { PreviewContext } from '../sdk/previewContext';
 import { PreviewPlugin, PluginProjectFiles } from '../sdk/previewPlugin';
 import { PreviewResult, PreviewProvisionResult, PreviewDeployResult, PreviewAppUrlResult } from '../sdk/previewResult';
 import { isPreviewOrgError } from '../sdk/previewOrgErrors';
+import { SObjectInput, PreviewOrgWriteResponse } from '../sdk/previewOrgWrite';
 import { OrgManager } from '../runtime/orgManager/orgManager';
 import { PreviewOrchestrator } from '../runtime/orchestrator/previewOrchestrator';
 import { StepName } from '../runtime/orchestrator/steps/stepNameEnum';
@@ -405,5 +406,37 @@ export class PreviewEngine {
    */
   async hasValidPreviewOrg(): Promise<boolean> {
     return this.orgManager.hasValidPreviewOrg();
+  }
+
+  /**
+   * Write records for one or more SObject types into the current live preview
+   * org for data seeding, upserting the records that carry an `Id` and inserting
+   * those that do not.
+   *
+   * Intended for automation (e.g. an Agentforce agent, or an external repo
+   * consuming this package directly) that needs to write to an
+   * already-provisioned preview org. It authenticates against the live org
+   * behind the scenes — the access token is never exposed — and does NOT create
+   * an org: if no live preview org exists for the current source org it throws
+   * a {@link PreviewOrgExpiredError}, so run `preview()` or `provision()` first
+   * to provision one.
+   *
+   * **Upsert-or-insert semantics:** the operation is chosen PER RECORD from the
+   * record itself — a record WITH an `Id` is UPSERTED (updated in place, keyed on
+   * that `Id`) and a record WITHOUT one is INSERTED as a new row. A single type's
+   * records may mix the two. This never deletes — rows not referenced by `Id` are
+   * left untouched. Types are written parents-first (forward `groups` order).
+   * Records that fail the first write are retried once automatically and flagged
+   * `retried`. See {@link OrgManager.writeToPreviewOrg} for the full contract.
+   *
+   * @param groups - Map of SObject API name → records to write for that type.
+   * @returns The live preview org's `orgId` plus a map of the same SObject API
+   *   names → one {@link PreviewOrgWriteResult} per input record for that type,
+   *   in input order.
+   * @throws {@link PreviewOrgExpiredError} when no live preview org exists for
+   * the current source org (run `preview()` or `provision()` first).
+   */
+  async writeToPreviewOrg(groups: Record<string, SObjectInput[]>): Promise<PreviewOrgWriteResponse> {
+    return this.orgManager.writeToPreviewOrg(groups);
   }
 }

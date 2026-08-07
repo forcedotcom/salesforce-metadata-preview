@@ -799,6 +799,39 @@ describe('PreviewEngine', () => {
     expect(hasValidPreviewOrg).toHaveBeenCalled();
   });
 
+  it('writeToPreviewOrg delegates the groups map straight to OrgManager and returns its {orgId, records}', async () => {
+    const response = { orgId: '00Dxx', records: { Account: [{ success: true, id: '001' }] } };
+    const writeToPreviewOrg = jest.fn().mockResolvedValue(response);
+    MockedOrgManager.prototype.writeToPreviewOrg = writeToPreviewOrg;
+
+    const engine = new PreviewEngine({
+      storage: createStorage(),
+      projectFiles: createProjectFiles(),
+      getSourceConnection: async () => ({}) as Connection
+    });
+
+    const groups = { Account: [{ Name: 'Acme' }] };
+    const result = await engine.writeToPreviewOrg(groups);
+    // The engine no longer pre-resolves a handle — the manager self-gates.
+    expect(writeToPreviewOrg).toHaveBeenCalledWith(groups);
+    expect(result).toEqual(response);
+  });
+
+  it('writeToPreviewOrg propagates the OrgManager throw when no live preview org exists', async () => {
+    const writeToPreviewOrg = jest.fn().mockRejectedValue(new Error('No live preview org exists'));
+    MockedOrgManager.prototype.writeToPreviewOrg = writeToPreviewOrg;
+
+    const engine = new PreviewEngine({
+      storage: createStorage(),
+      projectFiles: createProjectFiles(),
+      getSourceConnection: async () => ({}) as Connection
+    });
+
+    await expect(engine.writeToPreviewOrg({ Account: [{ Name: 'Acme' }] })).rejects.toThrow(
+      'No live preview org exists'
+    );
+  });
+
   // --- Split API: provision / deploy / resolveAppUrl (W-23459810) ---
 
   const RECORD: PreviewOrgRecord = { orgId: 'org', username: 'u', recordId: 'rec', instanceUrl: 'i' };

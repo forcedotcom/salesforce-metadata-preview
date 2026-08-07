@@ -836,4 +836,281 @@ describe('OrgManager', () => {
       await expect(manager.hasValidPreviewOrg()).resolves.toBe(true);
     });
   });
+
+  describe('writeToPreviewOrg', () => {
+    /**
+     * Stand up a live preview org whose Connection's `sobject(type).create` and
+     * `sobject(type).upsert` are driven by `writeImpl`, so tests control DML
+     * outcomes. Reuses the same refresh-on-fetch reuse path as the rest of the
+     * suite (CREATED + fresh token → Connection.create → refreshAuth liveness
+     * probe passes).
+     *
+     * `query` resolves the ids named in `existingByType` (default: none, so the
+     * write path picks `insert`); a non-empty entry makes it pick `upsert` and
+     * supplies the Ids reused as the upsert match key. `writeImpl` receives the
+     * chunk, the current object type, and the operation ('insert' | 'upsert') so
+     * tests can assert per-operation behavior. `create`/`upsert`/`query` are
+     * shared across object types; `sobject.mock.calls` records the type per call
+     * so tests can assert write order across multiple types.
+     */
+    const setupLiveOrg = (
+      writeImpl: (records: unknown, type: string, operation: 'insert' | 'upsert') => Promise<unknown>
+    ) => {
+      const record = baseRecord();
+      const storage = createStorage([record]);
+      const { conn } = createSourceConnection('00Dsrc000000000AAA', async () => ({
+        Status: 'CREATED',
+        AccessToken: 'FRESH-token',
+        LoginUrl: 'https://fresh.my.salesforce.com'
+      }));
+      // Track the type of the current sobject(type) call so create/upsert can
+      // resolve the right per-type behavior even though the fns are shared.
+      let currentType = '';
+      const create = jest.fn((records: unknown) => writeImpl(records, currentType, 'insert'));
+      const upsert = jest.fn((records: unknown, _extIdField: unknown) => writeImpl(records, currentType, 'upsert'));
+      const sobject = jest.fn((type: string) => {
+        currentType = type;
+        return { create, upsert };
+      });
+      // The write path never queries the org; a query() is provided only so a
+      // stray call would be observable rather than crashing.
+      const query = jest.fn(async () => ({ records: [] }));
+      jest.spyOn(AuthInfo, 'create').mockResolvedValue({ update: jest.fn() } as any);
+      jest
+        .spyOn(Connection, 'create')
+        .mockResolvedValue({ refreshAuth: jest.fn(async () => undefined), sobject, query } as any);
+      const manager = new OrgManager(storage, async () => conn, createUiService(), logger);
+      return { manager, create, upsert, sobject, query };
+    };
+
+    const ok = (id: string) => ({ success: true, id, errors: [] });
+    const fail = (errorCode: string, message: string) => ({ success: false, errors: [{ errorCode, message }] });
+
+    it('returns the live orgId alongside the per-type record results', async () => {
+      const { manager } = setupLiveOrg(async records => (records as unknown[]).map((_, i) => ok(`00${i}`)));
+
+      const result = await manager.writeToPreviewOrg({ Account: [{ Name: 'Acme' }] });
+
+      // orgId comes from the resolved live-org record (baseRecord's orgId).
+      expect(result.orgId).toBe('00Dprv000000000AAA');
+      expect(result.records).toEqual({ Account: [{ success: true, id: '000' }] });
+    });
+
+    it('inserts Id-less records (create, not upsert) and never queries the org', async () => {
+      const { manager, sobject, create, upsert, query } = setupLiveOrg(async records =>
+        (records as unknown[]).map((_, i) => ok(`00${i}`))
+      );
+
+      const { records } = await manager.writeToPreviewOrg({ Account: [{ Name: 'Acme' }, { Name: 'Globex' }] });
+
+      // Records carry no Id → insert path (create, not upsert). sobject() is
+      // invoked once, for the write; the org is never queried.
+      expect(sobject.mock.calls.map(c => c[0])).toEqual(['Account']);
+      expect(create).toHaveBeenCalledTimes(1);
+      expect(upsert).not.toHaveBeenCalled();
+      expect(query).not.toHaveBeenCalled();
+      expect(records).toEqual({
+        Account: [
+          { success: true, id: '000' },
+          { success: true, id: '001' }
+        ]
+      });
+    });
+
+    it('upserts (keyed on Id) the records that carry an Id', async () => {
+      const { manager, create, upsert, query } = setupLiveOrg(async records =>
+        (records as unknown[]).map((_, i) => ok(`n${i}`))
+      );
+
+      await manager.writeToPreviewOrg({ Account: [{ Id: '001OLD1', Name: 'Fresh' }] });
+
+      // Record carries an Id → upsert (never insert), keyed on Id. The org is
+      // never queried to make this decision.
+      expect(query).not.toHaveBeenCalled();
+      expect(create).not.toHaveBeenCalled();
+      expect(upsert).toHaveBeenCalledTimes(1);
+      expect(upsert.mock.calls[0][0]).toEqual([{ Id: '001OLD1', Name: 'Fresh' }]);
+      expect(upsert.mock.calls[0][1]).toBe('Id');
+    });
+
+    it('partitions a mixed batch: Id-bearing records upsert, Id-less records insert', async () => {
+      const { manager, create, upsert } = setupLiveOrg(async records =>
+        (records as unknown[]).map((_, i) => ok(`n${i}`))
+      );
+
+      const { records } = await manager.writeToPreviewOrg({
+        Account: [{ Id: '001OLD1', Name: 'A' }, { Name: 'B' }, { Id: '001OLD2', Name: 'C' }]
+      });
+
+      // Id-bearing records go to upsert; Id-less to insert.
+      expect(upsert.mock.calls[0][0]).toEqual([
+        { Id: '001OLD1', Name: 'A' },
+        { Id: '001OLD2', Name: 'C' }
+      ]);
+      expect(create.mock.calls[0][0]).toEqual([{ Name: 'B' }]);
+      // Outcomes are stitched back into the original input order.
+      expect(records.Account).toHaveLength(3);
+    });
+
+    it('treats a blank/whitespace Id as insert (not upsert)', async () => {
+      const { manager, create, upsert } = setupLiveOrg(async records => (records as unknown[]).map(() => ok('n0')));
+
+      await manager.writeToPreviewOrg({ Account: [{ Id: '   ', Name: 'A' }] });
+
+      expect(create).toHaveBeenCalledTimes(1);
+      expect(upsert).not.toHaveBeenCalled();
+    });
+
+    it('does not mutate the caller-supplied records', async () => {
+      const { manager } = setupLiveOrg(async records => (records as unknown[]).map(() => ok('n0')));
+
+      const input = { Id: '001OLD1', Name: 'A' };
+      await manager.writeToPreviewOrg({ Account: [input] });
+      expect(input).toEqual({ Id: '001OLD1', Name: 'A' });
+    });
+
+    it('writes parents-before-children across types', async () => {
+      const { manager, sobject } = setupLiveOrg(async records => (records as unknown[]).map(() => ok('id')));
+
+      await manager.writeToPreviewOrg({ Account: [{ Name: 'A' }], Contact: [{ LastName: 'C' }] });
+
+      // Write order = forward map order (Account then Contact).
+      expect(sobject.mock.calls.map(c => c[0])).toEqual(['Account', 'Contact']);
+    });
+
+    it('does not write when the object name is not a valid SObject API name', async () => {
+      const { manager, create, upsert } = setupLiveOrg(async () => []);
+
+      await expect(manager.writeToPreviewOrg({ 'Account; DROP': [{ Name: 'A' }] })).rejects.toThrow(
+        'Invalid SObject API name'
+      );
+      // Validation runs before any DML — nothing written.
+      expect(create).not.toHaveBeenCalled();
+      expect(upsert).not.toHaveBeenCalled();
+    });
+
+    it('maps jsforce errorCode to statusCode on failures', async () => {
+      const { manager } = setupLiveOrg(async () => [fail('REQUIRED_FIELD_MISSING', 'Required fields are missing')]);
+
+      const { records } = await manager.writeToPreviewOrg({ Account: [{}] });
+      // Both attempts fail (retry re-runs the same impl), so the record is flagged retried.
+      expect(records.Account).toEqual([
+        {
+          success: false,
+          errors: [{ statusCode: 'REQUIRED_FIELD_MISSING', message: 'Required fields are missing', fields: undefined }],
+          retried: true
+        }
+      ]);
+    });
+
+    it('retries only the failed records once and flags them retried on recovery', async () => {
+      // First attempt: record 0 ok, record 1 fails. Retry pass (just record 1) succeeds.
+      let attempt = 0;
+      const { manager, create } = setupLiveOrg(async records => {
+        attempt += 1;
+        if (attempt === 1) {
+          return (records as unknown[]).map((_, i) => (i === 1 ? fail('UNABLE_TO_LOCK_ROW', 'locked') : ok('000')));
+        }
+        return [ok('001')]; // retry batch carries only the previously-failed record
+      });
+
+      const { records } = await manager.writeToPreviewOrg({ Account: [{ Name: 'A' }, { Name: 'B' }] });
+
+      // Two create calls: initial (2 records) + retry (1 record).
+      expect(create).toHaveBeenCalledTimes(2);
+      expect((create.mock.calls[1][0] as unknown[]).length).toBe(1);
+      expect(records.Account[0]).toEqual({ success: true, id: '000' });
+      expect(records.Account[1]).toEqual({ success: true, id: '001', retried: true });
+    });
+
+    it('does not retry when every record succeeds on the first attempt', async () => {
+      const { manager, create } = setupLiveOrg(async records => (records as unknown[]).map(() => ok('000')));
+
+      await manager.writeToPreviewOrg({ Account: [{ Name: 'A' }] });
+      expect(create).toHaveBeenCalledTimes(1);
+    });
+
+    it('degrades a thrown write call into per-record failures instead of rejecting', async () => {
+      const { manager } = setupLiveOrg(async () => {
+        throw new Error('network blip');
+      });
+
+      const { records } = await manager.writeToPreviewOrg({ Account: [{ Name: 'A' }, { Name: 'B' }] });
+
+      // Every record fails on both attempts (throw), so all are flagged retried.
+      expect(records.Account).toEqual([
+        { success: false, errors: [{ message: 'network blip' }], retried: true },
+        { success: false, errors: [{ message: 'network blip' }], retried: true }
+      ]);
+    });
+
+    it('returns an empty results array for a type with no records (no write call)', async () => {
+      const { manager, create, upsert } = setupLiveOrg(async () => []);
+
+      const { records } = await manager.writeToPreviewOrg({ Account: [] });
+      expect(records).toEqual({ Account: [] });
+      expect(create).not.toHaveBeenCalled();
+      expect(upsert).not.toHaveBeenCalled();
+    });
+
+    it('chunks >200 records into multiple write calls and returns results in input order', async () => {
+      // 450 records → 200 + 200 + 50 across three create calls. Each call's
+      // SaveResults are keyed off the record's own index so we can assert order.
+      const records = Array.from({ length: 450 }, (_, i) => ({ Name: `R${i}` }));
+      let seen = 0;
+      const { manager, create } = setupLiveOrg(async chunk => {
+        const base = seen;
+        seen += (chunk as unknown[]).length;
+        return (chunk as unknown[]).map((_, i) => ok(String(base + i)));
+      });
+
+      const { records: out } = await manager.writeToPreviewOrg({ Account: records });
+
+      // Three create calls, chunked 200 / 200 / 50 (never exceeding the ceiling).
+      expect(create).toHaveBeenCalledTimes(3);
+      expect((create.mock.calls[0][0] as unknown[]).length).toBe(200);
+      expect((create.mock.calls[1][0] as unknown[]).length).toBe(200);
+      expect((create.mock.calls[2][0] as unknown[]).length).toBe(50);
+      // One result per input record, in input order, with no retry (all ok).
+      expect(out.Account).toHaveLength(450);
+      expect(out.Account[0]).toEqual({ success: true, id: '0' });
+      expect(out.Account[449]).toEqual({ success: true, id: '449' });
+    });
+
+    it('a thrown chunk fails only its own records; other chunks keep their real outcomes', async () => {
+      // 250 records → chunk 0 (200) succeeds, chunk 1 (50) throws on the first
+      // pass. The 50 failed records retry as their own single pass (≤200), so
+      // they end up flagged retried; the 200 successes are untouched.
+      const records = Array.from({ length: 250 }, (_, i) => ({ Name: `R${i}` }));
+      const { manager, create } = setupLiveOrg(async chunk => {
+        const arr = chunk as unknown[];
+        if (arr.length === 50) {
+          throw new Error('chunk blip');
+        }
+        return arr.map((_, i) => ok(String(i)));
+      });
+
+      const { records: out } = await manager.writeToPreviewOrg({ Account: records });
+
+      expect(out.Account).toHaveLength(250);
+      // The first 200 (chunk 0) succeeded on the first pass — never retried.
+      expect(out.Account[0]).toEqual({ success: true, id: '0' });
+      expect(out.Account[199]).toEqual({ success: true, id: '199' });
+      // The last 50 (chunk 1) threw on both the initial and the retry pass.
+      expect(out.Account[200]).toEqual({ success: false, errors: [{ message: 'chunk blip' }], retried: true });
+      expect(out.Account[249]).toEqual({ success: false, errors: [{ message: 'chunk blip' }], retried: true });
+      // Calls: initial 200-chunk (ok) + initial 50-chunk (throw) + retry 50-chunk (throw) = 3.
+      expect(create).toHaveBeenCalledTimes(3);
+    });
+
+    it('throws PreviewOrgExpiredError when no live preview org exists', async () => {
+      const storage = createStorage([]);
+      const { conn } = createSourceConnection('00Dsrc000000000AAA');
+      const manager = new OrgManager(storage, async () => conn, createUiService(), logger);
+
+      await expect(manager.writeToPreviewOrg({ Account: [{ Name: 'A' }] })).rejects.toThrow(
+        'No live preview org exists'
+      );
+    });
+  });
 });
