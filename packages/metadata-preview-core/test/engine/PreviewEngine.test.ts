@@ -339,7 +339,7 @@ describe('PreviewEngine', () => {
     expect(result.fixable).toBe(true);
   });
 
-  it('preview happy path returns {status: "ok", frontdoorUrl} after orchestrator setup', async () => {
+  it('preview happy path returns {status: "ok", frontdoorUrl, orgId, deployed} after orchestrator setup', async () => {
     const plugin = {
       metadata: { id: 'p', assignPermsets: true },
       getMetadataUIURL: jest.fn().mockResolvedValue('/lightning/setup/foo')
@@ -356,7 +356,7 @@ describe('PreviewEngine', () => {
     const reportFinal = jest.fn();
     const setupSpy = jest
       .fn()
-      .mockResolvedValue({ ok: true, handle: { connection, record, stagePlanner: { reportFinal } } });
+      .mockResolvedValue({ ok: true, handle: { connection, record, stagePlanner: { reportFinal }, deployed: true } });
     MockedOrchestrator.prototype.setupPreviewOrg = setupSpy;
 
     const getFrontdoorUrl = jest.fn().mockResolvedValue('https://example.salesforce.com/secur/frontdoor.jsp');
@@ -383,9 +383,13 @@ describe('PreviewEngine', () => {
       expect.objectContaining({ readFile: expect.any(Function) })
     );
     expect(getFrontdoorUrl).toHaveBeenCalledWith('/lightning/setup/foo');
+    // orgId (from the record) + deployed (whether DeployMetadata ran) ride out on
+    // the ok result so a host can gate a seed-staleness warning on them.
     expect(result).toEqual({
       status: 'ok',
-      frontdoorUrl: 'https://example.salesforce.com/secur/frontdoor.jsp'
+      frontdoorUrl: 'https://example.salesforce.com/secur/frontdoor.jsp',
+      orgId: 'org',
+      deployed: true
     });
   });
 
@@ -680,7 +684,7 @@ describe('PreviewEngine', () => {
       const reportFinal = jest.fn();
       MockedOrchestrator.prototype.setupPreviewOrg = jest
         .fn()
-        .mockResolvedValue({ ok: true, handle: { connection, record, stagePlanner: { reportFinal } } });
+        .mockResolvedValue({ ok: true, handle: { connection, record, stagePlanner: { reportFinal }, deployed: true } });
       MockedOrgUtilsImpl.prototype.getFrontdoorUrl = jest
         .fn()
         .mockResolvedValue('https://x.salesforce.com/secur/frontdoor.jsp?retURL=/lightning/page/home');
@@ -706,7 +710,9 @@ describe('PreviewEngine', () => {
       );
       expect(result).toEqual({
         status: 'ok',
-        frontdoorUrl: 'https://x.salesforce.com/secur/frontdoor.jsp?retURL=/lightning/page/home'
+        frontdoorUrl: 'https://x.salesforce.com/secur/frontdoor.jsp?retURL=/lightning/page/home',
+        orgId: 'org',
+        deployed: true
       });
     });
 
@@ -719,7 +725,10 @@ describe('PreviewEngine', () => {
       const record: PreviewOrgRecord = { orgId: 'org', username: 'u', recordId: 'rec', instanceUrl: 'i' };
       MockedOrchestrator.prototype.setupPreviewOrg = jest
         .fn()
-        .mockResolvedValue({ ok: true, handle: { connection, record, stagePlanner: { reportFinal: jest.fn() } } });
+        .mockResolvedValue({
+          ok: true,
+          handle: { connection, record, stagePlanner: { reportFinal: jest.fn() }, deployed: true }
+        });
       MockedOrgUtilsImpl.prototype.getFrontdoorUrl = jest.fn().mockResolvedValue('https://x/secur/frontdoor.jsp');
 
       const engine = new PreviewEngine({
@@ -731,7 +740,12 @@ describe('PreviewEngine', () => {
 
       const result = await engine.preview({ filePath: undefined });
       expect(getPluginById).toHaveBeenCalledWith('salesforce.home');
-      expect(result).toEqual({ status: 'ok', frontdoorUrl: 'https://x/secur/frontdoor.jsp' });
+      expect(result).toEqual({
+        status: 'ok',
+        frontdoorUrl: 'https://x/secur/frontdoor.jsp',
+        orgId: 'org',
+        deployed: true
+      });
     });
 
     it('defensively returns {status:"no-plugin"} if the home plugin is missing from the registry', async () => {

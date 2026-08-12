@@ -451,7 +451,10 @@ export class OrgManager {
       const saveResults = Array.isArray(raw) ? raw : [raw];
       return saveResults.map(toWriteResult);
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
+      // Library/transport error messages are out of our control and may embed a
+      // token or instance credential; scrub before handing them back to the
+      // caller, matching the read path (see getExistingPreviewOrg).
+      const message = scrubSecrets(error instanceof Error ? error.message : String(error));
       const failure: PreviewOrgWriteError = { message };
       return records.map(() => ({ success: false, errors: [failure] }));
     }

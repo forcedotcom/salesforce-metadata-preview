@@ -48,11 +48,19 @@ export type PreviewFailure = {
  * messages are still surfaced via {@link IUIService} — this type is purely
  * for programmatic routing (HTTP status codes, telemetry buckets, etc.).
  *
- *  - `ok` — pipeline succeeded; `frontdoorUrl` is ready to open.
+ *  - `ok` — pipeline succeeded; `frontdoorUrl` is ready to open. `orgId` is the
+ *    live preview org's id, and `deployed` is `true` when THIS run performed a
+ *    metadata deploy (fresh org, or a dirty org whose metadata changed) versus
+ *    reusing an already-deployed org. A host pairs the two to detect stale seed
+ *    data: seed data belongs to a specific `orgId`, so a redeploy (`deployed`)
+ *    into the org that holds it (`orgId` matches a prior seed) means the shape
+ *    the data was generated against may have changed — see the metadata-preview
+ *    extension's success-panel staleness warning.
  *  - `no-plugin` — no registered plugin matches the file path.
  *  - `failed` — see {@link PreviewFailure}.
  */
-export type PreviewResult = { status: 'ok'; frontdoorUrl: string } | { status: 'no-plugin' } | PreviewFailure;
+export type PreviewResult =
+  { status: 'ok'; frontdoorUrl: string; orgId: string; deployed: boolean } | { status: 'no-plugin' } | PreviewFailure;
 
 /**
  * Result of {@link PreviewEngine.provision} — get-or-create a preview org for

@@ -162,7 +162,9 @@ export class PreviewEngine {
    * for VS Code). User-facing error messages are still surfaced via
    * {@link IUIService}; the discriminator is purely for programmatic routing.
    *
-   *  - `{ status: 'ok', frontdoorUrl }` — pipeline succeeded; open the URL.
+   *  - `{ status: 'ok', frontdoorUrl, orgId, deployed }` — pipeline succeeded;
+   *    open the URL. `orgId`/`deployed` let a host detect stale seed data (see
+   *    {@link PreviewResult}).
    *  - `{ status: 'no-plugin' }` — no plugin handles the file (404 / 422).
    *  - `{ status: 'failed', reason }` — pipeline threw or a step failed (5xx).
    *
@@ -235,7 +237,12 @@ export class PreviewEngine {
       const frontdoorUrl = await this.ui.withProgress('Opening org in browser...', () =>
         orgUtils.getFrontdoorUrl(relativeUrl)
       );
-      return { status: 'ok', frontdoorUrl };
+      return {
+        status: 'ok',
+        frontdoorUrl,
+        orgId: outcome.handle.record.orgId,
+        deployed: outcome.handle.deployed
+      };
     } catch (error) {
       // Log the original throwable before mapping: a step-originated failure
       // already logged itself, but an unexpected throw here (or a non-Error

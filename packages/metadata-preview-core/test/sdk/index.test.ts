@@ -96,7 +96,7 @@ describe('@salesforce/metadata-preview-core public surface', () => {
   });
 
   it('lets a host narrow a PreviewResult discriminated union', () => {
-    const ok: PreviewResult = { status: 'ok', frontdoorUrl: 'https://x' };
+    const ok: PreviewResult = { status: 'ok', frontdoorUrl: 'https://x', orgId: 'org', deployed: true };
     const noPlugin: PreviewResult = { status: 'no-plugin' };
     const failed: PreviewResult = { status: 'failed', reason: 'pipeline-step-x' };
 

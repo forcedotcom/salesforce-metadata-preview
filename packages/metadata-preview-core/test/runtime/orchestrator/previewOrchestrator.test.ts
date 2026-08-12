@@ -112,6 +112,61 @@ describe('PreviewOrchestrator', () => {
     expect(s2.executeMock).toHaveBeenCalledTimes(1);
   });
 
+  it('reports deployed=true when the DeployMetadata step executed', async () => {
+    const orchestrator = new PreviewOrchestrator(
+      { storage: createStorage() } as unknown as OrgManager,
+      createProjectFiles(),
+      createUiService(),
+      logger
+    );
+    const registry = orchestrator.getStepRegistry();
+    registry.clear();
+
+    const getOrCreate = createStep(StepName.GetOrCreateOrg);
+    getOrCreate.executeMock.mockImplementation(async context => {
+      context.connection = {} as Connection;
+      context.record = { orgId: 'x', username: 'u', recordId: 'r', instanceUrl: 'i' } as PreviewOrgRecord;
+      return { success: true };
+    });
+    const deploy = createStep(StepName.DeployMetadata);
+    registry.register(getOrCreate);
+    registry.register(deploy);
+
+    const result = await orchestrator.setupPreviewOrg();
+
+    // The deploy step ran this invocation (fresh/dirty org) → a metadata change
+    // was carried, so the handle's deployed flag is true.
+    expect(result.ok && result.handle.deployed).toBe(true);
+  });
+
+  it('reports deployed=false when the DeployMetadata step was skipped (warm reuse)', async () => {
+    const orchestrator = new PreviewOrchestrator(
+      { storage: createStorage() } as unknown as OrgManager,
+      createProjectFiles(),
+      createUiService(),
+      logger
+    );
+    const registry = orchestrator.getStepRegistry();
+    registry.clear();
+
+    const getOrCreate = createStep(StepName.GetOrCreateOrg);
+    getOrCreate.executeMock.mockImplementation(async context => {
+      context.connection = {} as Connection;
+      context.record = { orgId: 'x', username: 'u', recordId: 'r', instanceUrl: 'i' } as PreviewOrgRecord;
+      return { success: true };
+    });
+    const deploy = createStep(StepName.DeployMetadata);
+    // Already-deployed warm reuse: the deploy step skips, so no metadata change.
+    deploy.shouldExecuteMock.mockReturnValue(false);
+    registry.register(getOrCreate);
+    registry.register(deploy);
+
+    const result = await orchestrator.setupPreviewOrg();
+
+    expect(deploy.executeMock).not.toHaveBeenCalled();
+    expect(result.ok && result.handle.deployed).toBe(false);
+  });
+
   it('skips steps when shouldExecute is false', async () => {
     const orchestrator = new PreviewOrchestrator(
       { storage: createStorage() } as unknown as OrgManager,

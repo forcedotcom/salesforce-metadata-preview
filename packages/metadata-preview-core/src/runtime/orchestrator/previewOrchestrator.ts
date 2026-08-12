@@ -26,6 +26,14 @@ export interface PreviewSetupHandle {
    * "Grabbing the metadata URL..." stage through it after setup succeeds.
    */
   stagePlanner: StagePlanner;
+  /**
+   * Whether the DeployMetadata step actually RAN this invocation (a fresh or
+   * dirty org), versus being skipped for an already-deployed warm reuse — i.e.
+   * whether this preview carried a metadata change. The engine lifts it onto
+   * the `ok` PreviewResult so a host can detect seed staleness (a redeploy into
+   * a previously-seeded org may have changed the shape the data was built for).
+   */
+  deployed: boolean;
 }
 
 /**
@@ -186,6 +194,13 @@ export class PreviewOrchestrator {
     }
 
     this.logger.info('Preview org setup completed successfully');
-    return { ok: true, handle: { connection: context.connection, record: context.record, stagePlanner } };
+    // `results` records only steps that EXECUTED (set post-execute), so a
+    // recorded DeployMetadata result means the deploy ran — the metadata-change
+    // signal a host pairs with the org id to detect stale seed data.
+    const deployed = context.results.has(StepName.DeployMetadata);
+    return {
+      ok: true,
+      handle: { connection: context.connection, record: context.record, stagePlanner, deployed }
+    };
   }
 }
