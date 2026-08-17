@@ -1,0 +1,15 @@
+{
+  "extends": "../../tsconfig.common.json",
+  "compilerOptions": {
+    "baseUrl": ".",
+    "noEmit": true,
+    "composite": false,
+    "declaration": false,
+    "declarationMap": false,
+    "types": ["jest", "node"],
+    "paths": {
+      "@salesforce/metadata-preview-core": ["../metadata-preview-core/src"]
+    }
+  },
+  "include": ["src/**/*.ts", "test/**/*.ts"]
+}

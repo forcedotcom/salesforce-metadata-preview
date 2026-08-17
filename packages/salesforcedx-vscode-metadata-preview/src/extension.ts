@@ -267,8 +267,8 @@ export function activate(context: vscode.ExtensionContext): void {
   context.subscriptions.push(vscode.window.onDidChangeActiveTextEditor(updateContext));
   updateContext(vscode.window.activeTextEditor);
 
-  // File-watcher: any change/create marks every preview org dirty so the
-  // next preview re-deploys; any delete clears all preview orgs.
+  // File-watcher: any change/create/delete marks every preview org dirty so the
+  // next preview re-deploys.
   const folder = vscode.workspace.workspaceFolders?.[0];
   if (folder) {
     const pattern = new vscode.RelativePattern(folder, `${DEFAULT_PROJECT_SOURCE}/**/*`);
@@ -280,7 +280,7 @@ export function activate(context: vscode.ExtensionContext): void {
       void engine.markDirty();
     });
     watcher.onDidDelete(() => {
-      void engine.deleteAll();
+      void engine.markDirty();
     });
     context.subscriptions.push(watcher);
   }

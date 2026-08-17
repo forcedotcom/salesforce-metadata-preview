@@ -29,6 +29,7 @@ describe('VSCodePreviewStorage round-trip', () => {
     expiresAt?: string;
     isDeploymentDone?: boolean;
     isPermsetAssignmentDone?: boolean;
+    deployedComponents?: { fullName: string; type: string }[];
   };
 
   let configFiles: Map<string, ConfigFile>;
@@ -79,6 +80,10 @@ describe('VSCodePreviewStorage round-trip', () => {
     expiresAt: '2026-05-02T00:00:00.000Z',
     isDeploymentDone: false,
     isPermsetAssignmentDone: false,
+    deployedComponents: [
+      { fullName: 'PagedResult', type: 'ApexClass' },
+      { fullName: 'Property__c', type: 'CustomObject' }
+    ],
     ...overrides
   });
 
@@ -101,7 +106,8 @@ describe('VSCodePreviewStorage round-trip', () => {
       createdAt: record.createdAt,
       expiresAt: record.expiresAt,
       isDeploymentDone: record.isDeploymentDone,
-      isPermsetAssignmentDone: record.isPermsetAssignmentDone
+      isPermsetAssignmentDone: record.isPermsetAssignmentDone,
+      deployedComponents: record.deployedComponents
     });
     // No token ever lands on disk.
     expect(list[0]).not.toHaveProperty('accessToken');
@@ -126,8 +132,35 @@ describe('VSCodePreviewStorage round-trip', () => {
       createdAt: record.createdAt,
       expiresAt: record.expiresAt,
       isDeploymentDone: record.isDeploymentDone,
-      isPermsetAssignmentDone: record.isPermsetAssignmentDone
+      isPermsetAssignmentDone: record.isPermsetAssignmentDone,
+      deployedComponents: record.deployedComponents
     });
+  });
+
+  it('round-trips the destructive-diff baseline (deployedComponents) exactly', async () => {
+    const storage = new VSCodePreviewStorage();
+    const deployedComponents = [
+      { fullName: 'PropertyController', type: 'ApexClass' },
+      { fullName: 'propertyTile', type: 'LightningComponentBundle' },
+      { fullName: 'Broker__c', type: 'CustomObject' }
+    ];
+    const record = fullRecord({ deployedComponents });
+
+    await storage.save(record);
+    const got = await storage.get(record.orgId);
+
+    // The whole array survives, element-for-element, in order.
+    expect(got?.deployedComponents).toEqual(deployedComponents);
+  });
+
+  it('leaves deployedComponents undefined when no baseline was ever saved', async () => {
+    const storage = new VSCodePreviewStorage();
+    const record = fullRecord({ deployedComponents: undefined });
+
+    await storage.save(record);
+    const got = await storage.get(record.orgId);
+
+    expect(got?.deployedComponents).toBeUndefined();
   });
 
   it('save() updates isDeploymentDone and isPermsetAssignmentDone on subsequent writes', async () => {

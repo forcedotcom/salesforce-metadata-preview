@@ -1,4 +1,5 @@
 import { Global, ConfigFile } from '@salesforce/core';
+import { DeployedComponent } from '@salesforce/metadata-preview-core';
 
 /**
  * Data structure for preview org metadata
@@ -18,6 +19,10 @@ export type PreviewOrgFields = {
   projectId?: string;
   isDeploymentDone?: boolean;
   isPermsetAssignmentDone?: boolean;
+  // Baseline of {fullName,type} deployed by the last successful deploy; the
+  // destructive-diff feature reads it back to detect components removed from
+  // local source. Persisted as a JSON array in the .preview.json file.
+  deployedComponents?: DeployedComponent[];
 };
 
 /**

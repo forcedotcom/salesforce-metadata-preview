@@ -53,6 +53,11 @@ export class VSCodePreviewStorage implements IPreviewStorage {
     if (record.isPermsetAssignmentDone !== undefined) {
       config.set('isPermsetAssignmentDone', record.isPermsetAssignmentDone);
     }
+    // Persist the destructive-diff baseline (the {fullName,type} set the last
+    // deploy pushed) so the next deploy can detect components removed from source.
+    if (record.deployedComponents !== undefined) {
+      config.set('deployedComponents', record.deployedComponents);
+    }
     await config.write();
   }
 
@@ -88,7 +93,8 @@ export class VSCodePreviewStorage implements IPreviewStorage {
       createdAt: config.get('createdAt'),
       expiresAt: config.get('expiresAt'),
       isDeploymentDone: config.get('isDeploymentDone'),
-      isPermsetAssignmentDone: config.get('isPermsetAssignmentDone')
+      isPermsetAssignmentDone: config.get('isPermsetAssignmentDone'),
+      deployedComponents: config.get('deployedComponents')
     };
   }
 }

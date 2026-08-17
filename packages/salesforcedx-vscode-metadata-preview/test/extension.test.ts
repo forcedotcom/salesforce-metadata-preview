@@ -164,6 +164,24 @@ describe('extension', () => {
     expect(watcher.onDidDelete).toHaveBeenCalled();
   });
 
+  it('delete watcher marks orgs dirty (no nuke) so the next preview runs the destructive diff', () => {
+    const channel = { appendLine: jest.fn(), show: jest.fn(), dispose: jest.fn() };
+    const watcher = { onDidChange: jest.fn(), onDidCreate: jest.fn(), onDidDelete: jest.fn(), dispose: jest.fn() };
+    (vscode.window.createOutputChannel as jest.Mock).mockReturnValue(channel);
+    (vscode.workspace.createFileSystemWatcher as jest.Mock).mockReturnValue(watcher);
+    (vscode.workspace as any).workspaceFolders = [{ uri: { fsPath: '/workspace' } }];
+
+    activate(createContext());
+
+    // A delete is handled exactly like a change: mark the org dirty (reuse it) so
+    // the next preview redeploys and the destructive diff removes the component.
+    // The org is never nuked.
+    const onDelete = (watcher.onDidDelete as jest.Mock).mock.calls[0][0];
+    onDelete();
+    expect(markDirtyMock).toHaveBeenCalledTimes(1);
+    expect(deleteAllMock).not.toHaveBeenCalled();
+  });
+
   it('skips the watcher when no workspace folder is open', () => {
     const channel = { appendLine: jest.fn(), show: jest.fn(), dispose: jest.fn() };
     (vscode.window.createOutputChannel as jest.Mock).mockReturnValue(channel);
