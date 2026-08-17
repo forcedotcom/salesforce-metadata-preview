@@ -1,4 +1,15 @@
 /**
+ * A metadata component identity: `{fullName, type}`, where `type` is the SDR
+ * registry type NAME (e.g. `"ApexClass"`, `"CustomField"`). This matches SDR's
+ * `MetadataMember` / `ComponentLike` shape, so a recorded component can be handed
+ * straight to `ComponentSet.add(...)` to build a destructive-changes manifest.
+ */
+export type DeployedComponent = {
+  fullName: string;
+  type: string;
+};
+
+/**
  * Persistence record for a single preview org. Hosts decide where this lives
  * (disk via @salesforce/core config files for VS Code, in-memory or Redis-backed
  * for server hosts) but the engine only ever reads/writes through
@@ -27,6 +38,15 @@ export type PreviewOrgRecord = {
   expiresAt?: string;
   isDeploymentDone?: boolean;
   isPermsetAssignmentDone?: boolean;
+  /**
+   * Baseline of the components deployed to this preview org by the LAST
+   * successful deploy: the {@link DeployedComponent} identities SDR resolved from
+   * source. Used to compute deletions on the next deploy: a component present in
+   * this baseline but ABSENT from the current on-disk source was removed, so it is
+   * marked for destructive delete (see the destructive-diff path in the deploy
+   * step).
+   */
+  deployedComponents?: DeployedComponent[];
 };
 
 /**

@@ -2,6 +2,7 @@ import { DeployResult } from '@salesforce/source-deploy-retrieve';
 import { BaseSetupStep } from '../../base/baseSetupStep';
 import { SetupContext, SetupStepResult } from '../../contracts/setupContext';
 import { DeployMetadataConfig } from '../../contracts/setupStepConfig';
+import { PreviewOrgRecord } from '../../../../sdk/previewStorage';
 import { StepName } from '../stepNameEnum';
 import { deployMetadata } from './deployMetadata';
 
@@ -100,8 +101,25 @@ export class DeployMetadataStep extends BaseSetupStep {
 
     const sourcePaths = await context.projectFiles.getSourcePaths();
 
-    const deployResult = await context.uiService.withProgress('Deploying metadata to org...', async () =>
-      deployMetadata(context.connection!, sourcePaths, context.logger, timeout, context.record!.username)
+    // Destructive diff: pass the last-deployed baseline so a component removed
+    // from source since then is deleted from the org in this same deploy. On the
+    // first deploy there is no baseline yet, so `[]` is passed: nothing to delete,
+    // and the deploy is purely constructive while still recording a baseline for
+    // next time. (`[]` is a valid "nothing deployed before" baseline, distinct
+    // from `undefined`, which `deployMetadata` treats as "skip the diff".)
+    const previousDeployedComponents = context.record!.deployedComponents ?? [];
+
+    const { deployResult, deployedComponents } = await context.uiService.withProgress(
+      'Deploying metadata to org...',
+      async () =>
+        deployMetadata(
+          context.connection!,
+          sourcePaths,
+          context.logger,
+          timeout,
+          context.record!.username,
+          previousDeployedComponents
+        )
     );
 
     const isSuccess = deployResult?.response?.success ?? false;
@@ -134,7 +152,9 @@ export class DeployMetadataStep extends BaseSetupStep {
     }
 
     log.info('Deployment successful');
-    return this.createSuccessResult('Metadata deployed successfully', { deployResult });
+    // Carry the deployed baseline on the result so afterExecute can persist it as
+    // the next deploy's destructive-diff baseline.
+    return this.createSuccessResult('Metadata deployed successfully', { deployResult, deployedComponents });
   }
 
   /**
@@ -146,7 +166,14 @@ export class DeployMetadataStep extends BaseSetupStep {
     }
 
     try {
-      const updated = { ...context.record, isDeploymentDone: true };
+      // Persist the deployed component baseline alongside the done flag, so the
+      // NEXT deploy's destructive diff can detect what was removed from source.
+      // Falls back to the existing baseline if the result didn't carry one (e.g.
+      // a skipped/short-circuited deploy), never clobbering it with undefined.
+      const deployedComponents =
+        (result.data?.deployedComponents as PreviewOrgRecord['deployedComponents']) ??
+        context.record.deployedComponents;
+      const updated = { ...context.record, isDeploymentDone: true, deployedComponents };
       await context.storage.save(updated);
       // Keep the in-memory record in sync so later steps see the new flag.
       context.record = updated;

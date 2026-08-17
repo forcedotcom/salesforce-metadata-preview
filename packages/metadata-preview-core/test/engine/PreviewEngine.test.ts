@@ -370,6 +370,8 @@ describe('PreviewEngine', () => {
     });
 
     const result = await engine.preview({ filePath: '/foo.cls' });
+    // The engine passes only the assignPermsets flag; destructive diff is always
+    // on in the deploy step, so no per-step config is threaded.
     expect(setupSpy).toHaveBeenCalledWith(true);
     // The final dynamic stage is emitted before grabbing the metadata URL.
     expect(reportFinal).toHaveBeenCalledTimes(1);
@@ -890,7 +892,8 @@ describe('PreviewEngine', () => {
 
       const result = await engine.deploy({ filePath: '/foo.app-meta.xml' });
 
-      // Full chain (assignPermsets from the plugin), NO stopAfter.
+      // Full chain (assignPermsets from the plugin), NO stopAfter. Destructive
+      // diff is always on in the deploy step, so no per-step config is threaded.
       expect(setupSpy).toHaveBeenCalledWith(true);
       // Deploy must NOT mint a URL — that's resolveAppUrl's job.
       expect(getFrontdoorUrl).not.toHaveBeenCalled();

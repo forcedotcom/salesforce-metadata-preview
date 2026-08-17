@@ -14,12 +14,19 @@ jest.mock('../../../../src/runtime/orchestrator/steps/deployMetadata/deployMetad
 describe('DeployMetadataStep', () => {
   const mockDeployMetadata = deployMetadata as jest.MockedFunction<typeof deployMetadata>;
 
+  // deployMetadata now returns { deployResult, deployedComponents }. These tests
+  // exercise the step's handling of the DeployResult, so wrap a raw
+  // DeployResult-like response in that new shape (empty baseline by default).
+  const mockDeploy = (deployResult: any, deployedComponents: any[] = []): void => {
+    mockDeployMetadata.mockResolvedValue({ deployResult, deployedComponents } as any);
+  };
+
   const createUiService = (): IUIService => ({
     showError: jest.fn(),
     showWarning: jest.fn(),
     showInfo: jest.fn(),
-    withProgress: jest.fn(async <T>(_title: string, cb: () => Promise<T>): Promise<T> =>
-      cb()
+    withProgress: jest.fn(
+      async <T>(_title: string, cb: () => Promise<T>): Promise<T> => cb()
     ) as unknown as IUIService['withProgress']
   });
 
@@ -65,6 +72,10 @@ describe('DeployMetadataStep', () => {
 
   beforeEach(() => {
     jest.restoreAllMocks();
+    // restoreAllMocks does NOT clear the jest.mock module factory's jest.fn(),
+    // so call history would accumulate across tests; clear it explicitly to
+    // keep toHaveBeenCalledWith assertions per-test.
+    mockDeployMetadata.mockClear();
   });
 
   it('shouldExecute returns false when connection is missing', async () => {
@@ -107,7 +118,7 @@ describe('DeployMetadataStep', () => {
 
   it('returns a failure result with a human-usable message WITHOUT toasting when deployment fails', async () => {
     const deployResponse = { response: { success: false } };
-    mockDeployMetadata.mockResolvedValue(deployResponse as any);
+    mockDeploy(deployResponse);
     const step = new DeployMetadataStep();
     const context = createContext();
 
@@ -124,7 +135,7 @@ describe('DeployMetadataStep', () => {
   });
 
   it('leaves detail/fixable unset when deployment succeeds', async () => {
-    mockDeployMetadata.mockResolvedValue({ response: { success: true } } as any);
+    mockDeploy({ response: { success: true } });
     const step = new DeployMetadataStep();
     const result = await step.execute(createContext());
 
@@ -159,7 +170,7 @@ describe('DeployMetadataStep', () => {
         }
       }
     };
-    mockDeployMetadata.mockResolvedValue(deployResponse as any);
+    mockDeploy(deployResponse);
     const step = new DeployMetadataStep();
 
     const result = await step.execute(createContext());
@@ -190,7 +201,7 @@ describe('DeployMetadataStep', () => {
         }
       }
     };
-    mockDeployMetadata.mockResolvedValue(deployResponse as any);
+    mockDeploy(deployResponse);
     const step = new DeployMetadataStep();
 
     const result = await step.execute(createContext());
@@ -218,7 +229,7 @@ describe('DeployMetadataStep', () => {
         }
       }
     };
-    mockDeployMetadata.mockResolvedValue(deployResponse as any);
+    mockDeploy(deployResponse);
     const step = new DeployMetadataStep();
 
     const result = await step.execute(createContext());
@@ -243,7 +254,7 @@ describe('DeployMetadataStep', () => {
         }
       }
     };
-    mockDeployMetadata.mockResolvedValue(deployResponse as any);
+    mockDeploy(deployResponse);
     const step = new DeployMetadataStep();
 
     const result = await step.execute(createContext());
@@ -265,7 +276,7 @@ describe('DeployMetadataStep', () => {
         }
       }
     };
-    mockDeployMetadata.mockResolvedValue(deployResponse as any);
+    mockDeploy(deployResponse);
     const step = new DeployMetadataStep();
 
     const result = await step.execute(createContext());
@@ -279,7 +290,7 @@ describe('DeployMetadataStep', () => {
     const deployResponse = {
       response: { success: false, details: { componentFailures: [{}, { columnNumber: 3 }] } }
     };
-    mockDeployMetadata.mockResolvedValue(deployResponse as any);
+    mockDeploy(deployResponse);
     const step = new DeployMetadataStep();
 
     const result = await step.execute(createContext());
@@ -292,7 +303,7 @@ describe('DeployMetadataStep', () => {
 
   it('leaves detail unset and fixable false when a deploy fails with no component failures', async () => {
     const deployResponse = { response: { success: false, details: { componentFailures: [] } } };
-    mockDeployMetadata.mockResolvedValue(deployResponse as any);
+    mockDeploy(deployResponse);
     const step = new DeployMetadataStep();
 
     const result = await step.execute(createContext());
@@ -308,7 +319,7 @@ describe('DeployMetadataStep', () => {
     const deployResponse = {
       response: { success: false, details: { componentFailures: { fullName: 'Orphan', componentType: 'ApexClass' } } }
     };
-    mockDeployMetadata.mockResolvedValue(deployResponse as any);
+    mockDeploy(deployResponse);
     const step = new DeployMetadataStep();
 
     const result = await step.execute(createContext());
@@ -335,7 +346,7 @@ describe('DeployMetadataStep', () => {
         }
       }
     };
-    mockDeployMetadata.mockResolvedValue(deployResponse as any);
+    mockDeploy(deployResponse);
     const step = new DeployMetadataStep();
     const context = createContext();
 
@@ -381,7 +392,7 @@ describe('DeployMetadataStep', () => {
         }
       }
     };
-    mockDeployMetadata.mockResolvedValue(deployResponse as any);
+    mockDeploy(deployResponse);
     const step = new DeployMetadataStep();
 
     const result = await step.execute(createContext());
@@ -406,7 +417,7 @@ describe('DeployMetadataStep', () => {
         }
       }
     };
-    mockDeployMetadata.mockResolvedValue(deployResponse as any);
+    mockDeploy(deployResponse);
     const step = new DeployMetadataStep();
     const context = createContext();
 
@@ -417,11 +428,7 @@ describe('DeployMetadataStep', () => {
   });
 
   it('returns success and persists isDeploymentDone=true via storage when deployment succeeds', async () => {
-    mockDeployMetadata.mockResolvedValue({
-      response: {
-        success: true
-      }
-    } as any);
+    mockDeploy({ response: { success: true } }, [{ fullName: 'MyClass', type: 'ApexClass' }]);
     const step = new DeployMetadataStep();
     const context = createContext();
     const result = await step.execute(context);
@@ -432,10 +439,15 @@ describe('DeployMetadataStep', () => {
       expect.objectContaining({ orgId: '00Dxx0000000001AAA', isDeploymentDone: true })
     );
     expect(context.record?.isDeploymentDone).toBe(true);
+    // The deployed baseline is persisted for the next deploy's destructive diff.
+    expect(context.storage.saveMock).toHaveBeenCalledWith(
+      expect.objectContaining({ deployedComponents: [{ fullName: 'MyClass', type: 'ApexClass' }] })
+    );
+    expect(context.record?.deployedComponents).toEqual([{ fullName: 'MyClass', type: 'ApexClass' }]);
   });
 
   it('reports the deploy stage when the step executes', async () => {
-    mockDeployMetadata.mockResolvedValue({ response: { success: true } } as any);
+    mockDeploy({ response: { success: true } });
     const step = new DeployMetadataStep();
     const context = createContext();
     const reportDeploy = jest.fn();
@@ -459,7 +471,7 @@ describe('DeployMetadataStep', () => {
   });
 
   it('passes the source paths from projectFiles to deployMetadata', async () => {
-    mockDeployMetadata.mockResolvedValue({ response: { success: true } } as any);
+    mockDeploy({ response: { success: true } });
     const step = new DeployMetadataStep();
     const context = createContext();
     (context.projectFiles.getSourcePaths as jest.Mock).mockResolvedValue({ fsPaths: ['/custom/path'] });
@@ -470,7 +482,72 @@ describe('DeployMetadataStep', () => {
       { fsPaths: ['/custom/path'] },
       context.logger,
       expect.anything(),
-      'preview@example.com'
+      'preview@example.com',
+      // Destructive diff is always on: with no prior baseline on the record, an
+      // empty baseline is forwarded (nothing to delete on the first deploy).
+      []
     );
+  });
+
+  describe('destructive diff wiring', () => {
+    it('forwards the persisted baseline so a removed component is deleted from the org', async () => {
+      mockDeploy({ response: { success: true } });
+      const step = new DeployMetadataStep();
+      const context = createContext({
+        deployedComponents: [{ fullName: 'Old', type: 'ApexClass' }]
+      });
+
+      await step.execute(context);
+
+      // The last-deploy baseline is always forwarded so `deployMetadata` can diff
+      // it against the on-disk source and mark whatever was removed for delete.
+      expect(mockDeployMetadata).toHaveBeenCalledWith(
+        context.connection,
+        expect.anything(),
+        context.logger,
+        expect.anything(),
+        'preview@example.com',
+        [{ fullName: 'Old', type: 'ApexClass' }]
+      );
+    });
+
+    it('forwards an empty baseline (never undefined) on the first deploy with no prior baseline', async () => {
+      mockDeploy({ response: { success: true } });
+      const step = new DeployMetadataStep();
+      // No deployedComponents on the record yet (first deploy).
+      const context = createContext();
+
+      await step.execute(context);
+
+      // No baseline yet → pass [] (a valid "nothing deployed before" baseline),
+      // distinct from undefined which would disable the diff. The first deploy is
+      // therefore purely constructive while still recording a baseline for next time.
+      expect(mockDeployMetadata).toHaveBeenCalledWith(
+        context.connection,
+        expect.anything(),
+        context.logger,
+        expect.anything(),
+        'preview@example.com',
+        []
+      );
+    });
+
+    it('leaves the previous baseline intact when the deploy fails (never persists on failure)', async () => {
+      // Safety invariant: a failed deploy must NOT clobber the last-good
+      // baseline. afterExecute is gated on result.success, so nothing is saved
+      // and the record's baseline is untouched — the next deploy still diffs
+      // against the last SUCCESSFUL deploy, so a removal is still detected.
+      const previousBaseline = [{ fullName: 'Old', type: 'ApexClass' }];
+      mockDeploy({ response: { success: false } });
+      const step = new DeployMetadataStep();
+      const context = createContext({ deployedComponents: previousBaseline });
+
+      const result = await step.execute(context);
+
+      expect(result.success).toBe(false);
+      expect(context.storage.saveMock).not.toHaveBeenCalled();
+      expect(context.record?.deployedComponents).toEqual(previousBaseline);
+      expect(context.record?.isDeploymentDone).toBeUndefined();
+    });
   });
 });

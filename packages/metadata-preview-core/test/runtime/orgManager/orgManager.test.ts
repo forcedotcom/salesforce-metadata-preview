@@ -17,8 +17,8 @@ describe('OrgManager', () => {
     showError: jest.fn(),
     showWarning: jest.fn(),
     showInfo: jest.fn(),
-    withProgress: jest.fn(async <T>(_title: string, cb: () => Promise<T>): Promise<T> =>
-      cb()
+    withProgress: jest.fn(
+      async <T>(_title: string, cb: () => Promise<T>): Promise<T> => cb()
     ) as unknown as IUIService['withProgress']
   });
 
@@ -502,6 +502,24 @@ describe('OrgManager', () => {
         isDeploymentDone: false,
         isPermsetAssignmentDone: false
       })
+    );
+  });
+
+  it('preserves the destructive-diff baseline when marking dirty', async () => {
+    // markDirty runs on every source change and only clears the done flags; it
+    // must carry deployedComponents through untouched. If a refactor dropped the
+    // `...record` spread, the next deploy would diff against an empty baseline
+    // and silently stop deleting removed components — so pin it here.
+    const baseline = [{ fullName: 'Old', type: 'ApexClass' }];
+    const record = baseRecord({ isDeploymentDone: true, deployedComponents: baseline });
+    const storage = createStorage([record]);
+    const { conn } = createSourceConnection();
+
+    const manager = new OrgManager(storage, async () => conn, createUiService(), logger);
+    await manager.markPreviewOrgDirty();
+
+    expect(storage.saveMock).toHaveBeenCalledWith(
+      expect.objectContaining({ orgId: record.orgId, deployedComponents: baseline })
     );
   });
 
