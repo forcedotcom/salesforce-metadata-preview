@@ -31,7 +31,8 @@ jest.mock('../src/adapters/vscodePreviewStorage', () => ({
   VSCodePreviewStorage: jest.fn().mockImplementation(() => ({}))
 }));
 jest.mock('../src/adapters/vscodeProjectFiles', () => ({
-  VSCodeProjectFiles: jest.fn().mockImplementation(() => ({}))
+  VSCodeProjectFiles: jest.fn().mockImplementation(() => ({})),
+  getPackageDirectories: jest.fn().mockReturnValue(['force-app/main/default'])
 }));
 jest.mock('../src/adapters/vscodeLogger', () => ({
   VSCodeLogger: jest.fn().mockImplementation(() => ({}))

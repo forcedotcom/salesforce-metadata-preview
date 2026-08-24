@@ -3,12 +3,11 @@ import { createHash } from 'node:crypto';
 import { Org } from '@salesforce/core';
 import { PreviewEngine, type PreviewContext, type PreviewResult } from '@salesforce/metadata-preview-core';
 import { VSCodePreviewStorage } from './adapters/vscodePreviewStorage';
-import { VSCodeProjectFiles } from './adapters/vscodeProjectFiles';
+import { VSCodeProjectFiles, getPackageDirectories } from './adapters/vscodeProjectFiles';
 import { VSCodeLogger } from './adapters/vscodeLogger';
 import { VSCodeUIService } from './adapters/vscodeUIService';
 import { PreviewLoadingPanel } from './webview/previewLoadingPanel';
 import { mapErrorView } from './webview/previewErrorView';
-import { DEFAULT_PROJECT_SOURCE } from './constants/constants';
 
 let outputChannel: vscode.OutputChannel | undefined;
 let isExecuting = false;
@@ -268,21 +267,25 @@ export function activate(context: vscode.ExtensionContext): void {
   updateContext(vscode.window.activeTextEditor);
 
   // File-watcher: any change/create marks every preview org dirty so the
-  // next preview re-deploys; any delete clears all preview orgs.
+  // next preview re-deploys; any delete clears all preview orgs. Watch every
+  // package directory declared in sfdx-project.json (not just the conventional
+  // force-app/main/default), so a multi-package or non-force-app project is covered.
   const folder = vscode.workspace.workspaceFolders?.[0];
   if (folder) {
-    const pattern = new vscode.RelativePattern(folder, `${DEFAULT_PROJECT_SOURCE}/**/*`);
-    const watcher = vscode.workspace.createFileSystemWatcher(pattern);
-    watcher.onDidChange(() => {
-      void engine.markDirty();
-    });
-    watcher.onDidCreate(() => {
-      void engine.markDirty();
-    });
-    watcher.onDidDelete(() => {
-      void engine.deleteAll();
-    });
-    context.subscriptions.push(watcher);
+    for (const dir of getPackageDirectories(folder.uri.fsPath)) {
+      const pattern = new vscode.RelativePattern(folder, `${dir}/**/*`);
+      const watcher = vscode.workspace.createFileSystemWatcher(pattern);
+      watcher.onDidChange(() => {
+        void engine.markDirty();
+      });
+      watcher.onDidCreate(() => {
+        void engine.markDirty();
+      });
+      watcher.onDidDelete(() => {
+        void engine.deleteAll();
+      });
+      context.subscriptions.push(watcher);
+    }
   }
 }
 
