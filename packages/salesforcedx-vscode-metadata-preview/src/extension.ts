@@ -22,12 +22,13 @@ const buildVSCodeContext = (channel: vscode.OutputChannel, ui: VSCodeUIService):
   const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
   const projectId = workspaceRoot ? createHash('sha256').update(workspaceRoot).digest('hex') : undefined;
 
+  const logger = new VSCodeLogger(channel);
   return {
     storage: new VSCodePreviewStorage(),
-    projectFiles: new VSCodeProjectFiles(),
+    projectFiles: new VSCodeProjectFiles(logger),
     getSourceConnection: async () => (await Org.create()).getConnection(),
     ui,
-    logger: new VSCodeLogger(channel),
+    logger,
     projectId
   };
 };
@@ -270,9 +271,13 @@ export function activate(context: vscode.ExtensionContext): void {
   // next preview re-deploys; any delete clears all preview orgs. Watch every
   // package directory declared in sfdx-project.json (not just the conventional
   // force-app/main/default), so a multi-package or non-force-app project is covered.
+  // The package-directory list is read once here at activation; editing
+  // sfdx-project.json to add or remove a package directory takes effect after the
+  // next window reload. (getSourcePaths re-reads on every preview, so a deploy
+  // already covers a freshly-added directory; only the watcher needs the reload.)
   const folder = vscode.workspace.workspaceFolders?.[0];
   if (folder) {
-    for (const dir of getPackageDirectories(folder.uri.fsPath)) {
+    for (const dir of getPackageDirectories(folder.uri.fsPath, msg => outputChannel?.appendLine(msg))) {
       const pattern = new vscode.RelativePattern(folder, `${dir}/**/*`);
       const watcher = vscode.workspace.createFileSystemWatcher(pattern);
       watcher.onDidChange(() => {

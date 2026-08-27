@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import * as vscode from 'vscode';
 import { activate, deactivate } from '../src/extension';
+import { getPackageDirectories } from '../src/adapters/vscodeProjectFiles';
 import { PreviewEngine } from '@salesforce/metadata-preview-core';
 
 const previewMock = jest.fn();
@@ -106,6 +107,9 @@ describe('extension', () => {
     markDirtyMock.mockResolvedValue(undefined);
     deleteAllMock.mockResolvedValue(undefined);
     hasValidPreviewOrgMock.mockResolvedValue(false);
+    // clearAllMocks() wipes call records but not implementations; restore the
+    // single-package default so a multi-package override in one test can't leak.
+    (getPackageDirectories as jest.Mock).mockReturnValue(['force-app/main/default']);
     (vscode.commands.executeCommand as jest.Mock).mockResolvedValue(undefined);
     (vscode.window.onDidChangeActiveTextEditor as jest.Mock).mockImplementation(() => ({
       dispose: jest.fn()
@@ -163,6 +167,21 @@ describe('extension', () => {
     expect(watcher.onDidChange).toHaveBeenCalled();
     expect(watcher.onDidCreate).toHaveBeenCalled();
     expect(watcher.onDidDelete).toHaveBeenCalled();
+  });
+
+  it('registers one watcher per package directory in a multi-package project', () => {
+    const channel = { appendLine: jest.fn(), show: jest.fn(), dispose: jest.fn() };
+    const watcher = { onDidChange: jest.fn(), onDidCreate: jest.fn(), onDidDelete: jest.fn(), dispose: jest.fn() };
+    (vscode.window.createOutputChannel as jest.Mock).mockReturnValue(channel);
+    (vscode.workspace.createFileSystemWatcher as jest.Mock).mockReturnValue(watcher);
+    (vscode.workspace as any).workspaceFolders = [{ uri: { fsPath: '/workspace' } }];
+    // A multi-package project declares three source roots; the watcher loop must
+    // register one file-system watcher per directory (not just force-app).
+    (getPackageDirectories as jest.Mock).mockReturnValue(['nimbus-core', 'nimbus-sales', 'nimbus-finance']);
+
+    activate(createContext());
+
+    expect(vscode.workspace.createFileSystemWatcher).toHaveBeenCalledTimes(3);
   });
 
   it('skips the watcher when no workspace folder is open', () => {

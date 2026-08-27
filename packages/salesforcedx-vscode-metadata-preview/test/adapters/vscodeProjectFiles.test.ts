@@ -52,6 +52,49 @@ describe('VSCodeProjectFiles', () => {
       mockProjectJson([{}, { path: '   ' }]);
       expect(getPackageDirectories('/workspace')).toEqual(['force-app/main/default']);
     });
+
+    it('falls back to the default when packageDirectories is not an array', () => {
+      (fs.readFileSync as jest.Mock).mockReturnValue(JSON.stringify({ packageDirectories: 'force-app' }));
+      expect(getPackageDirectories('/workspace')).toEqual(['force-app/main/default']);
+    });
+
+    it('drops paths that escape the workspace root via ..', () => {
+      mockProjectJson([{ path: '../../secrets' }, { path: 'force-app' }]);
+      expect(getPackageDirectories('/workspace')).toEqual(['force-app']);
+    });
+
+    it('drops absolute paths', () => {
+      mockProjectJson([{ path: '/etc/passwd' }, { path: 'force-app' }]);
+      expect(getPackageDirectories('/workspace')).toEqual(['force-app']);
+    });
+
+    it('falls back to the default when every declared path is rejected', () => {
+      mockProjectJson([{ path: '../escape' }, { path: '/abs' }]);
+      expect(getPackageDirectories('/workspace')).toEqual(['force-app/main/default']);
+    });
+
+    it('de-duplicates repeated package directory paths', () => {
+      mockProjectJson([{ path: 'force-app' }, { path: 'force-app' }, { path: 'src' }]);
+      expect(getPackageDirectories('/workspace')).toEqual(['force-app', 'src']);
+    });
+
+    it('reports parse failures and rejected paths through the warn callback', () => {
+      const warn = jest.fn();
+
+      mockNoProjectJson();
+      getPackageDirectories('/workspace', warn);
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('Could not read packageDirectories'));
+
+      warn.mockClear();
+      mockProjectJson([{ path: '../../secrets' }]);
+      getPackageDirectories('/workspace', warn);
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('escapes the project root'));
+
+      warn.mockClear();
+      mockProjectJson([{ path: '/abs' }]);
+      getPackageDirectories('/workspace', warn);
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('absolute'));
+    });
   });
 
   describe('getSourcePaths', () => {
@@ -91,6 +134,14 @@ describe('VSCodeProjectFiles', () => {
       (vscode.workspace as any).workspaceFolders = undefined;
       const files = new VSCodeProjectFiles();
       await expect(files.getSourcePaths()).rejects.toThrow('No workspace folder open');
+    });
+
+    it('forwards config problems to the injected logger', async () => {
+      const logger = { warn: jest.fn(), debug: jest.fn(), info: jest.fn(), error: jest.fn(), child: jest.fn() };
+      mockProjectJson([{ path: '../../secrets' }]);
+      const files = new VSCodeProjectFiles(logger as any);
+      await files.getSourcePaths();
+      expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('escapes the project root'));
     });
   });
 
