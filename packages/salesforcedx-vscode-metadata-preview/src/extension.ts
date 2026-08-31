@@ -277,7 +277,22 @@ export function activate(context: vscode.ExtensionContext): void {
   // already covers a freshly-added directory; only the watcher needs the reload.)
   const folder = vscode.workspace.workspaceFolders?.[0];
   if (folder) {
-    for (const dir of getPackageDirectories(folder.uri.fsPath, msg => outputChannel?.appendLine(msg))) {
+    // A present-but-unparseable sfdx-project.json (e.g. a typo mid-edit) silently
+    // falls back to watching force-app/main/default, which may not be the user's
+    // real source — so the appendLine below lands on a channel they never opened.
+    // Escalate ONLY that case to a visible toast so the user learns why Preview
+    // stopped tracking their edits; a genuinely missing file stays quiet (it's the
+    // expected single-package fallback).
+    const onUnparseableConfig = (): void => {
+      void vscode.window.showWarningMessage(
+        'Metadata Preview could not read or parse sfdx-project.json; watching the default source folder until it is fixed. See the Metadata Preview output for details.'
+      );
+    };
+    for (const dir of getPackageDirectories(
+      folder.uri.fsPath,
+      msg => outputChannel?.appendLine(msg),
+      onUnparseableConfig
+    )) {
       const pattern = new vscode.RelativePattern(folder, `${dir}/**/*`);
       const watcher = vscode.workspace.createFileSystemWatcher(pattern);
       watcher.onDidChange(() => {

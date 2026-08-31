@@ -11,12 +11,19 @@ import { DEFAULT_PROJECT_SOURCE } from '../constants/constants';
  * `force-app/main/default` layout (e.g. a multi-package repo) is resolved
  * correctly.
  *
- * Every returned path is confined to the workspace root: an absolute path, or one
- * that escapes the root via `..`, is dropped. `path.join(root, dir)` alone does
- * NOT confine `dir`, so without this a crafted or mistyped `sfdx-project.json`
- * (e.g. `{ "path": "../../secrets" }`) could point the deploy and the file-watcher
- * at arbitrary files outside the project, deploying them to whichever org the user
- * is authenticated against.
+ * Every returned path is confined to the workspace root and normalized. A directory
+ * is dropped when it is absolute, when its resolved path escapes the root (a
+ * whole-prefix compare that catches `..` and, on Windows, mixed-separator escapes
+ * without depending on `path.sep` for the raw input), or when its real
+ * (symlink-resolved) location escapes the root. Lexical confinement alone is not
+ * enough: `path.join` / `path.resolve` are purely lexical, so an in-tree symlink
+ * (e.g. `evil -> /etc` declared as `{ "path": "evil" }`) would otherwise let the
+ * deploy and the file-watcher reach arbitrary files outside the project and send
+ * them to whichever org the user is authenticated against. The real-path check
+ * resolves only the DECLARED package-directory path itself (not a symlink nested
+ * beneath an otherwise-legitimate package dir), and is applied only once a directory
+ * exists on disk; a declared-but-missing directory keeps only its lexical guarantee
+ * (its existence is enforced later in {@link VSCodeProjectFiles.getSourcePaths}).
  *
  * Falls back to `[DEFAULT_PROJECT_SOURCE]` when the file is missing, unreadable,
  * not valid JSON, declares no package directories, or every declared directory is
@@ -24,8 +31,17 @@ import { DEFAULT_PROJECT_SOURCE } from '../constants/constants';
  * project. When supplied, `warn` receives a human-readable line for each
  * recoverable problem (parse failure, rejected path) so a real misconfiguration is
  * diagnosable in the output channel instead of silently degrading to the default.
+ * `onUnparseableConfig` (when supplied) fires only when the file is present but
+ * unusable (a typo mid-edit, invalid JSON, a non-array `packageDirectories`, or an
+ * unreadable file) — NOT when it is simply missing — so a host can escalate that
+ * specific case to a visible warning while leaving a conventional single-package
+ * project quiet.
  */
-export function getPackageDirectories(workspaceRoot: string, warn?: (message: string) => void): string[] {
+export function getPackageDirectories(
+  workspaceRoot: string,
+  warn?: (message: string) => void,
+  onUnparseableConfig?: () => void
+): string[] {
   let dirs: string[];
   try {
     const raw = fs.readFileSync(path.join(workspaceRoot, 'sfdx-project.json'), 'utf-8');
@@ -42,21 +58,80 @@ export function getPackageDirectories(workspaceRoot: string, warn?: (message: st
     warn?.(
       `Could not read packageDirectories from sfdx-project.json; using ${DEFAULT_PROJECT_SOURCE}. ${String(error)}`
     );
+    // A present-but-unparseable file is a real misconfiguration that strands the
+    // user's source on the default; a genuinely missing file is the expected
+    // single-package fallback, so only escalate the former to the host.
+    if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+      onUnparseableConfig?.();
+    }
     return [DEFAULT_PROJECT_SOURCE];
   }
 
-  const safe = dirs.filter(dir => {
+  const lexicalRoot = path.resolve(workspaceRoot);
+  let realRoot: string | undefined;
+  try {
+    realRoot = fs.realpathSync(workspaceRoot);
+  } catch {
+    // The workspace root itself is not resolvable (should not happen for an open
+    // folder); skip the real-path check and rely on the lexical one below.
+    realRoot = undefined;
+  }
+
+  // Whole-prefix containment that is correct at a filesystem root. `path.resolve`
+  // keeps the trailing separator for a root (`/`, `C:\`), so a naive
+  // `child.startsWith(root + path.sep)` would build `//` / `C:\\` and reject every
+  // child; strip a trailing separator before appending one.
+  const isInside = (child: string, root: string): boolean => {
+    if (child === root) return true;
+    const base = root.endsWith(path.sep) ? root : root + path.sep;
+    return child.startsWith(base);
+  };
+
+  // Confine + normalize each declared dir; returns the normalized relative path to
+  // keep (so the watcher glob and the deploy resolve to the same location and
+  // `force-app` / `./force-app` de-duplicate), or null when the dir is rejected.
+  const confine = (dir: string): string | null => {
     if (path.isAbsolute(dir)) {
       warn?.(`Ignoring absolute packageDirectories path (must be relative to the project root): ${dir}`);
-      return false;
+      return null;
     }
-    const rel = path.relative(workspaceRoot, path.resolve(workspaceRoot, dir));
-    if (rel === '..' || rel.startsWith(`..${path.sep}`)) {
+    // Lexical containment: a whole-prefix compare on the resolved path catches
+    // `..` escapes and (on Windows) mixed-separator escapes without depending on
+    // path.sep semantics for the raw input.
+    const resolved = path.resolve(lexicalRoot, dir);
+    if (!isInside(resolved, lexicalRoot)) {
       warn?.(`Ignoring packageDirectories path that escapes the project root: ${dir}`);
-      return false;
+      return null;
     }
-    return true;
-  });
+    // Real-path containment: an in-tree symlink whose target escapes the root
+    // passes the lexical check. Only checkable once the dir exists on disk; a
+    // declared-but-missing dir (ENOENT) keeps its lexical guarantee (existence is
+    // enforced later in getSourcePaths). Any other realpath error (e.g. EACCES,
+    // ELOOP) is treated as rejected rather than fail-open.
+    if (realRoot !== undefined) {
+      let realDir: string;
+      try {
+        realDir = fs.realpathSync(resolved);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
+          return path.relative(lexicalRoot, resolved) || '.';
+        }
+        warn?.(`Ignoring packageDirectories path that could not be resolved: ${dir}. ${String(error)}`);
+        return null;
+      }
+      if (!isInside(realDir, realRoot)) {
+        warn?.(
+          `Ignoring packageDirectories path whose real location escapes the project root (possible symlink): ${dir}`
+        );
+        return null;
+      }
+    }
+    // Normalize to a root-relative path so `foo/../bar` and `./force-app` collapse
+    // to the same string both consumers (watcher glob + deploy) can rely on.
+    return path.relative(lexicalRoot, resolved) || '.';
+  };
+
+  const safe = dirs.map(confine).filter((d): d is string => d !== null);
 
   // De-duplicate: a project that lists the same directory twice would otherwise
   // register duplicate watchers and fire markDirty()/deleteAll() more than once.
@@ -77,6 +152,8 @@ export function getPackageDirectories(workspaceRoot: string, warn?: (message: st
  *   Names are de-duplicated across directories; if two package dirs contain a
  *   permission set with the same name only one name is reported, which matches the
  *   deploy step's own last-wins resolution when the same component appears twice.
+ *   A cross-directory collision is logged (when a logger is supplied) so a silently
+ *   dropped definition is diagnosable.
  */
 export class VSCodeProjectFiles implements IProjectFiles {
   /**
@@ -105,7 +182,18 @@ export class VSCodeProjectFiles implements IProjectFiles {
       if (!fs.existsSync(permsetPath)) continue;
       for (const file of fs.readdirSync(permsetPath)) {
         if (file.endsWith('.permissionset-meta.xml')) {
-          names.add(file.replace('.permissionset-meta.xml', ''));
+          const name = file.replace('.permissionset-meta.xml', '');
+          // Same-named permission set in more than one package directory: the name
+          // set silently keeps one. That matches the deploy's own last-wins, but if
+          // the two definitions differ, one is dropped without trace — surface it so
+          // the user can diagnose why an assignment reflects the "wrong" permset.
+          if (names.has(name)) {
+            this.logger?.warn(
+              `Permission set "${name}" is declared in more than one package directory; ` +
+                'only one definition is applied (the deploy resolves this last-wins).'
+            );
+          }
+          names.add(name);
         }
       }
     }

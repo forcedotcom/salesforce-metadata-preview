@@ -184,6 +184,38 @@ describe('extension', () => {
     expect(vscode.workspace.createFileSystemWatcher).toHaveBeenCalledTimes(3);
   });
 
+  it('surfaces a visible warning when sfdx-project.json is present but unparseable', () => {
+    const channel = { appendLine: jest.fn(), show: jest.fn(), dispose: jest.fn() };
+    const watcher = { onDidChange: jest.fn(), onDidCreate: jest.fn(), onDidDelete: jest.fn(), dispose: jest.fn() };
+    (vscode.window.createOutputChannel as jest.Mock).mockReturnValue(channel);
+    (vscode.workspace.createFileSystemWatcher as jest.Mock).mockReturnValue(watcher);
+    (vscode.workspace as any).workspaceFolders = [{ uri: { fsPath: '/workspace' } }];
+    // Simulate a present-but-unparseable config: getPackageDirectories invokes the
+    // onUnparseableConfig callback (3rd arg) and falls back to the default dir.
+    (getPackageDirectories as jest.Mock).mockImplementation(
+      (_root: string, _warn?: (m: string) => void, onUnparseableConfig?: () => void) => {
+        onUnparseableConfig?.();
+        return ['force-app/main/default'];
+      }
+    );
+
+    activate(createContext());
+
+    expect(vscode.window.showWarningMessage).toHaveBeenCalledWith(expect.stringContaining('sfdx-project.json'));
+  });
+
+  it('does not show a warning on the normal (parseable) activation path', () => {
+    const channel = { appendLine: jest.fn(), show: jest.fn(), dispose: jest.fn() };
+    const watcher = { onDidChange: jest.fn(), onDidCreate: jest.fn(), onDidDelete: jest.fn(), dispose: jest.fn() };
+    (vscode.window.createOutputChannel as jest.Mock).mockReturnValue(channel);
+    (vscode.workspace.createFileSystemWatcher as jest.Mock).mockReturnValue(watcher);
+    (vscode.workspace as any).workspaceFolders = [{ uri: { fsPath: '/workspace' } }];
+
+    activate(createContext());
+
+    expect(vscode.window.showWarningMessage).not.toHaveBeenCalled();
+  });
+
   it('skips the watcher when no workspace folder is open', () => {
     const channel = { appendLine: jest.fn(), show: jest.fn(), dispose: jest.fn() };
     (vscode.window.createOutputChannel as jest.Mock).mockReturnValue(channel);
