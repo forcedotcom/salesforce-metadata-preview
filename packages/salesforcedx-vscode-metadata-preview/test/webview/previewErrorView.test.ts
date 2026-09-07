@@ -77,24 +77,33 @@ describe('mapErrorView', () => {
     });
   });
 
-  describe('showFixWithVibes (keyed strictly off the fixable flag, never detail)', () => {
-    it('is true when fixable === true', () => {
-      expect(mapErrorView(failed({ fixable: true })).showFixWithVibes).toBe(true);
+  describe('showFixWithVibes (gated on fixable AND the feature flag, never detail)', () => {
+    it('is true only when fixable === true AND the feature flag is on', () => {
+      expect(mapErrorView(failed({ fixable: true }), true).showFixWithVibes).toBe(true);
     });
 
-    it('is false when fixable === false', () => {
-      expect(mapErrorView(failed({ fixable: false })).showFixWithVibes).toBe(false);
+    it('is false when fixable === true but the feature flag is off (the default)', () => {
+      // The whole affordance is gated behind the VS Code setting: a fixable
+      // failure alone is not enough. Both the explicit `false` and the default
+      // (no arg) must keep the button hidden.
+      expect(mapErrorView(failed({ fixable: true }), false).showFixWithVibes).toBe(false);
+      expect(mapErrorView(failed({ fixable: true })).showFixWithVibes).toBe(false);
     });
 
-    it('is false when fixable is absent', () => {
-      expect(mapErrorView(failed()).showFixWithVibes).toBe(false);
+    it('is false when fixable === false even with the feature flag on', () => {
+      expect(mapErrorView(failed({ fixable: false }), true).showFixWithVibes).toBe(false);
     });
 
-    it('stays false for a non-deploy failure that carries detail but no fixable', () => {
+    it('is false when fixable is absent even with the feature flag on', () => {
+      expect(mapErrorView(failed(), true).showFixWithVibes).toBe(false);
+    });
+
+    it('stays false for a non-deploy failure that carries detail but no fixable (flag on)', () => {
       // A preview-org lifecycle failure (e.g. expiry) surfaces `detail` from its
       // typed error's cause but is not agent-repairable, so the button must not
-      // appear. This is the key guard: gate on `fixable`, never on `detail`.
-      const view = mapErrorView(failed({ detail: ['Error: org expired', '    at x'] }));
+      // appear even with the flag on. This is the key guard: gate on `fixable`,
+      // never on `detail`.
+      const view = mapErrorView(failed({ detail: ['Error: org expired', '    at x'] }), true);
       expect(view.detail).toBe('Error: org expired\n    at x');
       expect(view.showFixWithVibes).toBe(false);
     });

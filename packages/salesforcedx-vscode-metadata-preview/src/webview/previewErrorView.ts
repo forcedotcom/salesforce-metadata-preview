@@ -44,16 +44,26 @@ const FALLBACK_TITLE = 'Failed to load Preview.';
  *  - `detail` is the engine's per-line diagnostic chain (`string[]`), joined into
  *    a single newline-delimited string for display; the panel omits the
  *    collapsible stack-trace section when it is empty/undefined.
- *  - `showFixWithVibes` is keyed strictly off the `fixable` flag — NOT off
- *    `detail` presence. Preview-org lifecycle failures (expiry, ineligibility)
- *    also carry `detail` (from their typed error's cause) but are not user-code
- *    errors an agent can repair, so they leave `fixable` unset and the button
- *    stays hidden. Only deploy component failures set `fixable === true`.
+ *  - `showFixWithVibes` is keyed off the `fixable` flag AND the host's
+ *    `fixWithVibesEnabled` feature flag — NOT off `detail` presence. Preview-org
+ *    lifecycle failures (expiry, ineligibility) also carry `detail` (from their
+ *    typed error's cause) but are not user-code errors an agent can repair, so
+ *    they leave `fixable` unset and the button stays hidden. Only deploy
+ *    component failures set `fixable === true`. `fixWithVibesEnabled` gates the
+ *    whole affordance behind a VS Code setting (default off): when it is `false`
+ *    the button never shows even for a fixable failure.
+ *
+ * @param fixWithVibesEnabled whether the "Fix with Vibes" feature flag is on
+ *   (from the `salesforce.metadataPreview.enableFixWithVibes` setting). Defaults
+ *   to `false` so the button is hidden unless a caller explicitly opts in.
  */
-export const mapErrorView = (result: Extract<PreviewResult, { status: 'failed' }>): ErrorView => ({
+export const mapErrorView = (
+  result: Extract<PreviewResult, { status: 'failed' }>,
+  fixWithVibesEnabled = false
+): ErrorView => ({
   title: (result.code && TITLE_BY_CODE[result.code]) || FALLBACK_TITLE,
   message: result.reason,
   showRetry: result.retryable === true,
   detail: result.detail?.length ? result.detail.join('\n') : undefined,
-  showFixWithVibes: result.fixable === true
+  showFixWithVibes: result.fixable === true && fixWithVibesEnabled
 });
