@@ -23,6 +23,30 @@ const mockNoProjectJson = (): void => {
   });
 };
 
+// Dirent-like factories for the `readdirSync(dir, { withFileTypes: true })` walk in
+// collectPermissionSetNames. A symlink reports isDirectory()/isFile() both false (the
+// link itself, not its target), so the walk neither recurses into it nor treats it as
+// a permission-set file, which is exactly the confinement the real fs gives us.
+type Dirent = { name: string; isDirectory(): boolean; isFile(): boolean };
+const dir = (name: string): Dirent => ({ name, isDirectory: () => true, isFile: () => false });
+const file = (name: string): Dirent => ({ name, isDirectory: () => false, isFile: () => true });
+const symlink = (name: string): Dirent => ({ name, isDirectory: () => false, isFile: () => false });
+
+/**
+ * Mock `fs.readdirSync(dir, { withFileTypes: true })` against a directory tree keyed by
+ * absolute path. A path absent from the tree throws ENOENT, mirroring a missing or
+ * unreadable directory (which collectPermissionSetNames swallows and keeps scanning).
+ */
+const mockFsTree = (tree: Record<string, Dirent[]>): void => {
+  (fs.readdirSync as jest.Mock).mockImplementation((p: string) => {
+    const entries = tree[p];
+    if (!entries) {
+      throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+    }
+    return entries;
+  });
+};
+
 describe('VSCodeProjectFiles', () => {
   beforeEach(() => {
     jest.clearAllMocks();
@@ -60,6 +84,20 @@ describe('VSCodeProjectFiles', () => {
     it('falls back to the default when packageDirectories is not an array', () => {
       (fs.readFileSync as jest.Mock).mockReturnValue(JSON.stringify({ packageDirectories: 'force-app' }));
       expect(getPackageDirectories('/workspace')).toEqual(['force-app/main/default']);
+    });
+
+    it('drops a nullish array element without discarding valid sibling package dirs', () => {
+      // A stray `null` (or `undefined`) beside valid entries must be dropped like any
+      // other malformed entry (`{}`, non-string path), NOT throw and take the whole
+      // list down to the default. Build the JSON directly since a `null` element does
+      // not fit mockProjectJson's `{ path?: string }[]` shape.
+      const warn = jest.fn();
+      (fs.readFileSync as jest.Mock).mockReturnValue(
+        JSON.stringify({ packageDirectories: [{ path: 'force-app' }, null, { path: 'src' }] })
+      );
+      expect(getPackageDirectories('/workspace', warn)).toEqual(['force-app', 'src']);
+      // The bad element is dropped silently, so no parse-failure warning fires.
+      expect(warn).not.toHaveBeenCalledWith(expect.stringContaining('Could not read packageDirectories'));
     });
 
     it('drops paths that escape the workspace root via ..', () => {
@@ -129,6 +167,45 @@ describe('VSCodeProjectFiles', () => {
       expect(getPackageDirectories('/workspace')).toEqual(['force-app', 'src']);
     });
 
+    it('keeps and orders multi-segment package directories (POSIX)', () => {
+      // On POSIX path.relative already yields `/`, so this does NOT exercise the
+      // separator conversion (that is the win32 test below); it only pins that a
+      // multi-segment dir is kept and order is preserved.
+      mockProjectJson([{ path: 'packages/core' }, { path: 'packages/ui' }]);
+      expect(getPackageDirectories('/workspace')).toEqual(['packages/core', 'packages/ui']);
+    });
+
+    it('normalizes multi-segment paths to POSIX separators under Windows path semantics (both return branches)', () => {
+      // The suite runs on POSIX, where path.relative already yields `/`, so the
+      // split(path.sep).join('/') normalization is a no-op and cannot be exercised
+      // natively. Re-require the module against win32 path semantics to actually
+      // drive the fix: under win32 path.relative returns `packages\core`, which must
+      // be converted to `packages/core` so the vscode.RelativePattern watcher glob
+      // matches (VS Code treats `\` as an escape, not a separator). Cover BOTH return
+      // sites in confine(), which normalize independently: a dir that exists on disk
+      // (normal branch) and a declared-but-missing dir whose realpath throws ENOENT
+      // (the ENOENT-keep branch). getPackageDirectories takes the root as a param and
+      // never reads `vscode`, so only `fs` needs configuring.
+      jest.isolateModules(() => {
+        const win32 = jest.requireActual('path').win32;
+        jest.doMock('path', () => win32);
+        const fsWin = require('fs');
+        fsWin.readFileSync.mockReturnValue(
+          JSON.stringify({ packageDirectories: [{ path: 'packages/core' }, { path: 'packages/missing' }] })
+        );
+        // `packages/core` exists (identity realpath -> normal branch); `packages/missing`
+        // throws ENOENT (-> ENOENT-keep branch). Both must come back with `/` separators.
+        const missing = win32.resolve('C:\\workspace', 'packages/missing');
+        fsWin.realpathSync.mockImplementation((p: string) => {
+          if (p === missing) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+          return p;
+        });
+        fsWin.existsSync.mockReturnValue(true);
+        const { getPackageDirectories: getPkgWin } = require('../../src/adapters/vscodeProjectFiles');
+        expect(getPkgWin('C:\\workspace')).toEqual(['packages/core', 'packages/missing']);
+      });
+    });
+
     it('does not real-path-check a declared directory that does not exist on disk', () => {
       mockProjectJson([{ path: 'not-yet-created' }]);
       // realpathSync throws ENOENT for the missing dir; the lexical guard already
@@ -155,6 +232,27 @@ describe('VSCodeProjectFiles', () => {
       expect(warn).toHaveBeenCalledWith(expect.stringContaining('could not be resolved'));
     });
 
+    it('falls back to lexical-only confinement when the workspace root itself cannot be realpath-resolved', () => {
+      // If realpathSync(workspaceRoot) throws, realRoot is undefined and the per-dir
+      // real-path (symlink) check is skipped for every dir. Lexical confinement must
+      // still apply: a `..` escape is dropped, without the missing realRoot throwing.
+      // This is a deliberate (documented) fail-open on the symlink defense only, so
+      // `linked` (lexically inside but real-resolving OUTSIDE the root, to /etc) is
+      // KEPT here, whereas with a resolvable realRoot it would be rejected as a symlink
+      // escape (cf. the 'evil' test above). That out-of-root target is what pins the
+      // fail-open: were the per-dir check to still run, `linked` would be dropped.
+      mockProjectJson([{ path: '../escape' }, { path: 'force-app' }, { path: 'linked' }]);
+      (fs.realpathSync as unknown as jest.Mock).mockImplementation((p: string) => {
+        if (p === '/workspace') {
+          throw Object.assign(new Error('EACCES'), { code: 'EACCES' });
+        }
+        // `linked` real-resolves outside the root; only kept because realRoot is unset.
+        if (p === path.resolve('/workspace', 'linked')) return '/etc';
+        return p;
+      });
+      expect(getPackageDirectories('/workspace')).toEqual(['force-app', 'linked']);
+    });
+
     it('fires onUnparseableConfig for a present-but-unusable file, not for a missing one', () => {
       const onUnparseableConfig = jest.fn();
 
@@ -175,7 +273,7 @@ describe('VSCodeProjectFiles', () => {
       getPackageDirectories('/workspace', undefined, onUnparseableConfig);
       expect(onUnparseableConfig).toHaveBeenCalledTimes(1);
 
-      // Present but unreadable (EACCES): escalate as well — it is not the missing
+      // Present but unreadable (EACCES): escalate as well, since it is not the missing
       // single-package fallback.
       onUnparseableConfig.mockClear();
       (fs.readFileSync as jest.Mock).mockImplementation(() => {
@@ -183,6 +281,44 @@ describe('VSCodeProjectFiles', () => {
       });
       getPackageDirectories('/workspace', undefined, onUnparseableConfig);
       expect(onUnparseableConfig).toHaveBeenCalledTimes(1);
+    });
+
+    it('escalates a present-but-non-object JSON root ([], number, string, boolean) and falls back', () => {
+      // A top-level array or primitive is valid JSON, so JSON.parse does not throw.
+      // Reading `.packageDirectories` off it yields `undefined` WITHOUT throwing, which
+      // would silently fall back to the default and skip onUnparseableConfig: the exact
+      // present-but-unusable case that escalation exists to catch. The explicit root-shape
+      // guard must route each of these through the same warn + onUnparseableConfig +
+      // default-fallback path as invalid JSON.
+      const warn = jest.fn();
+      const onUnparseableConfig = jest.fn();
+      for (const rawRoot of ['[]', '42', '"force-app"', 'true']) {
+        warn.mockClear();
+        onUnparseableConfig.mockClear();
+        (fs.readFileSync as jest.Mock).mockReturnValue(rawRoot);
+        expect(getPackageDirectories('/workspace', warn, onUnparseableConfig)).toEqual(['force-app/main/default']);
+        expect(onUnparseableConfig).toHaveBeenCalledTimes(1);
+        expect(warn).toHaveBeenCalledWith(expect.stringContaining('Could not read packageDirectories'));
+      }
+    });
+
+    it('escalates a present-but-null packageDirectories rather than silently defaulting', () => {
+      // `null` is the one non-array value that `?? []` folds into `[]`, so without the
+      // guard it would default silently with no warn/escalation. A string is covered
+      // above; this pins the null value.
+      const warn = jest.fn();
+      const onUnparseableConfig = jest.fn();
+      (fs.readFileSync as jest.Mock).mockReturnValue(JSON.stringify({ packageDirectories: null }));
+      expect(getPackageDirectories('/workspace', warn, onUnparseableConfig)).toEqual(['force-app/main/default']);
+      expect(onUnparseableConfig).toHaveBeenCalledTimes(1);
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('Could not read packageDirectories'));
+    });
+
+    it('trims accidental leading/trailing whitespace from a declared path', () => {
+      // Kept un-trimmed, " force-app" resolves to a non-existent dir and is watched under
+      // a dead glob with no warning; trimming makes it resolve to the intended directory.
+      mockProjectJson([{ path: ' force-app' }, { path: 'src\t' }]);
+      expect(getPackageDirectories('/workspace')).toEqual(['force-app', 'src']);
     });
   });
 
@@ -235,49 +371,96 @@ describe('VSCodeProjectFiles', () => {
   });
 
   describe('listPermissionSets', () => {
-    it('returns names without the .permissionset-meta.xml suffix', async () => {
-      mockNoProjectJson();
-      (fs.existsSync as jest.Mock).mockReturnValue(true);
-      (fs.readdirSync as jest.Mock).mockReturnValue([
-        'Admin.permissionset-meta.xml',
-        'Viewer.permissionset-meta.xml',
-        'README.md'
-      ]);
+    it('recurses from the package root to find permissionsets nested under main/default', async () => {
+      // Regression guard: a packageDirectories entry is the DX package ROOT (`force-app`),
+      // but in source format the metadata lives at `<root>/main/default/permissionsets/`.
+      // A shallow `<root>/permissionsets` scan finds nothing for this standard layout and
+      // would silently assign zero permission sets; the walk must recurse to find them.
+      mockProjectJson([{ path: 'force-app' }]);
+      const root = path.join('/workspace', 'force-app');
+      mockFsTree({
+        [root]: [dir('main')],
+        [path.join(root, 'main')]: [dir('default')],
+        [path.join(root, 'main', 'default')]: [dir('permissionsets'), dir('classes')],
+        [path.join(root, 'main', 'default', 'permissionsets')]: [
+          file('Admin.permissionset-meta.xml'),
+          file('Viewer.permissionset-meta.xml'),
+          file('README.md')
+        ],
+        [path.join(root, 'main', 'default', 'classes')]: [file('Foo.cls')]
+      });
       const files = new VSCodeProjectFiles();
       const result = await files.listPermissionSets();
-      expect(result).toEqual(['Admin', 'Viewer']);
+      expect(result.sort()).toEqual(['Admin', 'Viewer']);
     });
 
     it('aggregates and de-duplicates across multiple package directories', async () => {
       mockProjectJson([{ path: 'nimbus-core' }, { path: 'nimbus-sales' }]);
-      (fs.existsSync as jest.Mock).mockReturnValue(true);
-      (fs.readdirSync as jest.Mock).mockImplementation((dir: string) =>
-        dir.includes('nimbus-core')
-          ? ['Admin.permissionset-meta.xml', 'Shared.permissionset-meta.xml']
-          : ['Sales.permissionset-meta.xml', 'Shared.permissionset-meta.xml']
-      );
+      const core = path.join('/workspace', 'nimbus-core', 'main', 'default', 'permissionsets');
+      const sales = path.join('/workspace', 'nimbus-sales', 'main', 'default', 'permissionsets');
+      mockFsTree({
+        [path.join('/workspace', 'nimbus-core')]: [dir('main')],
+        [path.join('/workspace', 'nimbus-core', 'main')]: [dir('default')],
+        [path.join('/workspace', 'nimbus-core', 'main', 'default')]: [dir('permissionsets')],
+        [core]: [file('Admin.permissionset-meta.xml'), file('Shared.permissionset-meta.xml')],
+        [path.join('/workspace', 'nimbus-sales')]: [dir('main')],
+        [path.join('/workspace', 'nimbus-sales', 'main')]: [dir('default')],
+        [path.join('/workspace', 'nimbus-sales', 'main', 'default')]: [dir('permissionsets')],
+        [sales]: [file('Sales.permissionset-meta.xml'), file('Shared.permissionset-meta.xml')]
+      });
       const files = new VSCodeProjectFiles();
       const result = await files.listPermissionSets();
       expect(result.sort()).toEqual(['Admin', 'Sales', 'Shared']);
     });
 
-    it('returns [] when no permissionsets directory exists in any package dir', async () => {
+    it('returns [] when no permission set files exist under any package dir', async () => {
       mockNoProjectJson();
-      (fs.existsSync as jest.Mock).mockImplementation((p: string) => !p.endsWith('permissionsets'));
+      const root = path.join('/workspace', 'force-app/main/default');
+      mockFsTree({
+        [root]: [dir('classes'), dir('objects')],
+        [path.join(root, 'classes')]: [file('Foo.cls')],
+        [path.join(root, 'objects')]: [file('Account.object-meta.xml')]
+      });
       const files = new VSCodeProjectFiles();
       const result = await files.listPermissionSets();
       expect(result).toEqual([]);
     });
 
-    it('warns when the same permission set name is declared in two package directories', async () => {
+    it('skips node_modules, dot-directories, and symlinked directories while walking', async () => {
+      // These are pruned so the walk stays bounded and confined: node_modules and
+      // dot-dirs never hold project source, and a symlinked dir (isDirectory()===false
+      // via withFileTypes) is not followed, so a permset beyond it must NOT be found.
+      mockNoProjectJson();
+      const root = path.join('/workspace', 'force-app/main/default');
+      mockFsTree({
+        [root]: [dir('permissionsets'), dir('node_modules'), dir('.git'), symlink('linked')],
+        [path.join(root, 'permissionsets')]: [file('Admin.permissionset-meta.xml')],
+        // Present in the tree but only reachable by following the pruned entries; if the
+        // walk wrongly recursed it would pick up Leaked, so its absence proves the prune.
+        [path.join(root, 'node_modules')]: [file('Leaked.permissionset-meta.xml')],
+        [path.join(root, '.git')]: [file('Leaked.permissionset-meta.xml')],
+        [path.join(root, 'linked')]: [file('Leaked.permissionset-meta.xml')]
+      });
+      const files = new VSCodeProjectFiles();
+      const result = await files.listPermissionSets();
+      expect(result).toEqual(['Admin']);
+    });
+
+    it('warns when the same permission set name is found in more than one location', async () => {
       const logger = { warn: jest.fn(), debug: jest.fn(), info: jest.fn(), error: jest.fn(), child: jest.fn() };
       mockProjectJson([{ path: 'nimbus-core' }, { path: 'nimbus-sales' }]);
-      (fs.existsSync as jest.Mock).mockReturnValue(true);
-      (fs.readdirSync as jest.Mock).mockImplementation((dir: string) =>
-        dir.includes('nimbus-core')
-          ? ['Shared.permissionset-meta.xml']
-          : ['Shared.permissionset-meta.xml', 'Sales.permissionset-meta.xml']
-      );
+      const coreSets = path.join('/workspace', 'nimbus-core', 'main', 'default', 'permissionsets');
+      const salesSets = path.join('/workspace', 'nimbus-sales', 'main', 'default', 'permissionsets');
+      mockFsTree({
+        [path.join('/workspace', 'nimbus-core')]: [dir('main')],
+        [path.join('/workspace', 'nimbus-core', 'main')]: [dir('default')],
+        [path.join('/workspace', 'nimbus-core', 'main', 'default')]: [dir('permissionsets')],
+        [coreSets]: [file('Shared.permissionset-meta.xml')],
+        [path.join('/workspace', 'nimbus-sales')]: [dir('main')],
+        [path.join('/workspace', 'nimbus-sales', 'main')]: [dir('default')],
+        [path.join('/workspace', 'nimbus-sales', 'main', 'default')]: [dir('permissionsets')],
+        [salesSets]: [file('Shared.permissionset-meta.xml'), file('Sales.permissionset-meta.xml')]
+      });
       const files = new VSCodeProjectFiles(logger as any);
       const result = await files.listPermissionSets();
       expect(result.sort()).toEqual(['Sales', 'Shared']);

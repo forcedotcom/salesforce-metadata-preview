@@ -46,11 +46,28 @@ export function getPackageDirectories(
   try {
     const raw = fs.readFileSync(path.join(workspaceRoot, 'sfdx-project.json'), 'utf-8');
     const parsed = JSON.parse(raw) as { packageDirectories?: Array<{ path?: string }> };
-    // A non-array packageDirectories (e.g. a string) makes `.map` throw, which the
-    // catch turns into the documented fallback.
+    // Reject a non-object JSON root (`[]`, `42`, `"x"`, `true`) up front. Reading
+    // `.packageDirectories` off an array/primitive yields `undefined` WITHOUT throwing,
+    // which would silently fall back to the default and skip the catch below — so the
+    // `onUnparseableConfig` escalation never fires for a present-but-unusable file, the
+    // exact case it exists to catch. Throwing routes every non-object root through the
+    // same warn + onUnparseableConfig + fallback path as invalid JSON. (`null` already
+    // throws on the property access, but is caught here for completeness.)
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('sfdx-project.json root is not a JSON object');
+    }
+    // Reject a present-but-non-array `packageDirectories`. A string/object throws in
+    // `.map` (caught below), but a JSON `null` is folded into `[]` by `?? []` and would
+    // silently default with no warn/escalation; an absent key stays the quiet fallback.
+    if (parsed.packageDirectories !== undefined && !Array.isArray(parsed.packageDirectories)) {
+      throw new Error('sfdx-project.json packageDirectories is not an array');
+    }
+    // `d?.path` drops a nullish element (a stray `null`) instead of throwing and taking
+    // every valid sibling down with it. `?.trim()` on the kept value strips stray
+    // whitespace so a hand-edited " force-app" resolves to the real dir, not a dead path.
     dirs = (parsed.packageDirectories ?? [])
-      .map(d => d.path)
-      .filter((p): p is string => typeof p === 'string' && p.trim().length > 0);
+      .map(d => d?.path?.trim())
+      .filter((p): p is string => typeof p === 'string' && p.length > 0);
   } catch (error) {
     // Missing / unreadable / invalid sfdx-project.json, or a non-array
     // packageDirectories. Report it: a typo in a real multi-package project would
@@ -87,6 +104,17 @@ export function getPackageDirectories(
     return child.startsWith(base);
   };
 
+  // Root-relative path with POSIX (`/`) separators. `path.relative` yields the
+  // native separator (`\` on Windows), but both consumers need forward slashes:
+  // the deploy's `path.join` re-splits on either separator, but the file-watcher
+  // builds a `vscode.RelativePattern` glob where VS Code treats `\` as an escape,
+  // not a separator — so a multi-segment dir like `packages/core` would come back
+  // as `packages\core` and the glob would never match. Normalizing to `/` here
+  // keeps a multi-segment package dir watched on Windows (a single-segment dir has
+  // no separator, so this is a no-op for the common case).
+  const toRootRelative = (resolved: string): string =>
+    (path.relative(lexicalRoot, resolved) || '.').split(path.sep).join('/');
+
   // Confine + normalize each declared dir; returns the normalized relative path to
   // keep (so the watcher glob and the deploy resolve to the same location and
   // `force-app` / `./force-app` de-duplicate), or null when the dir is rejected.
@@ -114,7 +142,7 @@ export function getPackageDirectories(
         realDir = fs.realpathSync(resolved);
       } catch (error) {
         if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
-          return path.relative(lexicalRoot, resolved) || '.';
+          return toRootRelative(resolved);
         }
         warn?.(`Ignoring packageDirectories path that could not be resolved: ${dir}. ${String(error)}`);
         return null;
@@ -128,7 +156,7 @@ export function getPackageDirectories(
     }
     // Normalize to a root-relative path so `foo/../bar` and `./force-app` collapse
     // to the same string both consumers (watcher glob + deploy) can rely on.
-    return path.relative(lexicalRoot, resolved) || '.';
+    return toRootRelative(resolved);
   };
 
   const safe = dirs.map(confine).filter((d): d is string => d !== null);
@@ -146,14 +174,17 @@ export function getPackageDirectories(
  *   {@link getPackageDirectories} confines every entry to the workspace root), so
  *   multi-package projects and non-`force-app` layouts deploy correctly. Only
  *   directories that exist on disk are returned.
- * - `listPermissionSets()` reads `<sourceRoot>/permissionsets/` across every
- *   package directory and returns the names without the `.permissionset-meta.xml`
- *   suffix (replicates the behavior of the deleted runtime `permissionSetScanner.ts`).
- *   Names are de-duplicated across directories; if two package dirs contain a
- *   permission set with the same name only one name is reported, which matches the
- *   deploy step's own last-wins resolution when the same component appears twice.
- *   A cross-directory collision is logged (when a logger is supplied) so a silently
- *   dropped definition is diagnosable.
+ * - `listPermissionSets()` scans each package directory RECURSIVELY for
+ *   `*.permissionset-meta.xml` and returns the names without that suffix. It must
+ *   recurse because the metadata lives below the package root (conventionally
+ *   `<packageDir>/main/default/permissionsets/`), so a shallow scan finds nothing for a
+ *   standard project. This is a lightweight walk, NOT the deploy's resolution: unlike
+ *   `ComponentSet.fromSource` (SDR) it does not honor `.forceignore` or follow symlinked
+ *   dirs, so a forceignored permset is scanned but not deployed (assignment then fails
+ *   loudly) and a permset behind a symlink is deployed but not scanned (silently
+ *   unassigned); closing that gap means resolving from the deploy's `ComponentSet` in
+ *   core. Names are de-duplicated last-wins (matching the deploy), and a collision is
+ *   logged when a logger is supplied.
  */
 export class VSCodeProjectFiles implements IProjectFiles {
   /**
@@ -178,30 +209,50 @@ export class VSCodeProjectFiles implements IProjectFiles {
   async listPermissionSets(): Promise<string[]> {
     const names = new Set<string>();
     for (const root of this.resolveSourceRoots()) {
-      const permsetPath = path.join(root, 'permissionsets');
-      if (!fs.existsSync(permsetPath)) continue;
-      for (const file of fs.readdirSync(permsetPath)) {
-        if (file.endsWith('.permissionset-meta.xml')) {
-          const name = file.replace('.permissionset-meta.xml', '');
-          // Same-named permission set in more than one package directory: the name
-          // set silently keeps one. That matches the deploy's own last-wins, but if
-          // the two definitions differ, one is dropped without trace — surface it so
-          // the user can diagnose why an assignment reflects the "wrong" permset.
-          if (names.has(name)) {
-            this.logger?.warn(
-              `Permission set "${name}" is declared in more than one package directory; ` +
-                'only one definition is applied (the deploy resolves this last-wins).'
-            );
-          }
-          names.add(name);
-        }
-      }
+      this.collectPermissionSetNames(root, names);
     }
     return [...names];
   }
 
   async readFile(filePath: string): Promise<string> {
     return fs.promises.readFile(filePath, 'utf-8');
+  }
+
+  /**
+   * Recursively add the name of every `*.permissionset-meta.xml` under `dir` (suffix
+   * stripped) to `names`. Symlinked subdirs are NOT followed (`withFileTypes` reports the
+   * link, whose `isDirectory()` is false), which keeps the walk confined but diverges
+   * from the deploy, which follows symlinks (see the class docstring). `node_modules` and
+   * dot-directories are skipped, and an unreadable directory is skipped, not fatal.
+   */
+  private collectPermissionSetNames(dir: string, names: Set<string>): void {
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      // Missing / unreadable directory (a declared-but-absent package dir, or a
+      // subtree we cannot read): nothing to contribute, keep scanning the rest.
+      return;
+    }
+    for (const entry of entries) {
+      if (entry.isDirectory()) {
+        if (entry.name === 'node_modules' || entry.name.startsWith('.')) continue;
+        this.collectPermissionSetNames(path.join(dir, entry.name), names);
+      } else if (entry.isFile() && entry.name.endsWith('.permissionset-meta.xml')) {
+        const name = entry.name.replace('.permissionset-meta.xml', '');
+        // Same-named permission set found in more than one location: the name set
+        // silently keeps one. That matches the deploy's own last-wins, but if the two
+        // definitions differ one is dropped without trace — surface it so the user can
+        // diagnose why an assignment reflects the "wrong" permset.
+        if (names.has(name)) {
+          this.logger?.warn(
+            `Permission set "${name}" is declared in more than one location; ` +
+              'only one definition is applied (the deploy resolves this last-wins).'
+          );
+        }
+        names.add(name);
+      }
+    }
   }
 
   /**
