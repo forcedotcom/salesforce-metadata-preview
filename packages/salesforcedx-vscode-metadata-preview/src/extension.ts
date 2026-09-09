@@ -272,9 +272,11 @@ export function activate(context: vscode.ExtensionContext): void {
   // package directory declared in sfdx-project.json (not just the conventional
   // force-app/main/default), so a multi-package or non-force-app project is covered.
   // The package-directory list is read once here at activation; editing
-  // sfdx-project.json to add or remove a package directory takes effect after the
-  // next window reload. (getSourcePaths re-reads on every preview, so a deploy
-  // already covers a freshly-added directory; only the watcher needs the reload.)
+  // sfdx-project.json to add or remove a package directory takes effect only after
+  // the next window reload. A directory added after activation has no watcher, so
+  // edits under it never markDirty(); since the deploy is gated on that dirty flag it
+  // is NOT re-deployed until reload (getSourcePaths would include it, but nothing
+  // triggers a fresh deploy).
   const folder = vscode.workspace.workspaceFolders?.[0];
   if (folder) {
     // A present-but-unparseable sfdx-project.json (e.g. a typo mid-edit) silently
@@ -293,7 +295,10 @@ export function activate(context: vscode.ExtensionContext): void {
       msg => outputChannel?.appendLine(msg),
       onUnparseableConfig
     )) {
-      const pattern = new vscode.RelativePattern(folder, `${dir}/**/*`);
+      // A package dir at the project root normalizes to '.', whose glob './**/*'
+      // matches nothing in VS Code's matcher; use '**/*' so watching still works.
+      const glob = dir === '.' ? '**/*' : `${dir}/**/*`;
+      const pattern = new vscode.RelativePattern(folder, glob);
       const watcher = vscode.workspace.createFileSystemWatcher(pattern);
       watcher.onDidChange(() => {
         void engine.markDirty();

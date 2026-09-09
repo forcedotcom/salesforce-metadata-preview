@@ -74,6 +74,22 @@ describe('VSCodeProjectFiles', () => {
       expect(getPackageDirectories('/workspace')).toEqual(['force-app/main/default']);
     });
 
+    it('parses a sfdx-project.json saved with a leading UTF-8 BOM', () => {
+      // Windows editors often prepend a BOM (U+FEFF). A bare JSON.parse throws on it,
+      // but the Salesforce CLI trims first and reads the file fine; getPackageDirectories
+      // must match, or a valid multi-package project silently falls back to the default
+      // and warns/escalates about a file the deploy considers perfectly valid.
+      const warn = jest.fn();
+      const onUnparseableConfig = jest.fn();
+      (fs.readFileSync as jest.Mock).mockReturnValue(
+        String.fromCharCode(0xfeff) +
+          JSON.stringify({ packageDirectories: [{ path: 'nimbus-core' }, { path: 'nimbus-sales' }] })
+      );
+      expect(getPackageDirectories('/workspace', warn, onUnparseableConfig)).toEqual(['nimbus-core', 'nimbus-sales']);
+      expect(warn).not.toHaveBeenCalled();
+      expect(onUnparseableConfig).not.toHaveBeenCalled();
+    });
+
     it('falls back to the default when packageDirectories is empty or entries have no path', () => {
       mockProjectJson([]);
       expect(getPackageDirectories('/workspace')).toEqual(['force-app/main/default']);
@@ -86,18 +102,20 @@ describe('VSCodeProjectFiles', () => {
       expect(getPackageDirectories('/workspace')).toEqual(['force-app/main/default']);
     });
 
-    it('drops a nullish array element without discarding valid sibling package dirs', () => {
-      // A stray `null` (or `undefined`) beside valid entries must be dropped like any
-      // other malformed entry (`{}`, non-string path), NOT throw and take the whole
-      // list down to the default. Build the JSON directly since a `null` element does
-      // not fit mockProjectJson's `{ path?: string }[]` shape.
+    it('drops a nullish or non-string element without discarding valid sibling package dirs', () => {
+      // A stray `null`, a non-string `path` (e.g. an unquoted number), or a pathless `{}`
+      // beside valid entries must be dropped PER-ENTRY, not throw and take the whole list
+      // down to the default. Build the JSON directly since these shapes do not fit
+      // mockProjectJson's `{ path?: string }[]`. The `{ path: 123 }` case is the
+      // regression guard: `d?.path?.trim()` would throw on it and discard every sibling.
       const warn = jest.fn();
       (fs.readFileSync as jest.Mock).mockReturnValue(
-        JSON.stringify({ packageDirectories: [{ path: 'force-app' }, null, { path: 'src' }] })
+        JSON.stringify({ packageDirectories: [{ path: 'force-app' }, null, { path: 123 }, {}, { path: 'src' }] })
       );
       expect(getPackageDirectories('/workspace', warn)).toEqual(['force-app', 'src']);
-      // The bad element is dropped silently, so no parse-failure warning fires.
-      expect(warn).not.toHaveBeenCalledWith(expect.stringContaining('Could not read packageDirectories'));
+      // Bad elements are dropped on the happy path (the catch never runs), so no warning
+      // of ANY kind fires: the real contract, stronger than "no parse-failure warning".
+      expect(warn).not.toHaveBeenCalled();
     });
 
     it('drops paths that escape the workspace root via ..', () => {
@@ -160,6 +178,17 @@ describe('VSCodeProjectFiles', () => {
     it('normalizes in-root traversal to a clean relative path (foo/../bar, ./force-app)', () => {
       mockProjectJson([{ path: 'foo/../bar' }, { path: './force-app' }]);
       expect(getPackageDirectories('/workspace')).toEqual(['bar', 'force-app']);
+    });
+
+    it('normalizes a package dir that resolves to the project root to "."', () => {
+      // The whole project as one package ('.', './', or 'src/..') is legal SFDX and
+      // resolves to the root; it must come back as '.' (not '' or the absolute root)
+      // so the watcher can special-case its glob (see extension.ts) and the deploy can
+      // path.join it back to the root.
+      mockProjectJson([{ path: '.' }]);
+      expect(getPackageDirectories('/workspace')).toEqual(['.']);
+      mockProjectJson([{ path: 'src/..' }]);
+      expect(getPackageDirectories('/workspace')).toEqual(['.']);
     });
 
     it('de-duplicates paths that normalize to the same directory (force-app vs ./force-app)', () => {
@@ -444,6 +473,25 @@ describe('VSCodeProjectFiles', () => {
       const files = new VSCodeProjectFiles();
       const result = await files.listPermissionSets();
       expect(result).toEqual(['Admin']);
+    });
+
+    it('does not forward config problems to the logger (getSourcePaths owns that warning)', async () => {
+      // listPermissionSets resolves roots WITHOUT a warn callback so a rejected
+      // packageDirectories entry is not double-logged: getSourcePaths already reports
+      // it in the same preview. Here `../../secrets` is rejected and the scan falls back
+      // to force-app/main/default, but the logger must stay silent about the config
+      // problem. (The collision warning is a separate path and is asserted below.)
+      const logger = { warn: jest.fn(), debug: jest.fn(), info: jest.fn(), error: jest.fn(), child: jest.fn() };
+      mockProjectJson([{ path: '../../secrets' }]);
+      const root = path.join('/workspace', 'force-app/main/default');
+      mockFsTree({
+        [root]: [dir('permissionsets')],
+        [path.join(root, 'permissionsets')]: [file('Admin.permissionset-meta.xml')]
+      });
+      const files = new VSCodeProjectFiles(logger as any);
+      const result = await files.listPermissionSets();
+      expect(result).toEqual(['Admin']);
+      expect(logger.warn).not.toHaveBeenCalled();
     });
 
     it('warns when the same permission set name is found in more than one location', async () => {

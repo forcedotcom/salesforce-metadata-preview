@@ -167,6 +167,10 @@ describe('extension', () => {
     expect(watcher.onDidChange).toHaveBeenCalled();
     expect(watcher.onDidCreate).toHaveBeenCalled();
     expect(watcher.onDidDelete).toHaveBeenCalled();
+    // Assert the glob, not just that a watcher exists: a regression to a non-matching
+    // pattern would still register a watcher but silently stop marking previews dirty.
+    const patterns = (vscode.workspace.createFileSystemWatcher as jest.Mock).mock.calls.map(c => c[0].pattern);
+    expect(patterns).toEqual(['force-app/main/default/**/*']);
   });
 
   it('registers one watcher per package directory in a multi-package project', () => {
@@ -182,6 +186,28 @@ describe('extension', () => {
     activate(createContext());
 
     expect(vscode.workspace.createFileSystemWatcher).toHaveBeenCalledTimes(3);
+    // Assert the actual glob each watcher was created with, not just the count: the
+    // POSIX-separator normalization in getPackageDirectories exists to make these
+    // patterns match on Windows, so a regression to the wrong glob must fail a test.
+    const patterns = (vscode.workspace.createFileSystemWatcher as jest.Mock).mock.calls.map(c => c[0].pattern);
+    expect(patterns).toEqual(['nimbus-core/**/*', 'nimbus-sales/**/*', 'nimbus-finance/**/*']);
+  });
+
+  it('watches the project root with **/* (not ./**/*) when a package dir is the root', () => {
+    // A packageDirectories entry that resolves to the project root normalizes to '.',
+    // and './**/*' matches nothing in VS Code's glob; the watcher must use '**/*' so
+    // edits still mark previews dirty.
+    const channel = { appendLine: jest.fn(), show: jest.fn(), dispose: jest.fn() };
+    const watcher = { onDidChange: jest.fn(), onDidCreate: jest.fn(), onDidDelete: jest.fn(), dispose: jest.fn() };
+    (vscode.window.createOutputChannel as jest.Mock).mockReturnValue(channel);
+    (vscode.workspace.createFileSystemWatcher as jest.Mock).mockReturnValue(watcher);
+    (vscode.workspace as any).workspaceFolders = [{ uri: { fsPath: '/workspace' } }];
+    (getPackageDirectories as jest.Mock).mockReturnValue(['.']);
+
+    activate(createContext());
+
+    const patterns = (vscode.workspace.createFileSystemWatcher as jest.Mock).mock.calls.map(c => c[0].pattern);
+    expect(patterns).toEqual(['**/*']);
   });
 
   it('surfaces a visible warning when sfdx-project.json is present but unparseable', () => {

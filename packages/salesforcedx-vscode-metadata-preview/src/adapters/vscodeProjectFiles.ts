@@ -33,7 +33,7 @@ import { DEFAULT_PROJECT_SOURCE } from '../constants/constants';
  * diagnosable in the output channel instead of silently degrading to the default.
  * `onUnparseableConfig` (when supplied) fires only when the file is present but
  * unusable (a typo mid-edit, invalid JSON, a non-array `packageDirectories`, or an
- * unreadable file) — NOT when it is simply missing — so a host can escalate that
+ * unreadable file), NOT when it is simply missing, so a host can escalate that
  * specific case to a visible warning while leaving a conventional single-package
  * project quiet.
  */
@@ -45,10 +45,13 @@ export function getPackageDirectories(
   let dirs: string[];
   try {
     const raw = fs.readFileSync(path.join(workspaceRoot, 'sfdx-project.json'), 'utf-8');
-    const parsed = JSON.parse(raw) as { packageDirectories?: Array<{ path?: string }> };
+    // Trim before parsing: a leading UTF-8 BOM (common from Windows editors) makes a
+    // bare JSON.parse throw, but the Salesforce CLI tolerates it (@salesforce/core
+    // trims first), so an un-trimmed parse would reject a file the deploy reads fine.
+    const parsed = JSON.parse(raw.trim()) as { packageDirectories?: Array<{ path?: string }> };
     // Reject a non-object JSON root (`[]`, `42`, `"x"`, `true`) up front. Reading
     // `.packageDirectories` off an array/primitive yields `undefined` WITHOUT throwing,
-    // which would silently fall back to the default and skip the catch below — so the
+    // which would silently fall back to the default and skip the catch below, so the
     // `onUnparseableConfig` escalation never fires for a present-but-unusable file, the
     // exact case it exists to catch. Throwing routes every non-object root through the
     // same warn + onUnparseableConfig + fallback path as invalid JSON. (`null` already
@@ -62,11 +65,13 @@ export function getPackageDirectories(
     if (parsed.packageDirectories !== undefined && !Array.isArray(parsed.packageDirectories)) {
       throw new Error('sfdx-project.json packageDirectories is not an array');
     }
-    // `d?.path` drops a nullish element (a stray `null`) instead of throwing and taking
-    // every valid sibling down with it. `?.trim()` on the kept value strips stray
-    // whitespace so a hand-edited " force-app" resolves to the real dir, not a dead path.
+    // Keep only string paths, trimmed. A nullish element (a stray `null`), a non-string
+    // `path` (number/object: `d?.path?.trim()` would call `.trim` on a non-string and
+    // throw, taking every valid sibling down with it), or a pathless `{}` is dropped
+    // per-entry. Trimming lets a hand-edited " force-app" resolve to the real dir, not a
+    // dead, un-watchable path.
     dirs = (parsed.packageDirectories ?? [])
-      .map(d => d?.path?.trim())
+      .map(d => (typeof d?.path === 'string' ? d.path.trim() : undefined))
       .filter((p): p is string => typeof p === 'string' && p.length > 0);
   } catch (error) {
     // Missing / unreadable / invalid sfdx-project.json, or a non-array
@@ -90,7 +95,9 @@ export function getPackageDirectories(
     realRoot = fs.realpathSync(workspaceRoot);
   } catch {
     // The workspace root itself is not resolvable (should not happen for an open
-    // folder); skip the real-path check and rely on the lexical one below.
+    // folder); skip the real-path check and rely on the lexical one below. Warn
+    // because symlink confinement is now weakened to lexical-only.
+    warn?.(`Could not resolve workspace root ${workspaceRoot}; skipping symlink-escape check.`);
     realRoot = undefined;
   }
 
@@ -108,7 +115,7 @@ export function getPackageDirectories(
   // native separator (`\` on Windows), but both consumers need forward slashes:
   // the deploy's `path.join` re-splits on either separator, but the file-watcher
   // builds a `vscode.RelativePattern` glob where VS Code treats `\` as an escape,
-  // not a separator — so a multi-segment dir like `packages/core` would come back
+  // not a separator, so a multi-segment dir like `packages/core` would come back
   // as `packages\core` and the glob would never match. Normalizing to `/` here
   // keeps a multi-segment package dir watched on Windows (a single-segment dir has
   // no separator, so this is a no-op for the common case).
@@ -163,6 +170,9 @@ export function getPackageDirectories(
 
   // De-duplicate: a project that lists the same directory twice would otherwise
   // register duplicate watchers and fire markDirty()/deleteAll() more than once.
+  // Exact-string only: entries are already normalized to root-relative POSIX, so
+  // `./force-app` and `force-app/../force-app` collapse, but a nested dir or a
+  // case-variant on a case-insensitive FS is not detected and still double-registers.
   const unique = [...new Set(safe)];
   return unique.length > 0 ? unique : [DEFAULT_PROJECT_SOURCE];
 }
@@ -170,21 +180,24 @@ export function getPackageDirectories(
 /**
  * VS Code host implementation of {@link IProjectFiles}.
  * - `getSourcePaths()` returns one `fsPaths` entry per package directory declared
- *   in `sfdx-project.json` (absolute paths under the active workspace folder —
+ *   in `sfdx-project.json` (absolute paths under the active workspace folder;
  *   {@link getPackageDirectories} confines every entry to the workspace root), so
  *   multi-package projects and non-`force-app` layouts deploy correctly. Only
- *   directories that exist on disk are returned.
+ *   directories that exist on disk are returned, except when none exist: then the
+ *   resolved roots are returned unchanged (non-existent included) so the deploy fails
+ *   loudly on a real path rather than silently deploying nothing.
  * - `listPermissionSets()` scans each package directory RECURSIVELY for
  *   `*.permissionset-meta.xml` and returns the names without that suffix. It must
  *   recurse because the metadata lives below the package root (conventionally
  *   `<packageDir>/main/default/permissionsets/`), so a shallow scan finds nothing for a
  *   standard project. This is a lightweight walk, NOT the deploy's resolution: unlike
  *   `ComponentSet.fromSource` (SDR) it does not honor `.forceignore` or follow symlinked
- *   dirs, so a forceignored permset is scanned but not deployed (assignment then fails
- *   loudly) and a permset behind a symlink is deployed but not scanned (silently
- *   unassigned); closing that gap means resolving from the deploy's `ComponentSet` in
- *   core. Names are de-duplicated last-wins (matching the deploy), and a collision is
- *   logged when a logger is supplied.
+ *   dirs, and it prunes `node_modules` that SDR does not, so a forceignored permset is
+ *   scanned but not deployed (assignment then fails loudly), while a permset behind a
+ *   symlink or under `node_modules` is deployed but not scanned (silently unassigned);
+ *   closing that gap means resolving from the deploy's `ComponentSet` in core. Names are
+ *   de-duplicated last-wins (matching the deploy), and a collision is logged when a
+ *   logger is supplied.
  */
 export class VSCodeProjectFiles implements IProjectFiles {
   /**
@@ -242,7 +255,7 @@ export class VSCodeProjectFiles implements IProjectFiles {
         const name = entry.name.replace('.permissionset-meta.xml', '');
         // Same-named permission set found in more than one location: the name set
         // silently keeps one. That matches the deploy's own last-wins, but if the two
-        // definitions differ one is dropped without trace — surface it so the user can
+        // definitions differ one is dropped without trace; surface it so the user can
         // diagnose why an assignment reflects the "wrong" permset.
         if (names.has(name)) {
           this.logger?.warn(
@@ -258,9 +271,11 @@ export class VSCodeProjectFiles implements IProjectFiles {
   /**
    * Absolute path of each package directory under the active workspace folder.
    * `warn` (when supplied) is threaded into {@link getPackageDirectories} so
-   * recoverable config problems are reported by the single caller that logs
-   * ({@link getSourcePaths}); {@link listPermissionSets} calls it without `warn`
-   * to avoid double-logging the same problem within one preview.
+   * recoverable config problems are reported. {@link getSourcePaths} passes `warn`;
+   * {@link listPermissionSets} does NOT, to avoid double-logging the same problem when
+   * both run in one preview. Caveat: when the deploy step is skipped (the org is
+   * already deployed) getSourcePaths does not run, so a config problem seen only by
+   * listPermissionSets goes unlogged that preview.
    */
   private resolveSourceRoots(warn?: (message: string) => void): string[] {
     const folder = vscode.workspace.workspaceFolders?.[0];
