@@ -285,9 +285,9 @@ export function activate(context: vscode.ExtensionContext): void {
     // Escalate ONLY that case to a visible toast so the user learns why Preview
     // stopped tracking their edits; a genuinely missing file stays quiet (it's the
     // expected single-package fallback).
-    const onUnparseableConfig = (): void => {
+    const onUnparseableConfig = (reason: string): void => {
       void vscode.window.showWarningMessage(
-        'Metadata Preview could not read or parse sfdx-project.json; watching the default source folder until it is fixed. See the Metadata Preview output for details.'
+        `Metadata Preview could not read or parse sfdx-project.json (${reason}); watching the default source folder until it is fixed. See the Metadata Preview output for details.`
       );
     };
     for (const dir of getPackageDirectories(

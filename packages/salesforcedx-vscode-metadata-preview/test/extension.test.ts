@@ -216,18 +216,21 @@ describe('extension', () => {
     (vscode.window.createOutputChannel as jest.Mock).mockReturnValue(channel);
     (vscode.workspace.createFileSystemWatcher as jest.Mock).mockReturnValue(watcher);
     (vscode.workspace as any).workspaceFolders = [{ uri: { fsPath: '/workspace' } }];
-    // Simulate a present-but-unparseable config: getPackageDirectories invokes the
-    // onUnparseableConfig callback (3rd arg) and falls back to the default dir.
+    // Present-but-unparseable config: getPackageDirectories invokes onUnparseableConfig
+    // (3rd arg) with the stringified reason and falls back to the default dir.
     (getPackageDirectories as jest.Mock).mockImplementation(
-      (_root: string, _warn?: (m: string) => void, onUnparseableConfig?: () => void) => {
-        onUnparseableConfig?.();
+      (_root: string, _warn?: (m: string) => void, onUnparseableConfig?: (reason: string) => void) => {
+        onUnparseableConfig?.('SyntaxError: Unexpected token } in JSON at position 5');
         return ['force-app/main/default'];
       }
     );
 
     activate(createContext());
 
+    // The toast names both the file and the reason, so the user needn't open the output
+    // channel to tell a JSON syntax error from EACCES, etc.
     expect(vscode.window.showWarningMessage).toHaveBeenCalledWith(expect.stringContaining('sfdx-project.json'));
+    expect(vscode.window.showWarningMessage).toHaveBeenCalledWith(expect.stringContaining('SyntaxError'));
   });
 
   it('does not show a warning on the normal (parseable) activation path', () => {

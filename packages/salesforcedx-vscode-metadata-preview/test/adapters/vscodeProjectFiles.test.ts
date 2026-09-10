@@ -235,6 +235,55 @@ describe('VSCodeProjectFiles', () => {
       });
     });
 
+    it('rejects a Windows mixed-separator escape (..\\..\\secrets) under win32 path semantics', () => {
+      // On Windows `\` is a separator, so `..\..\secrets` climbs out of the project; on
+      // POSIX it's a legal filename char (harmless), and every other test runs the POSIX
+      // orientation only. Re-require against win32 path semantics to pin that the
+      // whole-prefix compare still rejects the escape. (Casing case covered below.)
+      const warn = jest.fn();
+      jest.isolateModules(() => {
+        const win32 = jest.requireActual('path').win32;
+        jest.doMock('path', () => win32);
+        const fsWin = require('fs');
+        fsWin.readFileSync.mockReturnValue(
+          JSON.stringify({ packageDirectories: [{ path: '..\\..\\secrets' }, { path: 'force-app' }] })
+        );
+        fsWin.realpathSync.mockImplementation((p: string) => p); // identity: no symlinks
+        fsWin.existsSync.mockReturnValue(true);
+        const { getPackageDirectories: getPkgWin } = require('../../src/adapters/vscodeProjectFiles');
+        expect(getPkgWin('C:\\workspace', warn)).toEqual(['force-app']);
+        expect(warn).toHaveBeenCalledWith(expect.stringContaining('escapes the project root'));
+      });
+    });
+
+    it('keeps an inside dir whose drive-letter case differs from the root on Windows', () => {
+      // `C:\` and `c:\` name the same (case-insensitive) volume, so a case-sensitive
+      // compare would wrongly reject an inside dir whose casing differs from the root.
+      // Simulate win32 path semantics + platform, realpath returning a lowercased root but
+      // a capitalized child; the dir must be KEPT (`['force-app']` proves the fold fired).
+      const originalPlatform = process.platform;
+      Object.defineProperty(process, 'platform', { value: 'win32' });
+      try {
+        jest.isolateModules(() => {
+          const win32 = jest.requireActual('path').win32;
+          jest.doMock('path', () => win32);
+          const fsWin = require('fs');
+          fsWin.readFileSync.mockReturnValue(JSON.stringify({ packageDirectories: [{ path: 'force-app' }] }));
+          const child = win32.resolve('C:\\workspace', 'force-app'); // C:\workspace\force-app
+          fsWin.realpathSync.mockImplementation((p: string) => {
+            if (p === 'C:\\workspace') return 'c:\\workspace'; // root real-resolves lowercase
+            if (p === child) return 'C:\\Workspace\\force-app'; // child real-resolves capitalized
+            return p;
+          });
+          fsWin.existsSync.mockReturnValue(true);
+          const { getPackageDirectories: getPkgWin } = require('../../src/adapters/vscodeProjectFiles');
+          expect(getPkgWin('C:\\workspace')).toEqual(['force-app']);
+        });
+      } finally {
+        Object.defineProperty(process, 'platform', { value: originalPlatform });
+      }
+    });
+
     it('does not real-path-check a declared directory that does not exist on disk', () => {
       mockProjectJson([{ path: 'not-yet-created' }]);
       // realpathSync throws ENOENT for the missing dir; the lexical guard already
@@ -261,25 +310,35 @@ describe('VSCodeProjectFiles', () => {
       expect(warn).toHaveBeenCalledWith(expect.stringContaining('could not be resolved'));
     });
 
-    it('falls back to lexical-only confinement when the workspace root itself cannot be realpath-resolved', () => {
-      // If realpathSync(workspaceRoot) throws, realRoot is undefined and the per-dir
-      // real-path (symlink) check is skipped for every dir. Lexical confinement must
-      // still apply: a `..` escape is dropped, without the missing realRoot throwing.
-      // This is a deliberate (documented) fail-open on the symlink defense only, so
-      // `linked` (lexically inside but real-resolving OUTSIDE the root, to /etc) is
-      // KEPT here, whereas with a resolvable realRoot it would be rejected as a symlink
-      // escape (cf. the 'evil' test above). That out-of-root target is what pins the
-      // fail-open: were the per-dir check to still run, `linked` would be dropped.
+    it('fails closed to the default when the workspace root itself cannot be realpath-resolved', () => {
+      // If realpathSync(workspaceRoot) throws we can't verify any declared dir's real
+      // target, so we refuse them all and fall back to the default. `linked` real-resolves
+      // OUTSIDE the root; that it is NOT returned pins the fail-closed behavior.
+      const warn = jest.fn();
       mockProjectJson([{ path: '../escape' }, { path: 'force-app' }, { path: 'linked' }]);
       (fs.realpathSync as unknown as jest.Mock).mockImplementation((p: string) => {
         if (p === '/workspace') {
           throw Object.assign(new Error('EACCES'), { code: 'EACCES' });
         }
-        // `linked` real-resolves outside the root; only kept because realRoot is unset.
         if (p === path.resolve('/workspace', 'linked')) return '/etc';
         return p;
       });
-      expect(getPackageDirectories('/workspace')).toEqual(['force-app', 'linked']);
+      expect(getPackageDirectories('/workspace', warn)).toEqual(['force-app/main/default']);
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('Could not resolve workspace root'));
+    });
+
+    it('returns [] when even the fallback default is an in-tree symlink escaping the root', () => {
+      // The default fallback is confined too: if force-app/main/default is itself a
+      // symlink escaping the root, confine() rejects it and getPackageDirectories returns
+      // [] (getSourcePaths then fails loudly) rather than deploying the symlink target.
+      const warn = jest.fn();
+      mockNoProjectJson(); // missing config -> fallback path
+      (fs.realpathSync as unknown as jest.Mock).mockImplementation((p: string) => {
+        if (p === path.resolve('/workspace', 'force-app/main/default')) return '/etc';
+        return p; // the workspace root resolves fine
+      });
+      expect(getPackageDirectories('/workspace', warn)).toEqual([]);
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('symlink'));
     });
 
     it('fires onUnparseableConfig for a present-but-unusable file, not for a missing one', () => {

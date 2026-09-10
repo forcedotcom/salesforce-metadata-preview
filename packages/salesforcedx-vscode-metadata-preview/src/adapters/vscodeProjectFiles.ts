@@ -25,23 +25,116 @@ import { DEFAULT_PROJECT_SOURCE } from '../constants/constants';
  * exists on disk; a declared-but-missing directory keeps only its lexical guarantee
  * (its existence is enforced later in {@link VSCodeProjectFiles.getSourcePaths}).
  *
- * Falls back to `[DEFAULT_PROJECT_SOURCE]` when the file is missing, unreadable,
- * not valid JSON, declares no package directories, or every declared directory is
- * rejected, preserving the original behavior for a conventional single-package
- * project. When supplied, `warn` receives a human-readable line for each
- * recoverable problem (parse failure, rejected path) so a real misconfiguration is
- * diagnosable in the output channel instead of silently degrading to the default.
- * `onUnparseableConfig` (when supplied) fires only when the file is present but
- * unusable (a typo mid-edit, invalid JSON, a non-array `packageDirectories`, or an
- * unreadable file), NOT when it is simply missing, so a host can escalate that
- * specific case to a visible warning while leaving a conventional single-package
- * project quiet.
+ * Falls back to the confined `DEFAULT_PROJECT_SOURCE` when the file is missing,
+ * unreadable, not valid JSON, declares no package directories, or every declared
+ * directory is rejected, preserving the conventional single-package behavior. The
+ * default is confined like any declared dir, so a default that is itself a symlink
+ * escaping the root yields `[]` (the deploy then fails loudly) rather than the symlink
+ * target; and if the workspace root itself can't be realpath-resolved, resolution fails
+ * closed to `[DEFAULT_PROJECT_SOURCE]`. When supplied, `warn` receives a line for each
+ * recoverable problem (parse failure, rejected path). `onUnparseableConfig` (when
+ * supplied) fires only for a present-but-unusable file (typo, invalid JSON, non-array
+ * `packageDirectories`, unreadable), NOT a missing one, and receives the stringified
+ * error reason so a host can name the cause in a visible warning.
  */
 export function getPackageDirectories(
   workspaceRoot: string,
   warn?: (message: string) => void,
-  onUnparseableConfig?: () => void
+  onUnparseableConfig?: (reason: string) => void
 ): string[] {
+  const lexicalRoot = path.resolve(workspaceRoot);
+
+  // Resolve the root's real path up front. If even the root can't be realpath-resolved,
+  // we can't verify a declared dir's real target stays inside it, so fail closed: drop
+  // every declared dir and return the known-safe default (mirrors confine()'s per-dir
+  // non-ENOENT reject below). The default is returned unconfined here only because the
+  // realpath needed to confine it is what just failed.
+  let realRoot: string;
+  try {
+    realRoot = fs.realpathSync(workspaceRoot);
+  } catch {
+    warn?.(`Could not resolve workspace root ${workspaceRoot}; falling back to ${DEFAULT_PROJECT_SOURCE}.`);
+    return [DEFAULT_PROJECT_SOURCE];
+  }
+
+  // Whole-prefix containment that is correct at a filesystem root. `path.resolve`
+  // keeps the trailing separator for a root (`/`, `C:\`), so a naive
+  // `child.startsWith(root + path.sep)` would build `//` / `C:\\` and reject every
+  // child; strip a trailing separator before appending one.
+  const isInside = (child: string, root: string): boolean => {
+    // Fold case on Windows only: `C:\` and `c:\` name the same (case-insensitive) volume,
+    // so a case-sensitive compare would wrongly reject an inside dir whose casing differs
+    // from the root. POSIX is genuinely case-sensitive, so folding there could over-accept.
+    const fold = (p: string): string => (process.platform === 'win32' ? p.toLowerCase() : p);
+    const c = fold(child);
+    const r = fold(root);
+    if (c === r) return true;
+    const base = r.endsWith(path.sep) ? r : r + path.sep;
+    return c.startsWith(base);
+  };
+
+  // Root-relative path with POSIX (`/`) separators. `path.relative` yields the
+  // native separator (`\` on Windows), but both consumers need forward slashes:
+  // the deploy's `path.join` re-splits on either separator, but the file-watcher
+  // builds a `vscode.RelativePattern` glob where VS Code treats `\` as an escape,
+  // not a separator, so a multi-segment dir like `packages/core` would come back
+  // as `packages\core` and the glob would never match. Normalizing to `/` here
+  // keeps a multi-segment package dir watched on Windows (a single-segment dir has
+  // no separator, so this is a no-op for the common case).
+  const toRootRelative = (resolved: string): string =>
+    (path.relative(lexicalRoot, resolved) || '.').split(path.sep).join('/');
+
+  // Confine + normalize each declared dir; returns the normalized relative path to
+  // keep (so the watcher glob and the deploy resolve to the same location and
+  // `force-app` / `./force-app` de-duplicate), or null when the dir is rejected.
+  const confine = (dir: string): string | null => {
+    if (path.isAbsolute(dir)) {
+      warn?.(`Ignoring absolute packageDirectories path (must be relative to the project root): ${dir}`);
+      return null;
+    }
+    // Lexical containment: a whole-prefix compare on the resolved path catches
+    // `..` escapes and (on Windows) mixed-separator escapes without depending on
+    // path.sep semantics for the raw input.
+    const resolved = path.resolve(lexicalRoot, dir);
+    if (!isInside(resolved, lexicalRoot)) {
+      warn?.(`Ignoring packageDirectories path that escapes the project root: ${dir}`);
+      return null;
+    }
+    // Real-path containment: an in-tree symlink whose target escapes the root
+    // passes the lexical check. Only checkable once the dir exists on disk; a
+    // declared-but-missing dir (ENOENT) keeps its lexical guarantee (existence is
+    // enforced later in getSourcePaths). Any other realpath error (e.g. EACCES,
+    // ELOOP) is rejected rather than fail-open. realRoot is always defined here
+    // (a root that fails realpath resolution failed closed above).
+    let realDir: string;
+    try {
+      realDir = fs.realpathSync(resolved);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
+        return toRootRelative(resolved);
+      }
+      warn?.(`Ignoring packageDirectories path that could not be resolved: ${dir}. ${String(error)}`);
+      return null;
+    }
+    if (!isInside(realDir, realRoot)) {
+      warn?.(
+        `Ignoring packageDirectories path whose real location escapes the project root (possible symlink): ${dir}`
+      );
+      return null;
+    }
+    // Normalize to a root-relative path so `foo/../bar` and `./force-app` collapse
+    // to the same string both consumers (watcher glob + deploy) can rely on.
+    return toRootRelative(resolved);
+  };
+
+  // Confine the fallback default too, so a default source dir that is itself a symlink
+  // escaping the root is not deployed/watched. On failure return [] and let getSourcePaths
+  // surface the empty-roots case loudly; a merely missing default still normalizes back.
+  const fallback = (): string[] => {
+    const confined = confine(DEFAULT_PROJECT_SOURCE);
+    return confined !== null ? [confined] : [];
+  };
+
   let dirs: string[];
   try {
     const raw = fs.readFileSync(path.join(workspaceRoot, 'sfdx-project.json'), 'utf-8');
@@ -80,91 +173,15 @@ export function getPackageDirectories(
     warn?.(
       `Could not read packageDirectories from sfdx-project.json; using ${DEFAULT_PROJECT_SOURCE}. ${String(error)}`
     );
-    // A present-but-unparseable file is a real misconfiguration that strands the
-    // user's source on the default; a genuinely missing file is the expected
-    // single-package fallback, so only escalate the former to the host.
+    // A present-but-unparseable file is a real misconfiguration that strands the user's
+    // source on the default; a genuinely missing file is the expected single-package
+    // fallback, so only escalate the former, passing the stringified reason so the host
+    // toast can name the cause without the user opening the output channel.
     if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') {
-      onUnparseableConfig?.();
+      onUnparseableConfig?.(String(error));
     }
-    return [DEFAULT_PROJECT_SOURCE];
+    return fallback();
   }
-
-  const lexicalRoot = path.resolve(workspaceRoot);
-  let realRoot: string | undefined;
-  try {
-    realRoot = fs.realpathSync(workspaceRoot);
-  } catch {
-    // The workspace root itself is not resolvable (should not happen for an open
-    // folder); skip the real-path check and rely on the lexical one below. Warn
-    // because symlink confinement is now weakened to lexical-only.
-    warn?.(`Could not resolve workspace root ${workspaceRoot}; skipping symlink-escape check.`);
-    realRoot = undefined;
-  }
-
-  // Whole-prefix containment that is correct at a filesystem root. `path.resolve`
-  // keeps the trailing separator for a root (`/`, `C:\`), so a naive
-  // `child.startsWith(root + path.sep)` would build `//` / `C:\\` and reject every
-  // child; strip a trailing separator before appending one.
-  const isInside = (child: string, root: string): boolean => {
-    if (child === root) return true;
-    const base = root.endsWith(path.sep) ? root : root + path.sep;
-    return child.startsWith(base);
-  };
-
-  // Root-relative path with POSIX (`/`) separators. `path.relative` yields the
-  // native separator (`\` on Windows), but both consumers need forward slashes:
-  // the deploy's `path.join` re-splits on either separator, but the file-watcher
-  // builds a `vscode.RelativePattern` glob where VS Code treats `\` as an escape,
-  // not a separator, so a multi-segment dir like `packages/core` would come back
-  // as `packages\core` and the glob would never match. Normalizing to `/` here
-  // keeps a multi-segment package dir watched on Windows (a single-segment dir has
-  // no separator, so this is a no-op for the common case).
-  const toRootRelative = (resolved: string): string =>
-    (path.relative(lexicalRoot, resolved) || '.').split(path.sep).join('/');
-
-  // Confine + normalize each declared dir; returns the normalized relative path to
-  // keep (so the watcher glob and the deploy resolve to the same location and
-  // `force-app` / `./force-app` de-duplicate), or null when the dir is rejected.
-  const confine = (dir: string): string | null => {
-    if (path.isAbsolute(dir)) {
-      warn?.(`Ignoring absolute packageDirectories path (must be relative to the project root): ${dir}`);
-      return null;
-    }
-    // Lexical containment: a whole-prefix compare on the resolved path catches
-    // `..` escapes and (on Windows) mixed-separator escapes without depending on
-    // path.sep semantics for the raw input.
-    const resolved = path.resolve(lexicalRoot, dir);
-    if (!isInside(resolved, lexicalRoot)) {
-      warn?.(`Ignoring packageDirectories path that escapes the project root: ${dir}`);
-      return null;
-    }
-    // Real-path containment: an in-tree symlink whose target escapes the root
-    // passes the lexical check. Only checkable once the dir exists on disk; a
-    // declared-but-missing dir (ENOENT) keeps its lexical guarantee (existence is
-    // enforced later in getSourcePaths). Any other realpath error (e.g. EACCES,
-    // ELOOP) is treated as rejected rather than fail-open.
-    if (realRoot !== undefined) {
-      let realDir: string;
-      try {
-        realDir = fs.realpathSync(resolved);
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
-          return toRootRelative(resolved);
-        }
-        warn?.(`Ignoring packageDirectories path that could not be resolved: ${dir}. ${String(error)}`);
-        return null;
-      }
-      if (!isInside(realDir, realRoot)) {
-        warn?.(
-          `Ignoring packageDirectories path whose real location escapes the project root (possible symlink): ${dir}`
-        );
-        return null;
-      }
-    }
-    // Normalize to a root-relative path so `foo/../bar` and `./force-app` collapse
-    // to the same string both consumers (watcher glob + deploy) can rely on.
-    return toRootRelative(resolved);
-  };
 
   const safe = dirs.map(confine).filter((d): d is string => d !== null);
 
@@ -174,7 +191,7 @@ export function getPackageDirectories(
   // `./force-app` and `force-app/../force-app` collapse, but a nested dir or a
   // case-variant on a case-insensitive FS is not detected and still double-registers.
   const unique = [...new Set(safe)];
-  return unique.length > 0 ? unique : [DEFAULT_PROJECT_SOURCE];
+  return unique.length > 0 ? unique : fallback();
 }
 
 /**
