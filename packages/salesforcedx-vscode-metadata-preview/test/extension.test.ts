@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import * as vscode from 'vscode';
 import { activate, deactivate } from '../src/extension';
+import { getPackageDirectories } from '../src/adapters/vscodeProjectFiles';
 import { PreviewEngine } from '@salesforce/metadata-preview-core';
 
 const previewMock = jest.fn();
@@ -31,7 +32,8 @@ jest.mock('../src/adapters/vscodePreviewStorage', () => ({
   VSCodePreviewStorage: jest.fn().mockImplementation(() => ({}))
 }));
 jest.mock('../src/adapters/vscodeProjectFiles', () => ({
-  VSCodeProjectFiles: jest.fn().mockImplementation(() => ({}))
+  VSCodeProjectFiles: jest.fn().mockImplementation(() => ({})),
+  getPackageDirectories: jest.fn().mockReturnValue(['force-app/main/default'])
 }));
 jest.mock('../src/adapters/vscodeLogger', () => ({
   VSCodeLogger: jest.fn().mockImplementation(() => ({}))
@@ -105,6 +107,9 @@ describe('extension', () => {
     markDirtyMock.mockResolvedValue(undefined);
     deleteAllMock.mockResolvedValue(undefined);
     hasValidPreviewOrgMock.mockResolvedValue(false);
+    // clearAllMocks() wipes call records but not implementations; restore the
+    // single-package default so a multi-package override in one test can't leak.
+    (getPackageDirectories as jest.Mock).mockReturnValue(['force-app/main/default']);
     (vscode.commands.executeCommand as jest.Mock).mockResolvedValue(undefined);
     (vscode.window.onDidChangeActiveTextEditor as jest.Mock).mockImplementation(() => ({
       dispose: jest.fn()
@@ -162,6 +167,82 @@ describe('extension', () => {
     expect(watcher.onDidChange).toHaveBeenCalled();
     expect(watcher.onDidCreate).toHaveBeenCalled();
     expect(watcher.onDidDelete).toHaveBeenCalled();
+    // Assert the glob, not just that a watcher exists: a regression to a non-matching
+    // pattern would still register a watcher but silently stop marking previews dirty.
+    const patterns = (vscode.workspace.createFileSystemWatcher as jest.Mock).mock.calls.map(c => c[0].pattern);
+    expect(patterns).toEqual(['force-app/main/default/**/*']);
+  });
+
+  it('registers one watcher per package directory in a multi-package project', () => {
+    const channel = { appendLine: jest.fn(), show: jest.fn(), dispose: jest.fn() };
+    const watcher = { onDidChange: jest.fn(), onDidCreate: jest.fn(), onDidDelete: jest.fn(), dispose: jest.fn() };
+    (vscode.window.createOutputChannel as jest.Mock).mockReturnValue(channel);
+    (vscode.workspace.createFileSystemWatcher as jest.Mock).mockReturnValue(watcher);
+    (vscode.workspace as any).workspaceFolders = [{ uri: { fsPath: '/workspace' } }];
+    // A multi-package project declares three source roots; the watcher loop must
+    // register one file-system watcher per directory (not just force-app).
+    (getPackageDirectories as jest.Mock).mockReturnValue(['nimbus-core', 'nimbus-sales', 'nimbus-finance']);
+
+    activate(createContext());
+
+    expect(vscode.workspace.createFileSystemWatcher).toHaveBeenCalledTimes(3);
+    // Assert the actual glob each watcher was created with, not just the count: the
+    // POSIX-separator normalization in getPackageDirectories exists to make these
+    // patterns match on Windows, so a regression to the wrong glob must fail a test.
+    const patterns = (vscode.workspace.createFileSystemWatcher as jest.Mock).mock.calls.map(c => c[0].pattern);
+    expect(patterns).toEqual(['nimbus-core/**/*', 'nimbus-sales/**/*', 'nimbus-finance/**/*']);
+  });
+
+  it('watches the project root with **/* (not ./**/*) when a package dir is the root', () => {
+    // A packageDirectories entry that resolves to the project root normalizes to '.',
+    // and './**/*' matches nothing in VS Code's glob; the watcher must use '**/*' so
+    // edits still mark previews dirty.
+    const channel = { appendLine: jest.fn(), show: jest.fn(), dispose: jest.fn() };
+    const watcher = { onDidChange: jest.fn(), onDidCreate: jest.fn(), onDidDelete: jest.fn(), dispose: jest.fn() };
+    (vscode.window.createOutputChannel as jest.Mock).mockReturnValue(channel);
+    (vscode.workspace.createFileSystemWatcher as jest.Mock).mockReturnValue(watcher);
+    (vscode.workspace as any).workspaceFolders = [{ uri: { fsPath: '/workspace' } }];
+    (getPackageDirectories as jest.Mock).mockReturnValue(['.']);
+
+    activate(createContext());
+
+    const patterns = (vscode.workspace.createFileSystemWatcher as jest.Mock).mock.calls.map(c => c[0].pattern);
+    expect(patterns).toEqual(['**/*']);
+  });
+
+  it('surfaces a visible warning when sfdx-project.json is present but unparseable', () => {
+    const channel = { appendLine: jest.fn(), show: jest.fn(), dispose: jest.fn() };
+    const watcher = { onDidChange: jest.fn(), onDidCreate: jest.fn(), onDidDelete: jest.fn(), dispose: jest.fn() };
+    (vscode.window.createOutputChannel as jest.Mock).mockReturnValue(channel);
+    (vscode.workspace.createFileSystemWatcher as jest.Mock).mockReturnValue(watcher);
+    (vscode.workspace as any).workspaceFolders = [{ uri: { fsPath: '/workspace' } }];
+    // Present-but-unparseable config: getPackageDirectories invokes onUnparseableConfig
+    // (3rd arg) with the stringified reason and falls back to the default dir.
+    (getPackageDirectories as jest.Mock).mockImplementation(
+      (_root: string, _warn?: (m: string) => void, onUnparseableConfig?: (reason: string) => void) => {
+        onUnparseableConfig?.('SyntaxError: Unexpected token } in JSON at position 5');
+        return ['force-app/main/default'];
+      }
+    );
+
+    activate(createContext());
+
+    // The toast names both the file and the reason, so the user needn't open the output
+    // channel to tell a JSON syntax error from EACCES, etc.
+    expect(vscode.window.showWarningMessage).toHaveBeenCalledWith(expect.stringContaining('sfdx-project.json'));
+    expect(vscode.window.showWarningMessage).toHaveBeenCalledWith(expect.stringContaining('SyntaxError'));
+  });
+
+  it('does not show a warning on the normal (parseable) activation path', () => {
+    const channel = { appendLine: jest.fn(), show: jest.fn(), dispose: jest.fn() };
+    const watcher = { onDidChange: jest.fn(), onDidCreate: jest.fn(), onDidDelete: jest.fn(), dispose: jest.fn() };
+    (vscode.window.createOutputChannel as jest.Mock).mockReturnValue(channel);
+    (vscode.workspace.createFileSystemWatcher as jest.Mock).mockReturnValue(watcher);
+    (vscode.workspace as any).workspaceFolders = [{ uri: { fsPath: '/workspace' } }];
+
+    activate(createContext());
+
+    expect(vscode.window.showWarningMessage).not.toHaveBeenCalled();
   });
 
   it('skips the watcher when no workspace folder is open', () => {

@@ -3,12 +3,11 @@ import { createHash } from 'node:crypto';
 import { Org } from '@salesforce/core';
 import { PreviewEngine, type PreviewContext, type PreviewResult } from '@salesforce/metadata-preview-core';
 import { VSCodePreviewStorage } from './adapters/vscodePreviewStorage';
-import { VSCodeProjectFiles } from './adapters/vscodeProjectFiles';
+import { VSCodeProjectFiles, getPackageDirectories } from './adapters/vscodeProjectFiles';
 import { VSCodeLogger } from './adapters/vscodeLogger';
 import { VSCodeUIService } from './adapters/vscodeUIService';
 import { PreviewLoadingPanel } from './webview/previewLoadingPanel';
 import { mapErrorView } from './webview/previewErrorView';
-import { DEFAULT_PROJECT_SOURCE } from './constants/constants';
 
 let outputChannel: vscode.OutputChannel | undefined;
 let isExecuting = false;
@@ -23,12 +22,13 @@ const buildVSCodeContext = (channel: vscode.OutputChannel, ui: VSCodeUIService):
   const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
   const projectId = workspaceRoot ? createHash('sha256').update(workspaceRoot).digest('hex') : undefined;
 
+  const logger = new VSCodeLogger(channel);
   return {
     storage: new VSCodePreviewStorage(),
-    projectFiles: new VSCodeProjectFiles(),
+    projectFiles: new VSCodeProjectFiles(logger),
     getSourceConnection: async () => (await Org.create()).getConnection(),
     ui,
-    logger: new VSCodeLogger(channel),
+    logger,
     projectId
   };
 };
@@ -268,21 +268,49 @@ export function activate(context: vscode.ExtensionContext): void {
   updateContext(vscode.window.activeTextEditor);
 
   // File-watcher: any change/create marks every preview org dirty so the
-  // next preview re-deploys; any delete clears all preview orgs.
+  // next preview re-deploys; any delete clears all preview orgs. Watch every
+  // package directory declared in sfdx-project.json (not just the conventional
+  // force-app/main/default), so a multi-package or non-force-app project is covered.
+  // The package-directory list is read once here at activation; editing
+  // sfdx-project.json to add or remove a package directory takes effect only after
+  // the next window reload. A directory added after activation has no watcher, so
+  // edits under it never markDirty(); since the deploy is gated on that dirty flag it
+  // is NOT re-deployed until reload (getSourcePaths would include it, but nothing
+  // triggers a fresh deploy).
   const folder = vscode.workspace.workspaceFolders?.[0];
   if (folder) {
-    const pattern = new vscode.RelativePattern(folder, `${DEFAULT_PROJECT_SOURCE}/**/*`);
-    const watcher = vscode.workspace.createFileSystemWatcher(pattern);
-    watcher.onDidChange(() => {
-      void engine.markDirty();
-    });
-    watcher.onDidCreate(() => {
-      void engine.markDirty();
-    });
-    watcher.onDidDelete(() => {
-      void engine.deleteAll();
-    });
-    context.subscriptions.push(watcher);
+    // A present-but-unparseable sfdx-project.json (e.g. a typo mid-edit) silently
+    // falls back to watching force-app/main/default, which may not be the user's
+    // real source — so the appendLine below lands on a channel they never opened.
+    // Escalate ONLY that case to a visible toast so the user learns why Preview
+    // stopped tracking their edits; a genuinely missing file stays quiet (it's the
+    // expected single-package fallback).
+    const onUnparseableConfig = (reason: string): void => {
+      void vscode.window.showWarningMessage(
+        `Metadata Preview could not read or parse sfdx-project.json (${reason}); watching the default source folder until it is fixed. See the Metadata Preview output for details.`
+      );
+    };
+    for (const dir of getPackageDirectories(
+      folder.uri.fsPath,
+      msg => outputChannel?.appendLine(msg),
+      onUnparseableConfig
+    )) {
+      // A package dir at the project root normalizes to '.', whose glob './**/*'
+      // matches nothing in VS Code's matcher; use '**/*' so watching still works.
+      const glob = dir === '.' ? '**/*' : `${dir}/**/*`;
+      const pattern = new vscode.RelativePattern(folder, glob);
+      const watcher = vscode.workspace.createFileSystemWatcher(pattern);
+      watcher.onDidChange(() => {
+        void engine.markDirty();
+      });
+      watcher.onDidCreate(() => {
+        void engine.markDirty();
+      });
+      watcher.onDidDelete(() => {
+        void engine.deleteAll();
+      });
+      context.subscriptions.push(watcher);
+    }
   }
 }
 
