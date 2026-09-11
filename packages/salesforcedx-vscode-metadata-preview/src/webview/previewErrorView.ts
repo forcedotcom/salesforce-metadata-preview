@@ -54,12 +54,14 @@ const FALLBACK_TITLE = 'Failed to load Preview.';
  *    the button never shows even for a fixable failure.
  *
  * @param fixWithVibesEnabled whether the "Fix with Vibes" feature flag is on
- *   (from the `salesforce.metadataPreview.enableFixWithVibes` setting). Defaults
- *   to `false` so the button is hidden unless a caller explicitly opts in.
+ *   (from the `salesforce.metadataPreview.enableFixWithVibes` setting). Required
+ *   with no default so every call site makes the choice explicitly (a forgotten
+ *   flag is a compile error, not a silently hidden button); passing `false` keeps
+ *   the button hidden even for a fixable failure.
  */
 export const mapErrorView = (
   result: Extract<PreviewResult, { status: 'failed' }>,
-  fixWithVibesEnabled = false
+  fixWithVibesEnabled: boolean
 ): ErrorView => ({
   title: (result.code && TITLE_BY_CODE[result.code]) || FALLBACK_TITLE,
   message: result.reason,
