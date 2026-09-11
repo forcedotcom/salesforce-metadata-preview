@@ -54,6 +54,11 @@ export const workspace = {
     onDidCreate: jest.fn(),
     onDidDelete: jest.fn(),
     dispose: jest.fn()
+  })),
+  // Default: return the caller-supplied default (so unset settings resolve to
+  // their `false` default). A test overrides this to force a setting on.
+  getConfiguration: jest.fn(() => ({
+    get: jest.fn((_key: string, defaultValue?: unknown) => defaultValue)
   }))
 };
 

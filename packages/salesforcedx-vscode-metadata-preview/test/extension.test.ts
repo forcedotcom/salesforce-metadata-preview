@@ -114,6 +114,14 @@ describe('extension', () => {
     (vscode.window.onDidChangeActiveTextEditor as jest.Mock).mockImplementation(() => ({
       dispose: jest.fn()
     }));
+    // Reset the "Fix with Vibes" setting to its default-off behavior for every
+    // test: get(key, default) returns the caller-supplied default (false).
+    // clearAllMocks() wipes call records but NOT a prior test's mockReturnValue,
+    // so re-establish the default impl here to keep a per-test override from
+    // leaking into the next test.
+    (vscode.workspace.getConfiguration as jest.Mock).mockReturnValue({
+      get: jest.fn((_key: string, defaultValue?: unknown) => defaultValue)
+    });
   });
 
   it('creates an output channel and constructs PreviewEngine on activate', () => {
@@ -368,6 +376,9 @@ describe('extension', () => {
       (vscode.window.createOutputChannel as jest.Mock).mockReturnValue(channel);
       (vscode.workspace as any).workspaceFolders = undefined;
       (vscode.window as any).activeTextEditor = { document: { uri: { fsPath: '/workspace/x.cls' } } };
+      // Force the "Fix with Vibes" setting on: the callback is only wired (and the
+      // button only shown) when the flag is enabled. The suite default is off.
+      (vscode.workspace.getConfiguration as jest.Mock).mockReturnValue({ get: jest.fn(() => true) });
       previewMock.mockResolvedValue({
         status: 'failed',
         reason: 'Deployment failed. Preview will not be opened.',
@@ -429,6 +440,30 @@ describe('extension', () => {
       )!;
       expect(arg.text.length).toBe(100000 + '\n\n[Truncated]'.length);
       expect(arg.text.endsWith('\n\n[Truncated]')).toBe(true);
+    });
+
+    it('omits the callback and hides the button when the feature flag is off (the default)', async () => {
+      const channel = { appendLine: jest.fn(), show: jest.fn(), dispose: jest.fn() };
+      (vscode.window.createOutputChannel as jest.Mock).mockReturnValue(channel);
+      (vscode.workspace as any).workspaceFolders = undefined;
+      (vscode.window as any).activeTextEditor = { document: { uri: { fsPath: '/workspace/x.cls' } } };
+      // Same fixable deploy failure, but the setting stays at its default-off
+      // value (the beforeEach resets getConfiguration to return the caller default).
+      previewMock.mockResolvedValue({
+        status: 'failed',
+        reason: 'Deployment failed. Preview will not be opened.',
+        detail: ['MyClass.cls: Unexpected token (42:0)'],
+        fixable: true
+      });
+
+      activate(createContext());
+      await getPreviewHandler()();
+
+      const [view, , onFixWithVibes] = createdPanels[0].showError.mock.calls[0];
+      // No callback is wired, so a button click has nothing to invoke...
+      expect(onFixWithVibes).toBeUndefined();
+      // ...and the mapped view hides the button even though the failure is fixable.
+      expect(view.showFixWithVibes).toBe(false);
     });
   });
 

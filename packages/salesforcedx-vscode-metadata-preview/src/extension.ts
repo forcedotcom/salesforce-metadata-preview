@@ -8,9 +8,19 @@ import { VSCodeLogger } from './adapters/vscodeLogger';
 import { VSCodeUIService } from './adapters/vscodeUIService';
 import { PreviewLoadingPanel } from './webview/previewLoadingPanel';
 import { mapErrorView } from './webview/previewErrorView';
+import { CONFIG_SECTION, FIX_WITH_VIBES_SETTING } from './constants/constants';
 
 let outputChannel: vscode.OutputChannel | undefined;
 let isExecuting = false;
+
+/**
+ * Whether the "Fix with Vibes" affordance is enabled, read from the
+ * `salesforce.metadataPreview.enableFixWithVibes` setting (default `false`).
+ * Read per-failure rather than cached at activation so toggling the setting
+ * takes effect on the next preview without a window reload.
+ */
+const isFixWithVibesEnabled = (): boolean =>
+  vscode.workspace.getConfiguration(CONFIG_SECTION).get<boolean>(FIX_WITH_VIBES_SETTING, false);
 
 /**
  * Build the {@link PreviewContext} the engine needs at activation time.
@@ -159,11 +169,18 @@ export function activate(context: vscode.ExtensionContext): void {
             }
             if (result.status === 'failed') {
               retained = true;
-              // The AFV callback is wired unconditionally; the button that posts
-              // `fix-with-vibes` only renders for a fixable deploy failure
-              // (gated in the webview off `showFixWithVibes`), so the callback is
-              // unreachable for non-deploy failures.
-              panel.showError(mapErrorView(result), onRetry, text => void fixWithVibes(text));
+              // "Fix with Vibes" is gated by a VS Code setting (default off). When
+              // enabled, the button renders only for a fixable deploy failure
+              // (mapErrorView keys `showFixWithVibes` off `fixable` AND the flag),
+              // so the wired callback is unreachable for non-deploy failures; when
+              // disabled, the callback is omitted entirely and the button never
+              // shows. Read per-failure so a settings toggle applies next preview.
+              const fixEnabled = isFixWithVibesEnabled();
+              panel.showError(
+                mapErrorView(result, fixEnabled),
+                onRetry,
+                fixEnabled ? text => void fixWithVibes(text) : undefined
+              );
               return;
             }
             // 'no-plugin' falls through: the engine already toasted; dispose.
