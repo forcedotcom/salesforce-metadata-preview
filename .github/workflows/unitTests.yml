@@ -1,0 +1,20 @@
+# =============================================================================
+# Unit Tests - Orchestrator Workflow
+# =============================================================================
+# Runs the unit test suite on Linux and Windows in parallel.
+# Designed to be called by the commit workflow.
+# =============================================================================
+
+name: Unit Tests
+
+on:
+  workflow_call:
+
+jobs:
+  linux-unit-tests:
+    uses: ./.github/workflows/unitTestsLinux.yml
+    secrets: inherit
+
+  windows-unit-tests:
+    uses: ./.github/workflows/unitTestsWindows.yml
+    secrets: inherit

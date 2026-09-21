@@ -1,0 +1,20 @@
+# =============================================================================
+# Validate PR Workflow
+# =============================================================================
+# Validates that the PR title follows the conventional commit format and
+# references a work item. Delegates to Salesforce CLI's public reusable
+# workflow so the rules stay consistent across Salesforce repos.
+# =============================================================================
+
+name: Validate PR
+
+on:
+  pull_request:
+    types: [opened, reopened, edited, synchronize]
+    branches: [main]
+
+jobs:
+  pr-validation:
+    name: PR Title Validation
+    if: github.event.pull_request.user.login != 'svc-idee-bot'
+    uses: salesforcecli/github-workflows/.github/workflows/validatePR.yml@main
