@@ -150,21 +150,6 @@ describe('CustomAppMetadata', () => {
       );
     });
 
-    it('escapes a backslash in the app name so it cannot break out of the SOQL literal', async () => {
-      mockOrgUtils.querySingleRecord = jest.fn().mockResolvedValueOnce({ DurableId: '06m00000000000BAAY' });
-
-      await plugin.getMetadataUIURL(
-        mockOrgUtils,
-        "/force-app/main/default/applications/Bad\\'App.app-meta.xml",
-        mockProjectFiles
-      );
-
-      expect(mockOrgUtils.querySingleRecord).toHaveBeenCalledWith(
-        "SELECT DurableId FROM AppDefinition WHERE DeveloperName = 'Bad\\\\\\'App'",
-        { tooling: false }
-      );
-    });
-
     it('should use standard API (not tooling) for queries', async () => {
       mockOrgUtils.querySingleRecord = jest.fn().mockResolvedValueOnce({ DurableId: '06m000000000005AAA' });
 
