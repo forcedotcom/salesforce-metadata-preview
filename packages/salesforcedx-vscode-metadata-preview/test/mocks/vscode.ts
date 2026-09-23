@@ -59,10 +59,21 @@ export const workspace = {
   // their `false` default). A test overrides this to force a setting on.
   getConfiguration: jest.fn(() => ({
     get: jest.fn((_key: string, defaultValue?: unknown) => defaultValue)
+  })),
+  onDidChangeConfiguration: jest.fn((_handler: Handler<unknown>) => ({
+    dispose: jest.fn()
   }))
 };
 
 export const commands = {
   registerCommand: jest.fn(() => ({ dispose: jest.fn() })),
   executeCommand: jest.fn()
+};
+
+// The Salesforce Core extension is brokered at runtime via `extensions
+// .getExtension`. Default: not found (so the telemetry broker throws a clean
+// "not found" that the never-throw provider swallows). Broker tests override
+// the return value per-case.
+export const extensions = {
+  getExtension: jest.fn(() => undefined as unknown)
 };
