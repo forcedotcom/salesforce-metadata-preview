@@ -1,11 +1,13 @@
 import { Connection } from '@salesforce/core';
 import { ILogger } from '../../sdk/logger';
 import { IUIService } from '../../sdk/uiService';
+import { ITelemetry, NoOpTelemetry } from '../../sdk/telemetry';
+import { CoreTelemetryEvent, bucketComponentScale } from '../../sdk/telemetryEvents';
 import { PreviewOrgRecord } from '../../sdk/previewStorage';
 import { IProjectFiles } from '../../sdk/projectFiles';
 import { OrgManager } from '../orgManager/orgManager';
 import { SetupStepRegistry } from './setupStepRegistry';
-import { SetupContext } from './contracts/setupContext';
+import { SetupContext, SetupStepResult } from './contracts/setupContext';
 import { StepConfigMap } from './contracts/setupStepConfig';
 import { StepName } from './steps/stepNameEnum';
 import { GetOrCreateOrgStep } from './steps/getOrCreateOrg';
@@ -57,15 +59,42 @@ export class PreviewOrchestrator {
   private readonly rootLogger: ILogger;
   /** This orchestrator's own tagged logger. */
   private readonly logger: ILogger;
+  /**
+   * Telemetry sink for low-cardinality per-step timing / deploy-scale events.
+   * Optional at construction (defaults to {@link NoOpTelemetry}) so existing
+   * callers and tests need no change; best-effort by contract (never throws).
+   */
+  private readonly telemetry: ITelemetry;
 
-  constructor(orgManager: OrgManager, projectFiles: IProjectFiles, uiService: IUIService, logger: ILogger) {
+  constructor(
+    orgManager: OrgManager,
+    projectFiles: IProjectFiles,
+    uiService: IUIService,
+    logger: ILogger,
+    telemetry: ITelemetry = new NoOpTelemetry()
+  ) {
     this.orgManager = orgManager;
     this.projectFiles = projectFiles;
     this.uiService = uiService;
     this.rootLogger = logger;
     this.logger = logger.child('PreviewOrchestrator');
+    this.telemetry = telemetry;
     this.stepRegistry = new SetupStepRegistry(logger);
     this.registerDefaultSteps();
+  }
+
+  /**
+   * Read a deploy step's total component count from its result. On success the
+   * `DeployResult` rides on `data.deployResult`; on a deploy failure the raw
+   * `DeployResult` rides on `error` — read defensively from either. Returns
+   * `undefined` when no positive total is available (so nothing is emitted).
+   */
+  private readDeployComponentTotal(result: SetupStepResult): number | undefined {
+    const deployResult = (result.data?.deployResult ?? result.error) as
+      | { response?: { numberComponentsTotal?: number } }
+      | undefined;
+    const total = deployResult?.response?.numberComponentsTotal;
+    return typeof total === 'number' && total > 0 ? total : undefined;
   }
 
   private registerDefaultSteps(): void {
@@ -148,8 +177,31 @@ export class PreviewOrchestrator {
 
       this.logger.info(`Executing step: ${step.name}`);
 
+      const stepStartedAt = Date.now();
       const result = await step.execute(context);
+      const stepDurationMs = Date.now() - stepStartedAt;
       context.results.set(step.name, result);
+
+      // Per-step timing (one event per EXECUTED step). Privacy: a fixed
+      // step-name enum, a fixed success/failed enum, and a duration number —
+      // never file names, paths, or content. `status` is derived from
+      // `result.success` (NOT from a thrown error): steps catch-and-return their
+      // failures, so a failed step would otherwise look successful.
+      this.telemetry.sendEvent(
+        CoreTelemetryEvent.SetupStep,
+        { step: step.name, status: result.success ? 'success' : 'failed' },
+        { durationMs: stepDurationMs }
+      );
+
+      // Deploy scale: a coarse, non-fingerprinting size bucket for the deploy's
+      // total component count. Emitted whether the deploy succeeded or failed,
+      // whenever a positive total is available.
+      if (step.name === StepName.DeployMetadata) {
+        const total = this.readDeployComponentTotal(result);
+        if (total !== undefined) {
+          this.telemetry.sendEvent(CoreTelemetryEvent.DeployScale, { scaleBucket: bucketComponentScale(total) });
+        }
+      }
 
       if (!result.success) {
         this.logger.error(`Step '${step.name}' failed: ${result.message}`);

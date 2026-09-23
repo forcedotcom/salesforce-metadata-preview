@@ -70,7 +70,15 @@ describe('PreviewEngine', () => {
       logger,
       undefined
     );
-    expect(MockedOrchestrator).toHaveBeenCalledWith(expect.anything(), expect.anything(), expect.anything(), logger);
+    // The 5th arg is the telemetry sink (a NoOpTelemetry here, since none was
+    // supplied) — threaded by constructor argument like the logger.
+    expect(MockedOrchestrator).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.anything(),
+      expect.anything(),
+      logger,
+      expect.anything()
+    );
   });
 
   it('falls back to a console-backed logger when none is supplied', () => {
