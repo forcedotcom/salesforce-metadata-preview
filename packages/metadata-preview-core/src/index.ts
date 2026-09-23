@@ -20,6 +20,16 @@ export { LogLevel } from './sdk/logger';
 export type { ILogger } from './sdk/logger';
 export type { IUIService } from './sdk/uiService';
 
+// Telemetry contract (host-agnostic). The core pipeline emits low-cardinality
+// per-step / deploy-scale events through this seam (a host implements it via
+// `VSCodeTelemetryProvider` and wires it through `PreviewContext.telemetry`);
+// `NoOpTelemetry` is the safe default for hosts that provide none.
+export { TelemetrySpan, NoOpTelemetry, NoOpTelemetrySpan } from './sdk/telemetry';
+export type { ITelemetry, ITelemetrySpan, TelemetryProperties, TelemetryMeasurements } from './sdk/telemetry';
+// Core-emitted event names + the deploy-scale bucketer (non-fingerprinting).
+export { CoreTelemetryEvent, bucketComponentScale } from './sdk/telemetryEvents';
+export type { CoreTelemetryEventName, DeployScaleBucket } from './sdk/telemetryEvents';
+
 // Re-exported so hosts and plugin authors can type their `getSourceConnection`
 // callback and plugin SOQL paths without taking a separate transitive
 // dependency on `@salesforce/core`.
