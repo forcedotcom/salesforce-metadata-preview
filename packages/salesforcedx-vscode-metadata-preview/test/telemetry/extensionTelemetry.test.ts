@@ -1,0 +1,461 @@
+import * as vscode from 'vscode';
+import { activate, deactivate } from '../../src/extension';
+import { getPackageDirectories } from '../../src/adapters/vscodeProjectFiles';
+
+// --- Engine + core mock (adds getAllPlugins for the activation snapshot) ---
+const previewMock = jest.fn();
+const findPluginMock = jest.fn();
+const markDirtyMock = jest.fn();
+const deleteAllMock = jest.fn();
+const hasValidPreviewOrgMock = jest.fn();
+jest.mock('@salesforce/metadata-preview-core', () => ({
+  PreviewEngine: jest.fn().mockImplementation(() => ({
+    preview: previewMock,
+    findPlugin: findPluginMock,
+    markDirty: markDirtyMock,
+    deleteAll: deleteAllMock,
+    hasValidPreviewOrg: hasValidPreviewOrgMock
+  })),
+  getAllPlugins: () => [1, 2, 3]
+}));
+
+jest.mock('@salesforce/core', () => ({
+  Org: { create: jest.fn(async () => ({ getConnection: () => ({}) })) }
+}));
+jest.mock('../../src/adapters/vscodePreviewStorage', () => ({ VSCodePreviewStorage: jest.fn(() => ({})) }));
+jest.mock('../../src/adapters/vscodeProjectFiles', () => ({
+  VSCodeProjectFiles: jest.fn(() => ({})),
+  getPackageDirectories: jest.fn(() => [])
+}));
+jest.mock('../../src/adapters/vscodeLogger', () => ({ VSCodeLogger: jest.fn(() => ({})) }));
+const setPanelMock = jest.fn();
+jest.mock('../../src/adapters/vscodeUIService', () => ({
+  VSCodeUIService: jest.fn(() => ({ setPanel: setPanelMock, reportStage: jest.fn() }))
+}));
+
+// --- Telemetry provider mock: capture the emit calls ---
+const sendEventMock = jest.fn();
+const sendExceptionMock = jest.fn();
+const disposeMock = jest.fn(async () => {});
+jest.mock('../../src/telemetry/vscodeTelemetryProvider', () => ({
+  VSCodeTelemetryProvider: jest.fn().mockImplementation(() => ({
+    sendEvent: sendEventMock,
+    sendException: sendExceptionMock,
+    startSpan: jest.fn(),
+    withSpan: jest.fn(),
+    createChild: jest.fn(),
+    isTelemetryEnabled: jest.fn(() => true),
+    dispose: disposeMock
+  }))
+}));
+
+// --- Core broker mock: loadDependencies resolves so the provider "goes live".
+// The factory runs at extension-import time (before module-scope consts have
+// initialized), so define the jest.fns INSIDE the factory and capture typed
+// refs from the mocked module afterward — referencing outer consts here would
+// hit their temporal dead zone. jest.clearAllMocks() preserves these impls.
+jest.mock('../../src/services/coreExtensionService', () => ({
+  CoreExtensionService: {
+    setLogger: jest.fn(),
+    loadDependencies: jest.fn(async () => {}),
+    getTelemetryService: jest.fn(),
+    reset: jest.fn()
+  }
+}));
+import { CoreExtensionService } from '../../src/services/coreExtensionService';
+const loadDependenciesMock = CoreExtensionService.loadDependencies as jest.Mock;
+const resetMock = CoreExtensionService.reset as jest.Mock;
+
+// --- Panel mock: capture showError args (onRetry, fixWithVibes) + close cb ---
+const panelShowError = jest.fn();
+let userCloseHandler: (() => void) | undefined;
+const panelMock = {
+  dispose: jest.fn(),
+  updateStage: jest.fn(),
+  showError: panelShowError,
+  onDidUserClose: jest.fn((cb: () => void) => {
+    userCloseHandler = cb;
+  })
+};
+jest.mock('../../src/webview/previewLoadingPanel', () => ({
+  PreviewLoadingPanel: { create: jest.fn(() => panelMock) }
+}));
+
+const createContext = () => ({ subscriptions: [], extension: { packageJSON: { name: 'x' } } }) as any;
+const flush = () => new Promise<void>(resolve => setImmediate(resolve));
+
+const commandHandlers = new Map<string, (...args: any[]) => any>();
+const previewHandler = (): ((uri?: any, invocation?: any) => Promise<any>) =>
+  commandHandlers.get('sf.metadata.preview') as (uri?: any, invocation?: any) => Promise<any>;
+
+describe('extension telemetry emission', () => {
+  beforeEach(() => {
+    jest.clearAllMocks();
+    commandHandlers.clear();
+    userCloseHandler = undefined;
+    (vscode.commands.registerCommand as jest.Mock).mockImplementation((id: string, handler: any) => {
+      commandHandlers.set(id, handler);
+      return { dispose: jest.fn() };
+    });
+    findPluginMock.mockReturnValue({ metadata: { id: 'salesforce.flexipage' } });
+    previewMock.mockResolvedValue({ status: 'no-plugin' });
+    (vscode.commands.executeCommand as jest.Mock).mockResolvedValue(undefined);
+    (vscode.workspace.getConfiguration as jest.Mock).mockReturnValue({
+      get: jest.fn((_key: string, defaultValue?: unknown) => defaultValue)
+    });
+    (vscode.workspace as any).workspaceFolders = undefined;
+    (vscode.window as any).activeTextEditor = undefined;
+  });
+
+  it('emits activation snapshot + settings snapshot once Core loads', async () => {
+    activate(createContext());
+    await flush();
+
+    expect(loadDependenciesMock).toHaveBeenCalledTimes(1);
+    expect(sendEventMock).toHaveBeenCalledWith(
+      'preview.activated',
+      undefined,
+      expect.objectContaining({ pluginCount: 3, activationTimeMs: expect.any(Number) })
+    );
+    expect(sendEventMock).toHaveBeenCalledWith('settings.snapshot', { enableFixWithVibes: 'false' });
+  });
+
+  it('does NOT bootstrap telemetry when context.extension is absent', async () => {
+    activate({ subscriptions: [] } as any);
+    await flush();
+    expect(loadDependenciesMock).not.toHaveBeenCalled();
+  });
+
+  it('emits invoked + completed(ok) with only non-PII fields', async () => {
+    previewMock.mockResolvedValue({
+      status: 'ok',
+      frontdoorUrl: 'https://x.my.salesforce.com/secur/frontdoor?sid=SIDTOKEN'
+    });
+    activate(createContext());
+    await flush();
+
+    await previewHandler()({ fsPath: '/Users/secret person/proj/Secret.flexipage-meta.xml' });
+
+    expect(sendEventMock).toHaveBeenCalledWith('preview.invoked', {
+      hasUri: 'true',
+      hasFile: 'true',
+      // A native URI invocation (the editor-title button) infers vscode-ui/editor-button.
+      source: 'vscode-ui',
+      trigger: 'editor-button',
+      pluginId: 'salesforce.flexipage'
+    });
+    expect(sendEventMock).toHaveBeenCalledWith(
+      'preview.completed',
+      {
+        status: 'ok',
+        isRetry: 'false',
+        source: 'vscode-ui',
+        trigger: 'editor-button',
+        pluginId: 'salesforce.flexipage'
+      },
+      expect.objectContaining({ durationMs: expect.any(Number) })
+    );
+  });
+
+  it('emits completed(failed) with only classifier flags, never reason/detail', async () => {
+    previewMock.mockResolvedValue({
+      status: 'failed',
+      reason: 'Deploy failed for MyClass in /Users/secret person/x.cls',
+      detail: ['line 1: bad thing', 'component MySecret__c'],
+      code: 'DEPLOY_FAILED',
+      errorCode: 'FIELD_INTEGRITY_EXCEPTION',
+      retryable: false,
+      fixable: true
+    });
+    activate(createContext());
+    await flush();
+
+    await previewHandler()({ fsPath: '/x/A.flexipage-meta.xml' });
+
+    expect(sendEventMock).toHaveBeenCalledWith(
+      'preview.completed',
+      {
+        status: 'failed',
+        isRetry: 'false',
+        source: 'vscode-ui',
+        trigger: 'editor-button',
+        pluginId: 'salesforce.flexipage',
+        code: 'DEPLOY_FAILED',
+        errorCode: 'FIELD_INTEGRITY_EXCEPTION',
+        retryable: 'false',
+        fixable: 'true'
+      },
+      expect.objectContaining({ durationMs: expect.any(Number) })
+    );
+  });
+
+  it('emits concurrentRefused when a second preview is attempted mid-run', async () => {
+    activate(createContext());
+    await flush();
+    // Hold the FIRST preview open (isExecuting stays true) with a RESOLVABLE
+    // deferred — never `new Promise(() => {})`, which would wedge isExecuting true
+    // forever and leak into the next test (isExecuting is module state).
+    let resolveFirst: ((value: unknown) => void) | undefined;
+    previewMock.mockImplementationOnce(() => new Promise(res => (resolveFirst = res)));
+
+    const handler = previewHandler();
+    const inflight = handler({ fsPath: '/x/A.flexipage-meta.xml' });
+    await flush();
+    const second = await handler({ fsPath: '/x/A.flexipage-meta.xml' });
+
+    expect(second).toBeUndefined();
+    expect(sendEventMock).toHaveBeenCalledWith('preview.concurrentRefused');
+
+    // Let the first preview settle so the command's finally resets isExecuting.
+    resolveFirst?.({ status: 'no-plugin' });
+    await inflight;
+  });
+
+  it('emits retryInvoked + completed(isRetry) when Try Again is clicked', async () => {
+    previewMock.mockResolvedValue({ status: 'failed', reason: 'boom', code: 'X', retryable: true, fixable: false });
+    activate(createContext());
+    await flush();
+
+    await previewHandler()({ fsPath: '/x/A.flexipage-meta.xml' });
+    const onRetry = panelShowError.mock.calls[0][1] as () => void;
+    onRetry();
+    await flush();
+
+    expect(sendEventMock).toHaveBeenCalledWith('preview.retryInvoked', { pluginId: 'salesforce.flexipage' });
+    expect(sendEventMock).toHaveBeenCalledWith(
+      'preview.completed',
+      expect.objectContaining({ status: 'failed', isRetry: 'true' }),
+      expect.objectContaining({ durationMs: expect.any(Number) })
+    );
+  });
+
+  it('emits panelClosedByUser when the user closes the panel mid-run', async () => {
+    // Resolvable deferred (not a permanent hang) so isExecuting resets at test end.
+    let resolveFirst: ((value: unknown) => void) | undefined;
+    previewMock.mockImplementationOnce(() => new Promise(res => (resolveFirst = res)));
+    activate(createContext());
+    await flush();
+
+    const inflight = previewHandler()({ fsPath: '/x/A.flexipage-meta.xml' });
+    await flush(); // let the handler register onDidUserClose before we fire it
+    userCloseHandler?.();
+
+    expect(sendEventMock).toHaveBeenCalledWith('preview.panelClosedByUser');
+
+    // Settle the preview so the command's finally resets isExecuting.
+    resolveFirst?.({ status: 'no-plugin' });
+    await inflight;
+  });
+
+  it('emits fixWithVibesInvoked with only availability + a length count', async () => {
+    (vscode.workspace.getConfiguration as jest.Mock).mockReturnValue({ get: jest.fn(() => true) });
+    previewMock.mockResolvedValue({ status: 'failed', reason: 'boom', code: 'X', retryable: false, fixable: true });
+    activate(createContext());
+    await flush();
+
+    await previewHandler()({ fsPath: '/x/A.flexipage-meta.xml' });
+    const fixCb = panelShowError.mock.calls[0][2] as (text: string) => void;
+    expect(typeof fixCb).toBe('function');
+    fixCb('secret error text with /Users/me/x.cls');
+    await flush();
+
+    expect(sendEventMock).toHaveBeenCalledWith(
+      'preview.fixWithVibesInvoked',
+      { available: 'true' },
+      { errorTextLength: 'secret error text with /Users/me/x.cls'.length }
+    );
+  });
+
+  it('records pipelineError (sanitized) and rethrows when the browser hand-off fails', async () => {
+    previewMock.mockResolvedValue({ status: 'ok', frontdoorUrl: 'https://x/secur/frontdoor?sid=SIDTOKEN' });
+    (vscode.commands.executeCommand as jest.Mock).mockImplementation(async (cmd: string) => {
+      if (cmd === 'simpleBrowser.show') {
+        throw new Error('handoff blew up');
+      }
+    });
+    activate(createContext());
+    await flush();
+
+    await expect(previewHandler()({ fsPath: '/x/A.flexipage-meta.xml' })).rejects.toThrow('handoff blew up');
+    expect(sendExceptionMock).toHaveBeenCalledWith('preview.pipelineError', expect.any(Error), { phase: 'command' });
+  });
+
+  it('deactivate disposes telemetry and resets the Core broker', async () => {
+    activate(createContext());
+    await flush();
+    deactivate();
+    expect(disposeMock).toHaveBeenCalledTimes(1);
+    expect(resetMock).toHaveBeenCalledTimes(1);
+  });
+
+  describe('invocation source/trigger attribution', () => {
+    it('stamps source/trigger from a programmatic (allowlisted) descriptor onto invoked + completed', async () => {
+      previewMock.mockResolvedValue({ status: 'ok', frontdoorUrl: 'https://x/secur/frontdoor?sid=SIDTOKEN' });
+      activate(createContext());
+      await flush();
+
+      await previewHandler()(
+        { fsPath: '/x/A.flexipage-meta.xml' },
+        { source: 'agentforce-vibes', trigger: 'agent-tool' }
+      );
+
+      expect(sendEventMock).toHaveBeenCalledWith('preview.invoked', {
+        hasUri: 'true',
+        hasFile: 'true',
+        source: 'agentforce-vibes',
+        trigger: 'agent-tool',
+        pluginId: 'salesforce.flexipage'
+      });
+      expect(sendEventMock).toHaveBeenCalledWith(
+        'preview.completed',
+        expect.objectContaining({ source: 'agentforce-vibes', trigger: 'agent-tool' }),
+        expect.objectContaining({ durationMs: expect.any(Number) })
+      );
+    });
+
+    it('buckets an OFF-LIST descriptor to unknown — a foreign caller cannot inject free text', async () => {
+      activate(createContext());
+      await flush();
+
+      await previewHandler()({ fsPath: '/x/A.flexipage-meta.xml' }, {
+        source: 'evil"; DROP TABLE',
+        trigger: 'arbitrary free text'
+      } as any);
+
+      expect(sendEventMock).toHaveBeenCalledWith(
+        'preview.invoked',
+        expect.objectContaining({ source: 'unknown', trigger: 'unknown' })
+      );
+    });
+
+    it('validates each descriptor field independently: a missing trigger becomes unknown (never inferred)', async () => {
+      activate(createContext());
+      await flush();
+
+      // Only `source` is supplied. The missing `trigger` must NOT fall back to
+      // the URI-based native inference (that path is only for a descriptor-less
+      // call) — it buckets to unknown.
+      await previewHandler()({ fsPath: '/x/A.flexipage-meta.xml' }, { source: 'agentforce-vibes' } as any);
+
+      expect(sendEventMock).toHaveBeenCalledWith(
+        'preview.invoked',
+        expect.objectContaining({ source: 'agentforce-vibes', trigger: 'unknown' })
+      );
+    });
+
+    it('infers vscode-ui/command-palette for a native descriptor-less invocation with no URI', async () => {
+      (vscode.window as any).activeTextEditor = { document: { uri: { fsPath: '/x/A.flexipage-meta.xml' } } };
+      previewMock.mockResolvedValue({ status: 'no-plugin' });
+      activate(createContext());
+      await flush();
+
+      // No URI and no descriptor: the command-palette surface. The file still
+      // comes from the active editor, so hasFile is true.
+      await previewHandler()();
+
+      expect(sendEventMock).toHaveBeenCalledWith(
+        'preview.invoked',
+        expect.objectContaining({ hasUri: 'false', hasFile: 'true', source: 'vscode-ui', trigger: 'command-palette' })
+      );
+    });
+  });
+
+  describe('org invalidation on file delete', () => {
+    // Wire a workspace folder + one package dir so activate() registers a file
+    // watcher, and capture the onDidDelete callback the host attaches.
+    const activateWithDeleteWatcher = async (): Promise<() => void> => {
+      (vscode.workspace as any).workspaceFolders = [{ uri: { fsPath: '/workspace' } }];
+      (getPackageDirectories as jest.Mock).mockReturnValue(['force-app/main/default']);
+      let deleteHandler: (() => void) | undefined;
+      const watcher = {
+        onDidChange: jest.fn(),
+        onDidCreate: jest.fn(),
+        onDidDelete: jest.fn((cb: () => void) => {
+          deleteHandler = cb;
+        }),
+        dispose: jest.fn()
+      };
+      (vscode.workspace.createFileSystemWatcher as jest.Mock).mockReturnValue(watcher);
+      activate(createContext());
+      await flush();
+      if (!deleteHandler) {
+        throw new Error('expected the watcher to register an onDidDelete handler');
+      }
+      return deleteHandler;
+    };
+
+    it('emits orgInvalidated with the torn-down count when a delete invalidates preview org(s)', async () => {
+      deleteAllMock.mockResolvedValue(2);
+      const onDidDelete = await activateWithDeleteWatcher();
+
+      onDidDelete();
+      await flush();
+
+      expect(deleteAllMock).toHaveBeenCalledTimes(1);
+      expect(sendEventMock).toHaveBeenCalledWith('preview.orgInvalidated', undefined, { orgCount: 2 });
+    });
+
+    it('does NOT emit orgInvalidated when a delete tears down no preview org (count 0)', async () => {
+      deleteAllMock.mockResolvedValue(0);
+      const onDidDelete = await activateWithDeleteWatcher();
+
+      onDidDelete();
+      await flush();
+
+      expect(deleteAllMock).toHaveBeenCalledTimes(1);
+      expect(sendEventMock).not.toHaveBeenCalledWith('preview.orgInvalidated', expect.anything(), expect.anything());
+    });
+
+    it('logs (does not emit) when deleteAll throws — telemetry never breaks the delete path', async () => {
+      deleteAllMock.mockRejectedValue(new Error('teardown boom'));
+      const onDidDelete = await activateWithDeleteWatcher();
+
+      onDidDelete();
+      await flush();
+
+      expect(sendEventMock).not.toHaveBeenCalledWith('preview.orgInvalidated', expect.anything(), expect.anything());
+    });
+  });
+
+  it('NO-PII SWEEP: no emitted property carries a path, filename, or frontdoor token', async () => {
+    previewMock.mockResolvedValue({
+      status: 'failed',
+      reason: 'Deploy failed at /Users/secret person/proj/Secret.flexipage-meta.xml',
+      detail: ['MySecret__c is broken'],
+      code: 'DEPLOY_FAILED',
+      errorCode: 'E',
+      retryable: true,
+      fixable: false
+    });
+    activate(createContext());
+    await flush();
+
+    // Drive invoke + completed(failed) + retry with a PII-laden path.
+    await previewHandler()({ fsPath: '/Users/secret person/proj/Secret.flexipage-meta.xml' });
+    const onRetry = panelShowError.mock.calls[0][1] as () => void;
+    onRetry();
+    await flush();
+
+    const forbidden = [
+      'secret person',
+      'Secret.flexipage',
+      'frontdoor',
+      'SIDTOKEN',
+      'MySecret__c',
+      '/Users/',
+      '/proj/',
+      '.xml'
+    ];
+    const allPayloads = [
+      ...sendEventMock.mock.calls.map(call => JSON.stringify(call.slice(1))),
+      ...sendExceptionMock.mock.calls.map(call => JSON.stringify([call[0], call[2]]))
+    ];
+    for (const payload of allPayloads) {
+      for (const needle of forbidden) {
+        expect(payload).not.toContain(needle);
+      }
+    }
+    // Sanity: we actually emitted something to sweep.
+    expect(sendEventMock.mock.calls.length).toBeGreaterThan(0);
+  });
+});
