@@ -75,17 +75,17 @@ Properties: NONE.
 
 ## Preview run events
 
-### preview.invoked
+### preview.requested
 
-Fires when the user runs "Preview in Org". Emitted at [extension.ts:288](../../../../packages/salesforcedx-vscode-metadata-preview/src/extension.ts), after the concurrency guard and before the pipeline runs.
+Fires when the user requests a preview ("Preview in Org"). Emitted at [extension.ts:288](../../../../packages/salesforcedx-vscode-metadata-preview/src/extension.ts), after the concurrency guard and before the pipeline runs.
 
-| Property   | Values                                                                                                 | Notes                                                                                                                                                            |
-| :--------- | :----------------------------------------------------------------------------------------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `hasUri`   | `"true"` / `"false"`                                                                                   | Whether the command was invoked with an explicit target URI (the editor title button and the right-click context menu supply one; the command palette does not). |
-| `hasFile`  | `"true"` / `"false"`                                                                                   | Whether a file path was ultimately resolved (from the URI or the active editor) vs. the org-home fallback.                                                       |
-| `source`   | `vscode-ui` / `agentforce-vibes` / `unknown`                                                           | WHO started the preview. See [source and trigger](#source-and-trigger) below.                                                                                    |
-| `trigger`  | `editor-button` / `command-palette` / `agent-tool` / `create-org-button` / `validate-file` / `unknown` | WHICH surface started it. See [source and trigger](#source-and-trigger) below.                                                                                   |
-| `pluginId` | catalog value (see [pluginId catalog](#pluginid-catalog))                                              | OPTIONAL. Omitted when the file type is unsupported (no plugin handles it). Set to `salesforce.home` for a no-file invocation.                                   |
+| Property   | Values                                                                                                        | Notes                                                                                                                                                            |
+| :--------- | :------------------------------------------------------------------------------------------------------------ | :--------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `hasUri`   | `"true"` / `"false"`                                                                                          | Whether the command was invoked with an explicit target URI (the editor title button and the right-click context menu supply one; the command palette does not). |
+| `hasFile`  | `"true"` / `"false"`                                                                                          | Whether a file path was ultimately resolved (from the URI or the active editor) vs. the org-home fallback.                                                       |
+| `source`   | `vscode-ui` / `agentforce-vibes` / `unknown`                                                                  | WHO started the preview. See [source and trigger](#source-and-trigger) below.                                                                                    |
+| `trigger`  | `editor-button` / `command-palette` / `agent-tool` / `preview-org-button` / `validate-in-preview` / `unknown` | WHICH surface started it. See [source and trigger](#source-and-trigger) below.                                                                                   |
+| `pluginId` | catalog value (see [pluginId catalog](#pluginid-catalog))                                                     | OPTIONAL. Omitted when the file type is unsupported (no plugin handles it). Set to `salesforce.home` for a no-file invocation.                                   |
 
 Measurements: none.
 
@@ -97,15 +97,15 @@ Properties: NONE. Measurements: none.
 
 ### preview.completed
 
-The terminal outcome of a run, and the primary analytic event. Emitted for every run that reaches a result (both the first run and any "Try Again" retry) via the `emitCompleted` helper, at [extension.ts:327](../../../../packages/salesforcedx-vscode-metadata-preview/src/extension.ts). `source` and `trigger` are carried through from the same run's [preview.invoked](#previewinvoked) (the helper closes over them), so a `preview.completed` can always be attributed to a surface without joining.
+The terminal outcome of a run, and the primary analytic event. Emitted for every run that reaches a result (both the first run and any "Try Again" retry) via the `emitCompleted` helper, at [extension.ts:327](../../../../packages/salesforcedx-vscode-metadata-preview/src/extension.ts). `source` and `trigger` are carried through from the same run's [preview.requested](#previewrequested) (the helper closes over them), so a `preview.completed` can always be attributed to a surface without joining.
 
-| Property   | Values                                                                                                 | Notes                                                                                                                                        |
-| :--------- | :----------------------------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------- |
-| `status`   | `"ok"` / `"no-plugin"` / `"failed"`                                                                    | The terminal status of the run. See the status enum below.                                                                                   |
-| `isRetry`  | `"true"` / `"false"`                                                                                   | `"true"` when emitted from the "Try Again" retry path, `"false"` on the first run.                                                           |
-| `source`   | `vscode-ui` / `agentforce-vibes` / `unknown`                                                           | WHO started the preview, carried through from this run's [preview.invoked](#previewinvoked). See [source and trigger](#source-and-trigger).  |
-| `trigger`  | `editor-button` / `command-palette` / `agent-tool` / `create-org-button` / `validate-file` / `unknown` | WHICH surface started it, carried through from this run's [preview.invoked](#previewinvoked). See [source and trigger](#source-and-trigger). |
-| `pluginId` | catalog value (see [pluginId catalog](#pluginid-catalog))                                              | OPTIONAL. Omitted for an unsupported file type; `salesforce.home` for a no-file run.                                                         |
+| Property   | Values                                                                                                        | Notes                                                                                                                                            |
+| :--------- | :------------------------------------------------------------------------------------------------------------ | :----------------------------------------------------------------------------------------------------------------------------------------------- |
+| `status`   | `"ok"` / `"no-plugin"` / `"failed"`                                                                           | The terminal status of the run. See the status enum below.                                                                                       |
+| `isRetry`  | `"true"` / `"false"`                                                                                          | `"true"` when emitted from the "Try Again" retry path, `"false"` on the first run.                                                               |
+| `source`   | `vscode-ui` / `agentforce-vibes` / `unknown`                                                                  | WHO started the preview, carried through from this run's [preview.requested](#previewrequested). See [source and trigger](#source-and-trigger).  |
+| `trigger`  | `editor-button` / `command-palette` / `agent-tool` / `preview-org-button` / `validate-in-preview` / `unknown` | WHICH surface started it, carried through from this run's [preview.requested](#previewrequested). See [source and trigger](#source-and-trigger). |
+| `pluginId` | catalog value (see [pluginId catalog](#pluginid-catalog))                                                     | OPTIONAL. Omitted for an unsupported file type; `salesforce.home` for a no-file run.                                                             |
 
 | Measurement  | Type | Notes                                                                                                                             |
 | :----------- | :--- | :-------------------------------------------------------------------------------------------------------------------------------- |
@@ -166,12 +166,13 @@ These two events are emitted by the orchestrator in [previewOrchestrator.ts](../
 
 ### preview.setupStep
 
-Fires once per EXECUTED setup step, inside the orchestrator's step loop. A SKIPPED step emits nothing (a step whose `shouldExecute` returns false is not counted). Emitted at [previewOrchestrator.ts:190](../../../../packages/metadata-preview-core/src/runtime/orchestrator/previewOrchestrator.ts). Because the loop stops at the first failure, no `preview.setupStep` is emitted for steps past a failed one.
+Fires once per EXECUTED setup step, inside the orchestrator's step loop. A SKIPPED step emits nothing (a step whose `shouldExecute` returns false is not counted). Emitted at [previewOrchestrator.ts:190](../../../../packages/metadata-preview-core/src/runtime/orchestrator/previewOrchestrator.ts). Because the loop stops at the first failure, no `preview.setupStep` is emitted for steps past a failed one. The `getOrCreateOrg` step additionally carries a `reused` flag (create-vs-reuse) when the decision was captured.
 
-| Property | Values                                                    | Notes                                                                                                                                                        |
-| :------- | :-------------------------------------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `step`   | `getOrCreateOrg` / `deployMetadata` / `assignPermissions` | The fixed `StepName` of the executed step.                                                                                                                   |
-| `status` | `success` / `failed`                                      | Derived from the step's `result.success`, NOT from a thrown error (steps catch-and-return their failures, so a failed step would otherwise look successful). |
+| Property | Values                                                    | Notes                                                                                                                                                                                                                                                                                                                                             |
+| :------- | :-------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `step`   | `getOrCreateOrg` / `deployMetadata` / `assignPermissions` | The fixed `StepName` of the executed step.                                                                                                                                                                                                                                                                                                        |
+| `status` | `success` / `failed`                                      | Derived from the step's `result.success`, NOT from a thrown error (steps catch-and-return their failures, so a failed step would otherwise look successful).                                                                                                                                                                                      |
+| `reused` | `"true"` / `"false"`                                      | ONLY on the `getOrCreateOrg` step, and only when the create-vs-reuse decision was made: `"true"` when an existing warm org was reused (near-instant), `"false"` when a fresh org was created (the slow provisioning path). A boolean string only, never an org id, URL, or username. Absent on the other steps and when no decision was captured. |
 
 | Measurement  | Type | Notes                                                                                                                                                                                      |
 | :----------- | :--- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -230,13 +231,13 @@ The fixed, low-cardinality `pluginId` values are the analytic dimension for "whi
 | `salesforce.flexipage`         | Lightning Page     | lowercase                   |
 | `salesforce.home`              | Preview Org Home   | the no-file fallback target |
 
-`pluginId` appears on [preview.invoked](#previewinvoked), [preview.completed](#previewcompleted), and [preview.retryInvoked](#previewretryinvoked), and is OPTIONAL on all three (omitted for an unsupported file type).
+`pluginId` appears on [preview.requested](#previewrequested), [preview.completed](#previewcompleted), and [preview.retryInvoked](#previewretryinvoked), and is OPTIONAL on all three (omitted for an unsupported file type).
 
 ---
 
 ## source and trigger
 
-The analytic dimensions for "who started this preview and from which surface", carried on [preview.invoked](#previewinvoked) and [preview.completed](#previewcompleted). Both are fixed, low-cardinality enums, resolved by `resolveInvocation` in [extension.ts:158](../../../../packages/salesforcedx-vscode-metadata-preview/src/extension.ts). A PROGRAMMATIC caller (e.g. Agentforce Vibes) passes a `{ source, trigger }` descriptor as the preview command's second argument; each field is validated INDEPENDENTLY against a fixed allowlist so a foreign caller can NEVER inject free text, an off-list or missing field buckets to the literal `unknown`. A NATIVE VS Code menu invocation carries no descriptor (menu contributions cannot pass one) and is inferred: `vscode-ui` + `editor-button` when a URI is present (the editor-title button), else `vscode-ui` + `command-palette`.
+The analytic dimensions for "who started this preview and from which surface", carried on [preview.requested](#previewrequested) and [preview.completed](#previewcompleted). Both are fixed, low-cardinality enums, resolved by `resolveInvocation` in [extension.ts:158](../../../../packages/salesforcedx-vscode-metadata-preview/src/extension.ts). A PROGRAMMATIC caller (e.g. Agentforce Vibes) passes a `{ source, trigger }` descriptor as the preview command's second argument; each field is validated INDEPENDENTLY against a fixed allowlist so a foreign caller can NEVER inject free text, an off-list or missing field buckets to the literal `unknown`. A NATIVE VS Code menu invocation carries no descriptor (menu contributions cannot pass one) and is inferred: `vscode-ui` + `editor-button` when a URI is present (the editor-title button), else `vscode-ui` + `command-palette`.
 
 | `source`           | Meaning                                                                                                                                                                                                                                            |
 | :----------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -244,16 +245,16 @@ The analytic dimensions for "who started this preview and from which surface", c
 | `agentforce-vibes` | Started programmatically by the Agentforce Vibes extension. This is an attribution VALUE on THIS extension's event, the row still carries `common.extname == 'salesforcedx-vscode-metadata-preview'`; it is NOT the AFV extension's own telemetry. |
 | `unknown`          | The descriptor's `source` was off-list or missing (bucketed at the source).                                                                                                                                                                        |
 
-| `trigger`           | Meaning                                                                       |
-| :------------------ | :---------------------------------------------------------------------------- |
-| `editor-button`     | The editor-title "Preview in Org" button (a native URI invocation, inferred). |
-| `command-palette`   | The command palette (a native no-URI invocation, inferred).                   |
-| `agent-tool`        | Programmatic, from an Agentforce Vibes agent tool.                            |
-| `create-org-button` | Programmatic, from an AFV "create org" button.                                |
-| `validate-file`     | Programmatic, from an AFV file-validation flow.                               |
-| `unknown`           | The descriptor's `trigger` was off-list or missing (bucketed at the source).  |
+| `trigger`             | Meaning                                                                                         |
+| :-------------------- | :---------------------------------------------------------------------------------------------- |
+| `editor-button`       | The editor-title "Preview in Org" button (a native URI invocation, inferred).                   |
+| `command-palette`     | The command palette (a native no-URI invocation, inferred).                                     |
+| `agent-tool`          | Programmatic, from an Agentforce Vibes agent tool.                                              |
+| `preview-org-button`  | Programmatic, from the AFV "Create Preview Org" / "Open Preview Org" row (one row, two states). |
+| `validate-in-preview` | Programmatic, from the AFV "Validate in Preview" file chip.                                     |
+| `unknown`             | The descriptor's `trigger` was off-list or missing (bucketed at the source).                    |
 
-Note: the native inference only applies to a descriptor-LESS call. If a descriptor is present but partial (e.g. `source` only), the missing field buckets to `unknown`, it does NOT fall back to URI-based inference. The `agent-tool` / `create-org-button` / `validate-file` triggers are only produced by a programmatic caller, so until the AFV side passes a descriptor they will not appear.
+Note: the native inference only applies to a descriptor-LESS call. If a descriptor is present but partial (e.g. `source` only), the missing field buckets to `unknown`, it does NOT fall back to URI-based inference. The `agent-tool` / `preview-org-button` / `validate-in-preview` triggers are only produced by a programmatic caller, so until the AFV side passes a descriptor they will not appear.
 
 ---
 
@@ -264,7 +265,7 @@ These are deliberately absent. Do not query for them; do not assume they exist.
 - **reason / detail / frontdoorUrl are NEVER emitted.** They live on the internal `PreviewResult` but are excluded from every telemetry event to keep free text and URLs off the wire. On a failure, only the enums, booleans, and codes on [preview.completed](#previewcompleted) are sent.
 - **No activation-failed event.** Telemetry is live only once `bootstrapTelemetry` has loaded Core, so an activation failure has no live sink and cannot emit. It surfaces analytically as the ABSENCE of a [preview.activated](#previewactivated) event; a bootstrap failure is logged to the "Metadata Preview" output channel as `Telemetry unavailable: ...`. This is a deferred, not-live signal, not a queryable event.
 - **No spans in production.** `startSpan` / `withSpan` exist on the provider but neither the extension nor the core calls them. There is no `extension.activate` span or any other. Timing is carried as MEASUREMENTS, never spans: `activationTimeMs` on [preview.activated](#previewactivated), the end-to-end `durationMs` on [preview.completed](#previewcompleted), and the per-step `durationMs` on [preview.setupStep](#previewsetupstep). Query the measurements, do not look for span events.
-- **No sessions.** There is no session concept, no `sessionId`, and no `session.*` or `panel.moved` events. A preview is a one-shot run recorded by [preview.invoked](#previewinvoked) plus [preview.completed](#previewcompleted), not a long-lived session.
-- **No command.executed / command.error events, no `commandId` / `entryPoint` dimensions.** The invocation surface is captured by the `hasUri` boolean on [preview.invoked](#previewinvoked), not by a command ID or an entry-point label.
+- **No sessions.** There is no session concept, no `sessionId`, and no `session.*` or `panel.moved` events. A preview is a one-shot run recorded by [preview.requested](#previewrequested) plus [preview.completed](#previewcompleted), not a long-lived session.
+- **No command.executed / command.error events, no `commandId` / `entryPoint` dimensions.** The invocation surface is captured by the `hasUri` boolean on [preview.requested](#previewrequested), not by a command ID or an entry-point label.
 - **No `metadataType` or `fileExtension` dimensions.** The extension sends the fixed catalog `pluginId` instead, and nothing derived from the filename or path.
 - **Probe commands not instrumented.** `sf.metadata.preview.isSupported` and `sf.metadata.preview.hasValidOrg` are programmatic-only probes (no palette entry). They are deliberately NOT instrumented (high-frequency, low analytic value). Only the user-facing `sf.metadata.preview` command emits telemetry, and even then via the events above, not as a command ID.

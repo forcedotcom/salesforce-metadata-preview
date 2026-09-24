@@ -128,7 +128,7 @@ const getActiveFilePath = (uri?: vscode.Uri): string | undefined =>
  * The accepted low-cardinality values are:
  *   source:  'vscode-ui' | 'agentforce-vibes'
  *   trigger: 'editor-button' | 'command-palette' | 'agent-tool'
- *          | 'create-org-button' | 'validate-file'
+ *          | 'preview-org-button' | 'validate-in-preview'
  */
 interface PreviewInvocation {
   source?: string;
@@ -139,11 +139,11 @@ interface PreviewInvocation {
 const PREVIEW_SOURCES = new Set(['vscode-ui', 'agentforce-vibes']);
 /** Allowlist of accepted `trigger` values; anything else buckets to `unknown`. */
 const PREVIEW_TRIGGERS = new Set([
-  'editor-button',
-  'command-palette',
-  'agent-tool',
-  'create-org-button',
-  'validate-file'
+  'editor-button', // vscode-ui: the "Preview in Org" editor-title button (carries a file)
+  'command-palette', // vscode-ui: the Command Palette (no file)
+  'agent-tool', // afv: the agent's preview-org tool
+  'preview-org-button', // afv: the "Create Preview Org" / "Open Preview Org" row (one row, two states)
+  'validate-in-preview' // afv: the "Validate in Preview" file chip
 ]);
 
 /**
@@ -285,7 +285,7 @@ export function activate(context: vscode.ExtensionContext): void {
           // native menu surfaces. Both fields are low-cardinality enums.
           const { source, trigger } = resolveInvocation(uri, invocation);
 
-          telemetry?.sendEvent(TelemetryEvent.Invoked, {
+          telemetry?.sendEvent(TelemetryEvent.Requested, {
             hasUri: String(uri !== undefined),
             hasFile: String(filePath !== undefined),
             source,

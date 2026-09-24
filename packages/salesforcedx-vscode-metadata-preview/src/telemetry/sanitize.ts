@@ -110,8 +110,8 @@ export const TelemetryEvent = {
   Activated: 'preview.activated',
   /** Once at activation: `enableFixWithVibes`. */
   SettingsSnapshot: 'settings.snapshot',
-  /** User ran "Preview in Org": `hasUri`, `hasFile`, `source`, `trigger`, `pluginId`. */
-  Invoked: 'preview.invoked',
+  /** User requested a preview ("Preview in Org"): `hasUri`, `hasFile`, `source`, `trigger`, `pluginId`. */
+  Requested: 'preview.requested',
   /** A second preview was refused while one was running. */
   ConcurrentRefused: 'preview.concurrentRefused',
   /** Terminal outcome of a run: `status`, `source`, `trigger`, `pluginId`, `isRetry` (+ failure classifiers); `durationMs`. */

@@ -46,7 +46,7 @@ describe('VSCodeTelemetryProvider.sendEvent', () => {
     });
     const provider = new VSCodeTelemetryProvider();
 
-    expect(() => provider.sendEvent('preview.invoked', { hasFile: 'true' })).not.toThrow();
+    expect(() => provider.sendEvent('preview.requested', { hasFile: 'true' })).not.toThrow();
   });
 
   it('never throws even when the logger lacks methods', () => {
@@ -54,7 +54,7 @@ describe('VSCodeTelemetryProvider.sendEvent', () => {
       throw new Error('boom');
     });
     const provider = new VSCodeTelemetryProvider({ logger: bareLogger });
-    expect(() => provider.sendEvent('preview.invoked')).not.toThrow();
+    expect(() => provider.sendEvent('preview.requested')).not.toThrow();
   });
 });
 

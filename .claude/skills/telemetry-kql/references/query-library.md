@@ -31,13 +31,13 @@ To watch the trend over time instead of a single number, add `bin(timestamp, 1d)
 
 ## 2. Most-Previewed Metadata Types (the pluginId dimension)
 
-Event: `preview.invoked`, property `pluginId`. Technique: group a low-cardinality string dimension into a ranked barchart. `pluginId` is the fixed catalog ID (never anything derived from the filename or path), so the values are exactly the plugin catalog: `salesforce.apexclass`, `salesforce.customApplication`, `salesforce.permissionset`, `salesforce.agent`, `salesforce.customobject`, `salesforce.flow`, `salesforce.flexipage`, and `salesforce.home` (the no-file fallback target).
+Event: `preview.requested`, property `pluginId`. Technique: group a low-cardinality string dimension into a ranked barchart. `pluginId` is the fixed catalog ID (never anything derived from the filename or path), so the values are exactly the plugin catalog: `salesforce.apexclass`, `salesforce.customApplication`, `salesforce.permissionset`, `salesforce.agent`, `salesforce.customobject`, `salesforce.flow`, `salesforce.flexipage`, and `salesforce.home` (the no-file fallback target).
 
 ```kql
 // Which metadata types get previewed most?
 customEvents
 | where customDimensions['common.extname'] == 'salesforcedx-vscode-metadata-preview'
-| where customDimensions['commandName'] == "preview.invoked"
+| where customDimensions['commandName'] == "preview.requested"
 | where timestamp > ago(30d)
 | extend pluginId = tostring(customDimensions['pluginId'])
 | where isnotempty(pluginId)
@@ -46,7 +46,7 @@ customEvents
 | render barchart with (title="Most-Previewed Metadata Types")
 ```
 
-`pluginId` is omitted on `preview.invoked` when the file type is unsupported, so `isnotempty(pluginId)` drops those runs. A high `salesforce.home` share means users are previewing with no file resolved (the org-home fallback). Swap the event for `preview.completed` if you want to rank by completed runs rather than invocations.
+`pluginId` is omitted on `preview.requested` when the file type is unsupported, so `isnotempty(pluginId)` drops those runs. A high `salesforce.home` share means users are previewing with no file resolved (the org-home fallback). Swap the event for `preview.completed` if you want to rank by completed runs rather than invocations.
 
 ---
 
@@ -129,9 +129,9 @@ The event also carries an `errorTextLength` measurement (a character COUNT of th
 
 ---
 
-## 6. Invoked to Completed Funnel (where runs drop off)
+## 6. Requested to Completed Funnel (where runs drop off)
 
-Cross-event: `preview.invoked` (start), `preview.completed` (outcome by `status`), `preview.concurrentRefused` (a second preview refused while one was running), and `preview.panelClosedByUser` (the user closed the panel mid-run). Technique: a `let`-bound scoped table, then a single-row pivot built from `countif()` across events selected with an `in (...)` `commandName` match.
+Cross-event: `preview.requested` (start), `preview.completed` (outcome by `status`), `preview.concurrentRefused` (a second preview refused while one was running), and `preview.panelClosedByUser` (the user closed the panel mid-run). Technique: a `let`-bound scoped table, then a single-row pivot built from `countif()` across events selected with an `in (...)` `commandName` match.
 
 ```kql
 // Funnel: invocations, outcomes, and the two abandonment signals.
@@ -141,14 +141,14 @@ let scope =
     | where timestamp > ago(30d);
 scope
 | where customDimensions['commandName'] in (
-    "preview.invoked",
+    "preview.requested",
     "preview.completed",
     "preview.concurrentRefused",
     "preview.panelClosedByUser")
 | extend event  = tostring(customDimensions['commandName']),
          status = tostring(customDimensions['status'])
 | summarize
-    Invoked           = countif(event == "preview.invoked"),
+    Requested         = countif(event == "preview.requested"),
     CompletedOk       = countif(event == "preview.completed" and status == "ok"),
     CompletedNoPlugin = countif(event == "preview.completed" and status == "no-plugin"),
     CompletedFailed   = countif(event == "preview.completed" and status == "failed"),
@@ -176,7 +176,7 @@ customEvents
 | order by AvgMs desc
 ```
 
-`step` is one of `getOrCreateOrg`, `deployMetadata`, `assignPermissions`. A SKIPPED step emits nothing (so a reused org means no `getOrCreateOrg` row), and no step past a failure is emitted. To see only failed steps, add `| extend status = tostring(customDimensions['status']) | where status == "failed"`; to isolate the deploy's own start-to-end time, filter `step == "deployMetadata"`.
+`step` is one of `getOrCreateOrg`, `deployMetadata`, `assignPermissions`. The `getOrCreateOrg` step runs on every fresh preview and carries a `reused` flag (`tostring(customDimensions['reused'])`: `"true"` reused a warm org, `"false"` created a fresh one) so create-vs-reuse is read from that row, not inferred from the step's absence. A SKIPPED step emits nothing (a warm org whose metadata is already deployed skips `deployMetadata` / `assignPermissions`), and no step past a failure is emitted. To see only failed steps, add `| extend status = tostring(customDimensions['status']) | where status == "failed"`; to isolate the deploy's own start-to-end time, filter `step == "deployMetadata"`; to split org setup by create-vs-reuse, add `| extend reused = tostring(customDimensions['reused'])` and group `by step, reused`.
 
 ---
 
@@ -222,13 +222,13 @@ The event only fires when at least one org was actually torn down (`orgCount >= 
 
 ## 10. Invocation by Source and Trigger (who previews, and from where)
 
-Event: `preview.invoked`, properties `source` and `trigger`. Technique: group two fixed low-cardinality enums together into a ranked breakdown. This separates this extension's own UI usage from programmatic callers (e.g. Agentforce Vibes).
+Event: `preview.requested`, properties `source` and `trigger`. Technique: group two fixed low-cardinality enums together into a ranked breakdown. This separates this extension's own UI usage from programmatic callers (e.g. Agentforce Vibes).
 
 ```kql
 // Who starts previews, and from which surface?
 customEvents
 | where customDimensions['common.extname'] == 'salesforcedx-vscode-metadata-preview'
-| where customDimensions['commandName'] == "preview.invoked"
+| where customDimensions['commandName'] == "preview.requested"
 | where timestamp > ago(30d)
 | extend source = tostring(customDimensions['source']),
          trigger = tostring(customDimensions['trigger'])
@@ -236,7 +236,7 @@ customEvents
 | order by Invocations desc
 ```
 
-`source` is one of `vscode-ui`, `agentforce-vibes`, `unknown`; `trigger` is one of `editor-button`, `command-palette`, `agent-tool`, `create-org-button`, `validate-file`, `unknown`. Both are allowlist-gated at the source, an off-list or missing value buckets to `unknown` (a foreign caller cannot inject free text). A native VS Code invocation is inferred (`vscode-ui` + `editor-button` with a URI, else `vscode-ui` + `command-palette`); the `agentforce-vibes` source and the `agent-tool` / `create-org-button` / `validate-file` triggers only appear once a programmatic caller passes a descriptor. `source` and `trigger` are also on `preview.completed`, so swap the event to break outcomes down by surface.
+`source` is one of `vscode-ui`, `agentforce-vibes`, `unknown`; `trigger` is one of `editor-button`, `command-palette`, `agent-tool`, `preview-org-button`, `validate-in-preview`, `unknown`. Both are allowlist-gated at the source, an off-list or missing value buckets to `unknown` (a foreign caller cannot inject free text). A native VS Code invocation is inferred (`vscode-ui` + `editor-button` with a URI, else `vscode-ui` + `command-palette`); the `agentforce-vibes` source and the `agent-tool` / `preview-org-button` / `validate-in-preview` triggers only appear once a programmatic caller passes a descriptor. `source` and `trigger` are also on `preview.completed`, so swap the event to break outcomes down by surface.
 
 ---
 

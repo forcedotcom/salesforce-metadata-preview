@@ -346,6 +346,70 @@ describe('PreviewOrchestrator', () => {
       }
     });
 
+    it.each([
+      [true, 'true'],
+      [false, 'false']
+    ])('stamps reused:"%s" on the getOrCreateOrg step from result.data.isReuse=%s', async (isReuse, expected) => {
+      const { telemetry, events } = createRecordingTelemetry();
+      const orchestrator = new PreviewOrchestrator(
+        { storage: createStorage() } as unknown as OrgManager,
+        createProjectFiles(),
+        createUiService(),
+        logger,
+        telemetry
+      );
+      const registry = orchestrator.getStepRegistry();
+      registry.clear();
+
+      const orgStep = createStep(StepName.GetOrCreateOrg);
+      orgStep.executeMock.mockImplementation(async context => {
+        context.connection = {} as Connection;
+        context.record = { orgId: 'x' } as PreviewOrgRecord;
+        return { success: true, data: { isReuse } };
+      });
+      // A non-org step carrying isReuse must NOT be stamped — the flag is org-only.
+      const other = createStep(StepName.DeployMetadata);
+      other.executeMock.mockResolvedValue({ success: true, data: { isReuse } });
+      registry.register(orgStep);
+      registry.register(other);
+
+      await orchestrator.setupPreviewOrg();
+
+      const stepEvents = events.filter(e => e.name === CoreTelemetryEvent.SetupStep);
+      expect(stepEvents[0].properties).toEqual({
+        step: StepName.GetOrCreateOrg,
+        status: 'success',
+        reused: expected
+      });
+      expect(stepEvents[1].properties).toEqual({ step: StepName.DeployMetadata, status: 'success' });
+    });
+
+    it('omits reused when the getOrCreateOrg step reports no isReuse', async () => {
+      const { telemetry, events } = createRecordingTelemetry();
+      const orchestrator = new PreviewOrchestrator(
+        { storage: createStorage() } as unknown as OrgManager,
+        createProjectFiles(),
+        createUiService(),
+        logger,
+        telemetry
+      );
+      const registry = orchestrator.getStepRegistry();
+      registry.clear();
+
+      const orgStep = createStep(StepName.GetOrCreateOrg);
+      orgStep.executeMock.mockImplementation(async context => {
+        context.connection = {} as Connection;
+        context.record = { orgId: 'x' } as PreviewOrgRecord;
+        return { success: true };
+      });
+      registry.register(orgStep);
+
+      await orchestrator.setupPreviewOrg();
+
+      const stepEvents = events.filter(e => e.name === CoreTelemetryEvent.SetupStep);
+      expect(stepEvents[0].properties).toEqual({ step: StepName.GetOrCreateOrg, status: 'success' });
+    });
+
     it('marks a failed step status:"failed" (derived from result.success, not a throw) and emits none past it', async () => {
       const { telemetry, events } = createRecordingTelemetry();
       const orchestrator = new PreviewOrchestrator(

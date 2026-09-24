@@ -139,7 +139,7 @@ describe('coerceErrorMessage', () => {
 
 describe('TelemetryEvent catalog', () => {
   it('uses stable, dotted, non-PII event names', () => {
-    expect(TelemetryEvent.Invoked).toBe('preview.invoked');
+    expect(TelemetryEvent.Requested).toBe('preview.requested');
     expect(TelemetryEvent.Completed).toBe('preview.completed');
     expect(TelemetryEvent.PipelineError).toBe('preview.pipelineError');
     for (const name of Object.values(TelemetryEvent)) {

@@ -53,10 +53,15 @@ export class GetOrCreateOrgStep extends BaseSetupStep {
     log.info('Getting or creating preview org');
 
     // Seed the dynamic stage plan the moment create-vs-reuse is decided (so the
-    // org stage — including the "Reusing..." label on a warm org — fires).
-    const handle = await this.orgManager.getOrCreatePreviewOrg(resolution =>
-      context.stagePlanner?.onOrgResolved(resolution)
-    );
+    // org stage — including the "Reusing..." label on a warm org — fires). Also
+    // capture that decision so the orchestrator can stamp it on this step's
+    // telemetry: reusing a warm org is near-instant, creating a fresh one is the
+    // slow 1-2 min path, so the split is a key performance signal.
+    let isReuse: boolean | undefined;
+    const handle = await this.orgManager.getOrCreatePreviewOrg(resolution => {
+      isReuse = resolution.isReuse;
+      context.stagePlanner?.onOrgResolved(resolution);
+    });
 
     if (!handle) {
       // Log and return the failure result carrying the human-usable message; the
@@ -73,7 +78,7 @@ export class GetOrCreateOrgStep extends BaseSetupStep {
 
     log.info('Successfully obtained preview org', { username: handle.record.username });
 
-    return this.createSuccessResult('Preview org ready', { record: handle.record });
+    return this.createSuccessResult('Preview org ready', { record: handle.record, isReuse });
   }
 
   /**

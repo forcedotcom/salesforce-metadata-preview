@@ -1,7 +1,7 @@
 import { Connection } from '@salesforce/core';
 import { ILogger } from '../../sdk/logger';
 import { IUIService } from '../../sdk/uiService';
-import { ITelemetry, NoOpTelemetry } from '../../sdk/telemetry';
+import { ITelemetry, NoOpTelemetry, TelemetryProperties } from '../../sdk/telemetry';
 import { CoreTelemetryEvent, bucketComponentScale } from '../../sdk/telemetryEvents';
 import { PreviewOrgRecord } from '../../sdk/previewStorage';
 import { IProjectFiles } from '../../sdk/projectFiles';
@@ -187,11 +187,17 @@ export class PreviewOrchestrator {
       // never file names, paths, or content. `status` is derived from
       // `result.success` (NOT from a thrown error): steps catch-and-return their
       // failures, so a failed step would otherwise look successful.
-      this.telemetry.sendEvent(
-        CoreTelemetryEvent.SetupStep,
-        { step: step.name, status: result.success ? 'success' : 'failed' },
-        { durationMs: stepDurationMs }
-      );
+      const stepProperties: TelemetryProperties = {
+        step: step.name,
+        status: result.success ? 'success' : 'failed'
+      };
+      // Create-vs-reuse: the org step reports whether an existing warm org was
+      // reused (near-instant) or a fresh one was created (the slow provisioning
+      // path). A boolean string only — never an org id, url, or username.
+      if (step.name === StepName.GetOrCreateOrg && typeof result.data?.isReuse === 'boolean') {
+        stepProperties.reused = String(result.data.isReuse);
+      }
+      this.telemetry.sendEvent(CoreTelemetryEvent.SetupStep, stepProperties, { durationMs: stepDurationMs });
 
       // Deploy scale: a coarse, non-fingerprinting size bucket for the deploy's
       // total component count. Emitted whether the deploy succeeded or failed,

@@ -126,7 +126,7 @@ describe('extension telemetry emission', () => {
     expect(loadDependenciesMock).not.toHaveBeenCalled();
   });
 
-  it('emits invoked + completed(ok) with only non-PII fields', async () => {
+  it('emits requested + completed(ok) with only non-PII fields', async () => {
     previewMock.mockResolvedValue({
       status: 'ok',
       frontdoorUrl: 'https://x.my.salesforce.com/secur/frontdoor?sid=SIDTOKEN'
@@ -136,7 +136,7 @@ describe('extension telemetry emission', () => {
 
     await previewHandler()({ fsPath: '/Users/secret person/proj/Secret.flexipage-meta.xml' });
 
-    expect(sendEventMock).toHaveBeenCalledWith('preview.invoked', {
+    expect(sendEventMock).toHaveBeenCalledWith('preview.requested', {
       hasUri: 'true',
       hasFile: 'true',
       // A native URI invocation (the editor-title button) infers vscode-ui/editor-button.
@@ -289,7 +289,7 @@ describe('extension telemetry emission', () => {
   });
 
   describe('invocation source/trigger attribution', () => {
-    it('stamps source/trigger from a programmatic (allowlisted) descriptor onto invoked + completed', async () => {
+    it('stamps source/trigger from a programmatic (allowlisted) descriptor onto requested + completed', async () => {
       previewMock.mockResolvedValue({ status: 'ok', frontdoorUrl: 'https://x/secur/frontdoor?sid=SIDTOKEN' });
       activate(createContext());
       await flush();
@@ -299,7 +299,7 @@ describe('extension telemetry emission', () => {
         { source: 'agentforce-vibes', trigger: 'agent-tool' }
       );
 
-      expect(sendEventMock).toHaveBeenCalledWith('preview.invoked', {
+      expect(sendEventMock).toHaveBeenCalledWith('preview.requested', {
         hasUri: 'true',
         hasFile: 'true',
         source: 'agentforce-vibes',
@@ -323,7 +323,7 @@ describe('extension telemetry emission', () => {
       } as any);
 
       expect(sendEventMock).toHaveBeenCalledWith(
-        'preview.invoked',
+        'preview.requested',
         expect.objectContaining({ source: 'unknown', trigger: 'unknown' })
       );
     });
@@ -338,7 +338,7 @@ describe('extension telemetry emission', () => {
       await previewHandler()({ fsPath: '/x/A.flexipage-meta.xml' }, { source: 'agentforce-vibes' } as any);
 
       expect(sendEventMock).toHaveBeenCalledWith(
-        'preview.invoked',
+        'preview.requested',
         expect.objectContaining({ source: 'agentforce-vibes', trigger: 'unknown' })
       );
     });
@@ -354,7 +354,7 @@ describe('extension telemetry emission', () => {
       await previewHandler()();
 
       expect(sendEventMock).toHaveBeenCalledWith(
-        'preview.invoked',
+        'preview.requested',
         expect.objectContaining({ hasUri: 'false', hasFile: 'true', source: 'vscode-ui', trigger: 'command-palette' })
       );
     });

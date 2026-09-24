@@ -89,6 +89,26 @@ describe('GetOrCreateOrgStep', () => {
     expect(orgManager.getOrCreatePreviewOrg).toHaveBeenCalled();
   });
 
+  it('captures the create-vs-reuse decision from onResolved into result.data.isReuse', async () => {
+    const connection = {} as Connection;
+    const record = { orgId: 'orgX', username: 'u', recordId: 'r', instanceUrl: 'i' } as PreviewOrgRecord;
+    const orgManager = {
+      getOrCreatePreviewOrg: jest.fn(
+        async (onResolved?: (r: { isReuse: boolean; record?: PreviewOrgRecord }) => void) => {
+          onResolved?.({ isReuse: true, record });
+          return { connection, record };
+        }
+      )
+    } as unknown as OrgManager;
+    const step = new GetOrCreateOrgStep(orgManager);
+    const context = createContext();
+
+    const result = await step.execute(context);
+
+    expect(result.success).toBe(true);
+    expect(result.data?.isReuse).toBe(true);
+  });
+
   it('returns a failure result carrying the real message WITHOUT toasting or leaking a sentinel when no org selected', async () => {
     const orgManager = {
       getOrCreatePreviewOrg: jest.fn(async () => undefined)
