@@ -195,6 +195,29 @@ export class PreviewLoadingPanel {
   }
 
   /**
+   * Swap the panel back to the loading layout for a retry. Clears the error view
+   * and its callbacks plus any stage carried over from the failed run, flips
+   * `mode` back to `loading`, and re-renders (fresh nonce + readiness reset,
+   * exactly like {@link showError}). The reloaded loading script re-announces
+   * `ready`; the re-run pipeline's {@link updateStage} calls then drive the
+   * stepper. The host calls this from its retry handler BEFORE re-running the
+   * preview so the user sees the stepper again immediately instead of the error
+   * screen sitting frozen while the retry runs (the error document's listener
+   * ignores stage posts, so without this swap the retry is invisible on screen).
+   */
+  showLoading(): void {
+    this.mode = 'loading';
+    this.errorView = undefined;
+    this.onRetry = undefined;
+    this.onFixWithVibes = undefined;
+    // Drop the failed run's last stage so the `ready` handshake can't replay a
+    // stale "Stage N of M" before the re-run reports its own first stage.
+    this.currentStage = undefined;
+    this.pendingStages = [];
+    this.render();
+  }
+
+  /**
    * Mark the webview ready. In loading mode, flush any stages buffered before the
    * listener was live (in arrival order), else replay the current stage so a
    * theme re-render mid-pipeline isn't blank. In error mode, (re)post the current

@@ -617,4 +617,109 @@ describe('PreviewLoadingPanel', () => {
       });
     });
   });
+
+  describe('showLoading (retry: error → loading swap)', () => {
+    const errView: ErrorView = {
+      title: 'Server Time-out! Failed to load Preview Org.',
+      message: 'Preview is temporarily unavailable',
+      showRetry: true
+    };
+
+    it('swaps the error layout back to the loading stepper with a fresh nonce (stepper + spinner return, error scaffold gone)', () => {
+      const panelMock = createPanelMock();
+      (vscode.window.createWebviewPanel as jest.Mock).mockReturnValue(panelMock);
+
+      const panel = PreviewLoadingPanel.create(createContext());
+      panel.showError(errView, jest.fn());
+      const errorNonce = (panelMock.webview.html as string).match(/script-src 'nonce-([^']+)'/)?.[1];
+
+      panel.showLoading();
+      const html = panelMock.webview.html as string;
+
+      // Back to the loading document: title, stepper scaffold, and ambient spinner.
+      expect(html).toContain('Your preview org is on its way');
+      expect(html).toContain('id="stepper"');
+      expect(html).toContain('class="spinner" aria-hidden="true"');
+      // The error scaffold is gone.
+      expect(html).not.toContain('id="error-title"');
+      // A fresh nonce was minted for the re-render (readiness reset like showError).
+      const loadingNonce = html.match(/script-src 'nonce-([^']+)'/)?.[1];
+      expect(loadingNonce).toBeTruthy();
+      expect(loadingNonce).not.toBe(errorNonce);
+    });
+
+    it('drives the stepper again after the swap: updateStage posts a stage once the reloaded script is ready', () => {
+      const panelMock = createPanelMock();
+      (vscode.window.createWebviewPanel as jest.Mock).mockReturnValue(panelMock);
+
+      const panel = PreviewLoadingPanel.create(createContext());
+      panel.showError(errView, jest.fn());
+      panel.showLoading();
+      (panelMock.webview.postMessage as jest.Mock).mockClear();
+
+      // The reloaded loading script announces itself; the re-run's first stage posts.
+      panelMock.fireReady();
+      panel.updateStage(1, 3, 'Creating a new preview org');
+
+      expect(panelMock.webview.postMessage).toHaveBeenCalledWith({
+        type: 'stage',
+        index: 1,
+        total: 3,
+        label: 'Creating a new preview org'
+      });
+    });
+
+    it('drops the failed run last stage so the ready handshake does not replay a stale "Stage N of M"', () => {
+      const panelMock = createPanelMock();
+      (vscode.window.createWebviewPanel as jest.Mock).mockReturnValue(panelMock);
+
+      const panel = PreviewLoadingPanel.create(createContext());
+      panelMock.fireReady();
+      // A stage from the run that then failed, recorded as the current stage.
+      panel.updateStage(2, 4, 'Deploying metadata to the preview org');
+      panel.showError(errView, jest.fn());
+      panel.showLoading();
+      (panelMock.webview.postMessage as jest.Mock).mockClear();
+
+      // The reloaded loading script announces ready, but the stale stage was
+      // cleared, so nothing replays until the re-run reports its own first stage.
+      panelMock.fireReady();
+      expect(panelMock.webview.postMessage).not.toHaveBeenCalled();
+    });
+
+    it('drops a BUFFERED pre-ready stage (pendingStages), not just currentStage, so retry does not replay it', () => {
+      const panelMock = createPanelMock();
+      (vscode.window.createWebviewPanel as jest.Mock).mockReturnValue(panelMock);
+
+      const panel = PreviewLoadingPanel.create(createContext());
+      // Report a stage BEFORE the webview announces ready: it buffers into
+      // pendingStages (the warm-reuse race) and never sets currentStage.
+      panel.updateStage(1, 4, 'Creating a new preview org');
+      // The run fails before that loading doc ever readied; showError does not
+      // clear the buffered stage, and the error doc's ready handshake never
+      // flushes it (it posts the error and returns).
+      panel.showError(errView, jest.fn());
+      panel.showLoading();
+      (panelMock.webview.postMessage as jest.Mock).mockClear();
+
+      // The reloaded loading doc readies. Without showLoading's pendingStages
+      // clear, this handshake would flush the stale buffered "Stage 1 of 4" from
+      // the failed run before the re-run reports its own first stage.
+      panelMock.fireReady();
+      expect(panelMock.webview.postMessage).not.toHaveBeenCalled();
+    });
+
+    it('clears the error callbacks: a {type:"retry"} message after the swap is a no-op (mode is loading again)', () => {
+      const panelMock = createPanelMock();
+      (vscode.window.createWebviewPanel as jest.Mock).mockReturnValue(panelMock);
+
+      const onRetry = jest.fn();
+      const panel = PreviewLoadingPanel.create(createContext());
+      panel.showError(errView, onRetry);
+      panel.showLoading();
+
+      panelMock.fireMessage({ type: 'retry' });
+      expect(onRetry).not.toHaveBeenCalled();
+    });
+  });
 });

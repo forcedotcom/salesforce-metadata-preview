@@ -398,6 +398,13 @@ export function activate(context: vscode.ExtensionContext): void {
             }
             isExecuting = true;
             telemetry?.sendEvent(TelemetryEvent.RetryInvoked, pluginId ? { pluginId } : undefined);
+            // Swap the panel out of the error state and back to the loading
+            // stepper BEFORE the (awaited) re-run begins. Otherwise the error
+            // screen stays frozen for the whole retry: the error document's
+            // listener ignores the pipeline's stage posts, so the user sees no
+            // change even though work is happening. showLoading re-renders the
+            // loading document, whose stage listener then drives the stepper.
+            panel.showLoading();
             void (async () => {
               const startedAt = Date.now();
               try {
