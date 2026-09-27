@@ -42,6 +42,29 @@ describe('sanitizeMessage (no-PII guard)', () => {
     expect(sanitizeMessage('see ~/notes/todo.txt please')).toBe('see [path] please');
   });
 
+  it('scrubs the leading segment of a leading-RELATIVE path (no leading separator)', () => {
+    // The leading segment of a relative path used to leak: the pattern started at
+    // the first separator, so `ClientAcme/features/Secret.cls` became
+    // `ClientAcme[path]`. It must now be scrubbed whole.
+    const out = sanitizeMessage('deploy failed in ClientAcme/features/Secret.cls today');
+    expect(out).not.toMatch(/ClientAcme|features|Secret\.cls/);
+    expect(out).toContain('[path]');
+    expect(out).toContain('deploy failed in');
+    expect(out).toContain('today');
+  });
+
+  it('bounds a pathological input so the scrub cannot hang (ReDoS regression)', () => {
+    // A long run of dotted tokens with no valid extension is the catastrophic-
+    // backtracking case for the bare-filename pattern. The input pre-cap keeps the
+    // whole chain fast regardless of input size; without it this hangs the host.
+    const pathological = 'a.'.repeat(100000); // 200k chars
+    const start = Date.now();
+    const out = sanitizeMessage(pathological);
+    const elapsedMs = Date.now() - start;
+    expect(elapsedMs).toBeLessThan(1000);
+    expect(out.length).toBeLessThanOrEqual(500);
+  });
+
   it('scrubs interior directory names with spaces on a non-home path (GENERIC_PATH leak regression)', () => {
     const out = sanitizeMessage("ENOENT: open '/Volumes/Backups/Jane Smith/proj/x.cls'");
     expect(out).not.toMatch(/Jane|Smith|x\.cls/);

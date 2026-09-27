@@ -17,6 +17,16 @@
 /** Max length of a sanitized message; App Insights truncates anyway. */
 const MAX_MESSAGE_LENGTH = 500;
 
+// Upper bound on the RAW input the regex chain is allowed to see. Several
+// patterns (notably METADATA_FILE) can backtrack super-linearly, so running the
+// chain on an unbounded string lets a pathological error message (e.g. thousands
+// of dotted tokens) pin the extension host's event loop. Bounding the input up
+// front makes the whole scrub cost bounded regardless of input size. A generous
+// multiple of the output cap: replacements only ever SHRINK text and the final
+// output is capped to MAX_MESSAGE_LENGTH anyway, so this changes nothing for any
+// realistic message while closing the ReDoS vector.
+const MAX_SANITIZE_INPUT_LENGTH = MAX_MESSAGE_LENGTH * 4;
+
 // Order matters: emails and URLs first (they embed `@`, `.`, `/`), then
 // space-bearing home paths, then generic paths, then bare Salesforce IDs.
 const EMAIL = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
@@ -27,16 +37,20 @@ const URL =
 // the sentence. Covers POSIX (`/Users/…`, `/home/…`) and Windows
 // (`C:\Users\…`).
 const HOME_PATH = /(?:[A-Za-z]:)?[\\/](?:Users|home)[\\/][^/\\\n]+/gi;
-// Generic absolute / home-tilde paths, tolerating spaces in INTERIOR segments.
-// A drive or `~`, then a separator, then zero or more space-bearing interior
+// Generic absolute / home-tilde / RELATIVE paths, tolerating spaces in INTERIOR
+// segments. An optional leading segment `[^\s/\\]+` (which also covers a `C:`
+// drive or a `~`) then a separator, then zero or more space-bearing interior
 // segments (each `[^/\\\n]*` bounded by a following separator, so a segment
 // like `Client Work` or `Jane Smith` is consumed whole), then a terminal
-// segment `[^\s/\\][^\s]*` that stops at the first space. Stopping the TERMINAL
-// segment at whitespace is deliberate: it preserves trailing prose after a path
-// (`/var/tmp/output.log entry` keeps `entry`), the one case that is genuinely
-// ambiguous with a spaced filename. Interior directory names — the common PII
-// vector (usernames, client folders) — no longer leak.
-const GENERIC_PATH = /(?:[A-Za-z]:|~)?[\\/](?:[^/\\\n]*[\\/])*[^\s/\\][^\s]*/g;
+// segment `[^\s/\\][^\s]*` that stops at the first space. The optional leading
+// segment is what scrubs a leading-RELATIVE path (`ClientAcme/features/Secret.cls`):
+// without it the pattern started at the first separator and leaked the first
+// segment (`ClientAcme`). Stopping the TERMINAL segment at whitespace is
+// deliberate: it preserves trailing prose after a path (`/var/tmp/output.log
+// entry` keeps `entry`), the one case that is genuinely ambiguous with a spaced
+// filename. Interior directory names — the common PII vector (usernames, client
+// folders) — no longer leak.
+const GENERIC_PATH = /(?:[^\s/\\]+)?[\\/](?:[^/\\\n]*[\\/])*[^\s/\\][^\s]*/g;
 // Bare metadata filenames cited without a path (a full path is scrubbed above):
 // e.g. `MyFlow.flow-meta.xml`, `Foo.cls`. Over-scrub of a prose `word.ext` is
 // acceptable — we never risk leaking a real filename.
@@ -74,18 +88,23 @@ export function sanitizeMessage(message: string): string {
   if (!message) {
     return '';
   }
-  return message
-    .replace(EMAIL, '[email]')
-    .replace(URL, '[url]')
-    .replace(HOME_PATH, '[path]')
-    .replace(GENERIC_PATH, '[path]')
-    .replace(METADATA_FILE, '[file]')
-    .replace(API_NAME, '[name]')
-    .replace(SF_ID_18, '[id]')
-    .replace(SF_ID_15, '[id]')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .slice(0, MAX_MESSAGE_LENGTH);
+  return (
+    message
+      // Bound the input BEFORE the regex chain (see MAX_SANITIZE_INPUT_LENGTH) so a
+      // pathological message can't trigger super-linear backtracking and hang the host.
+      .slice(0, MAX_SANITIZE_INPUT_LENGTH)
+      .replace(EMAIL, '[email]')
+      .replace(URL, '[url]')
+      .replace(HOME_PATH, '[path]')
+      .replace(GENERIC_PATH, '[path]')
+      .replace(METADATA_FILE, '[file]')
+      .replace(API_NAME, '[name]')
+      .replace(SF_ID_18, '[id]')
+      .replace(SF_ID_15, '[id]')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, MAX_MESSAGE_LENGTH)
+  );
 }
 
 /**

@@ -1,6 +1,7 @@
 import * as vscode from 'vscode';
 import { activate, deactivate } from '../../src/extension';
 import { getPackageDirectories } from '../../src/adapters/vscodeProjectFiles';
+import { FIX_WITH_VIBES_SETTING } from '../../src/constants/constants';
 
 // --- Engine + core mock (adds getAllPlugins for the activation snapshot) ---
 const previewMock = jest.fn();
@@ -126,6 +127,47 @@ describe('extension telemetry emission', () => {
     expect(loadDependenciesMock).not.toHaveBeenCalled();
   });
 
+  it('emits settings.changed with only the key + stringified new value when the gating setting toggles', async () => {
+    // Capture the config-change handler the bootstrap registers.
+    let configHandler: ((event: { affectsConfiguration: (section: string) => boolean }) => void) | undefined;
+    (vscode.workspace.onDidChangeConfiguration as jest.Mock).mockImplementation(
+      (cb: (event: { affectsConfiguration: (section: string) => boolean }) => void) => {
+        configHandler = cb;
+        return { dispose: jest.fn() };
+      }
+    );
+    // The setting now reads back as enabled, so the reported newValue is 'true'.
+    (vscode.workspace.getConfiguration as jest.Mock).mockReturnValue({ get: jest.fn(() => true) });
+    activate(createContext());
+    await flush();
+
+    expect(typeof configHandler).toBe('function');
+    // A change that affects our gating setting fires the emission.
+    configHandler?.({ affectsConfiguration: () => true });
+
+    expect(sendEventMock).toHaveBeenCalledWith('settings.changed', {
+      settingKey: FIX_WITH_VIBES_SETTING,
+      newValue: 'true'
+    });
+  });
+
+  it('does NOT emit settings.changed for a config change that does not affect the gating setting', async () => {
+    let configHandler: ((event: { affectsConfiguration: (section: string) => boolean }) => void) | undefined;
+    (vscode.workspace.onDidChangeConfiguration as jest.Mock).mockImplementation(
+      (cb: (event: { affectsConfiguration: (section: string) => boolean }) => void) => {
+        configHandler = cb;
+        return { dispose: jest.fn() };
+      }
+    );
+    activate(createContext());
+    await flush();
+
+    // An unrelated setting changed → affectsConfiguration is false → no emission.
+    configHandler?.({ affectsConfiguration: () => false });
+
+    expect(sendEventMock).not.toHaveBeenCalledWith('settings.changed', expect.anything());
+  });
+
   it('emits requested + completed(ok) with only non-PII fields', async () => {
     previewMock.mockResolvedValue({
       status: 'ok',
@@ -185,6 +227,29 @@ describe('extension telemetry emission', () => {
         retryable: 'false',
         fixable: 'true'
       },
+      expect.objectContaining({ durationMs: expect.any(Number) })
+    );
+  });
+
+  it('buckets a non-UPPER_SNAKE errorCode to OTHER so a contract violation never emits free-text', async () => {
+    previewMock.mockResolvedValue({
+      status: 'failed',
+      reason: 'boom',
+      code: 'DEPLOY_FAILED',
+      // A server StatusCode is UPPER_SNAKE by contract; anything else (here a
+      // free-text-with-a-path value) must bucket to OTHER, never pass through.
+      errorCode: 'weird value with /Users/me/Secret.cls',
+      retryable: false,
+      fixable: false
+    });
+    activate(createContext());
+    await flush();
+
+    await previewHandler()({ fsPath: '/x/A.flexipage-meta.xml' });
+
+    expect(sendEventMock).toHaveBeenCalledWith(
+      'preview.completed',
+      expect.objectContaining({ status: 'failed', code: 'DEPLOY_FAILED', errorCode: 'OTHER' }),
       expect.objectContaining({ durationMs: expect.any(Number) })
     );
   });
@@ -266,6 +331,31 @@ describe('extension telemetry emission', () => {
     );
   });
 
+  it('emits fixWithVibesInvoked with available=false when the AFV hand-off rejects', async () => {
+    (vscode.workspace.getConfiguration as jest.Mock).mockReturnValue({ get: jest.fn(() => true) });
+    previewMock.mockResolvedValue({ status: 'failed', reason: 'boom', code: 'X', retryable: false, fixable: true });
+    // A missing / not-yet-ready AFV makes the command reject; the try/catch is the
+    // authoritative readiness check and reports available=false.
+    (vscode.commands.executeCommand as jest.Mock).mockImplementation(async (cmd: string) => {
+      if (cmd === 'agentforce.populateComposer') {
+        throw new Error('command agentforce.populateComposer not found');
+      }
+    });
+    activate(createContext());
+    await flush();
+
+    await previewHandler()({ fsPath: '/x/A.flexipage-meta.xml' });
+    const fixCb = panelShowError.mock.calls[0][2] as (text: string) => void;
+    fixCb('some error text');
+    await flush();
+
+    expect(sendEventMock).toHaveBeenCalledWith(
+      'preview.fixWithVibesInvoked',
+      { available: 'false' },
+      { errorTextLength: 'some error text'.length }
+    );
+  });
+
   it('records pipelineError (sanitized) and rethrows when the browser hand-off fails', async () => {
     previewMock.mockResolvedValue({ status: 'ok', frontdoorUrl: 'https://x/secur/frontdoor?sid=SIDTOKEN' });
     (vscode.commands.executeCommand as jest.Mock).mockImplementation(async (cmd: string) => {
@@ -283,6 +373,31 @@ describe('extension telemetry emission', () => {
     // completion here would inflate the success rate for a preview never reached.
     const completedCalls = sendEventMock.mock.calls.filter(call => call[0] === 'preview.completed');
     expect(completedCalls).toHaveLength(0);
+  });
+
+  it('records pipelineError with phase=retry when the retry hand-off rejects', async () => {
+    // First preview fails so the error panel + onRetry callback are wired.
+    previewMock.mockResolvedValueOnce({ status: 'failed', reason: 'boom', code: 'X', retryable: true, fixable: false });
+    activate(createContext());
+    await flush();
+
+    await previewHandler()({ fsPath: '/x/A.flexipage-meta.xml' });
+    const onRetry = panelShowError.mock.calls[0][1] as () => void;
+
+    // The retry succeeds through the pipeline, but the ok-branch browser hand-off
+    // rejects — the realistic throw the onRetry catch guards. It runs in a
+    // void-invoked IIFE, so the exception is recorded there (not the command path).
+    previewMock.mockResolvedValueOnce({ status: 'ok', frontdoorUrl: 'https://x/secur/frontdoor?sid=T' });
+    (vscode.commands.executeCommand as jest.Mock).mockImplementation(async (cmd: string) => {
+      if (cmd === 'simpleBrowser.show') {
+        throw new Error('handoff blew up');
+      }
+    });
+
+    onRetry();
+    await flush();
+
+    expect(sendExceptionMock).toHaveBeenCalledWith('preview.pipelineError', expect.any(Error), { phase: 'retry' });
   });
 
   it('deactivate disposes telemetry and resets the Core broker', async () => {
