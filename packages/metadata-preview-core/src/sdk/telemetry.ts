@@ -4,11 +4,12 @@
  * core owns the contract), while the concrete, publishing implementation lives
  * in the host (the VS Code extension's `VSCodeTelemetryProvider`).
  *
- * Core emits NOTHING today; this file only adds the seam so the host can wire
- * a provider through {@link PreviewContext.telemetry} and so per-stage spans
- * (org-provision / deploy / permset timing) can be added later as a
- * non-breaking follow-up. Non-VS-Code hosts (and disabled telemetry) get the
- * safe {@link NoOpTelemetry} default.
+ * The core pipeline emits low-cardinality events through this seam today: one
+ * `preview.setupStep` per executed setup step (name, status, durationMs) plus a
+ * `preview.deployScale` size bucket for the deploy (see {@link CoreTelemetryEvent}).
+ * Richer per-stage spans (finer org-provision / deploy / permset timing) can be
+ * layered on later as a non-breaking follow-up. Non-VS-Code hosts (and disabled
+ * telemetry) get the safe {@link NoOpTelemetry} default.
  *
  * Telemetry is for structured, LOW-CARDINALITY events and numeric
  * measurements. Implementations MUST be best-effort and MUST NOT throw.
@@ -36,9 +37,12 @@ export type TelemetryMeasurements = Record<string, number>;
  * ```
  */
 export interface ITelemetrySpan {
-  /** Set an attribute (coerced to string). May be called until {@link end}. */
+  /**
+   * Set an attribute (coerced to string). Calls AFTER {@link end} are silently
+   * dropped (the span has already emitted), so set attributes before ending.
+   */
   setAttribute(key: string, value: string | number | boolean): void;
-  /** Mark the span as errored and capture (sanitized) error details. */
+  /** Mark the span as errored and capture (sanitized) error details. Dropped after {@link end}. */
   recordError(error: unknown): void;
   /** End the span and emit it. Calling more than once is a no-op. */
   end(): void;
@@ -156,7 +160,10 @@ export class NoOpTelemetry implements ITelemetry {
   }
 
   createChild(_defaultProperties: TelemetryProperties): ITelemetry {
-    return this;
+    // Return a fresh instance (not `this`) so a future stateful field on
+    // NoOpTelemetry can't leak from a child back onto the parent — mirrors
+    // VSCodeTelemetryProvider.createChild.
+    return new NoOpTelemetry();
   }
 
   isTelemetryEnabled(): boolean {

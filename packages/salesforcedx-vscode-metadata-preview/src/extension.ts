@@ -62,8 +62,9 @@ const buildVSCodeContext = (
     ui,
     logger,
     projectId,
-    // Forward seam: core emits nothing today, but per-stage spans can be added
-    // later without a contract change.
+    // Telemetry seam: core emits per-step timing + deploy-scale events through
+    // this today; richer per-stage spans can be layered on later with no
+    // contract change.
     telemetry: telemetrySink
   };
 };
@@ -206,6 +207,8 @@ async function fixWithVibes(errorText: string): Promise<void> {
   telemetry?.sendEvent(
     TelemetryEvent.FixWithVibesInvoked,
     { available: String(available) },
+    // Raw error-text length, pre-truncation — the size of the failure payload,
+    // not the (possibly capped) string actually handed to AFV.
     { errorTextLength: errorText.length }
   );
 }
@@ -396,8 +399,11 @@ export function activate(context: vscode.ExtensionContext): void {
               const startedAt = Date.now();
               try {
                 const retryResult = await engine.preview({ filePath });
-                emitCompleted(retryResult, true, startedAt);
+                // Record completion AFTER the handoff (see the command path): a
+                // rejecting ok-branch handoff must not leave a successful
+                // completion for a preview the user never reached.
                 await handleResult(retryResult);
+                emitCompleted(retryResult, true, startedAt);
               } catch (error) {
                 telemetry?.sendException(TelemetryEvent.PipelineError, error, { phase: 'retry' });
                 // This retry runs in a void-invoked IIFE, so — unlike the command
@@ -422,8 +428,14 @@ export function activate(context: vscode.ExtensionContext): void {
 
           const startedAt = Date.now();
           const result = await engine.preview({ filePath });
-          emitCompleted(result, false, startedAt);
+          // Record the terminal outcome AFTER the browser handoff, not before:
+          // the ok-branch's `simpleBrowser.show` can reject, and emitting first
+          // would leave a `status:'ok'` completion for a preview the user never
+          // actually reached, inflating the success rate. On that reject
+          // `handleResult` throws to the catch below (which records the
+          // pipelineError) and no `completed` event is emitted for the run.
           await handleResult(result);
+          emitCompleted(result, false, startedAt);
           // Hand the first PreviewResult back to a programmatic caller (e.g. an
           // executeCommand<PreviewResult> consumer) alongside the UI side effects.
           // The returned promise carries the FIRST result only; a later onRetry
@@ -433,9 +445,10 @@ export function activate(context: vscode.ExtensionContext): void {
           return result;
         } catch (error) {
           // The realistic throw is the ok-branch Simple Browser hand-off
-          // rejecting after `emitCompleted` already recorded a successful run.
-          // Record it (sanitized) then rethrow so the command's rejection still
-          // reaches VS Code's dispatcher unchanged.
+          // rejecting. `emitCompleted` runs only AFTER a successful handoff, so no
+          // `status:'ok'` completion was recorded for this run; record the
+          // pipeline error (sanitized) then rethrow so the command's rejection
+          // still reaches VS Code's dispatcher unchanged.
           telemetry?.sendException(TelemetryEvent.PipelineError, error, { phase: 'command' });
           throw error;
         } finally {

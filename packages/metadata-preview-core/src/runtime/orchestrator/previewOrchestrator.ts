@@ -84,16 +84,27 @@ export class PreviewOrchestrator {
   }
 
   /**
-   * Read a deploy step's total component count from its result. On success the
-   * `DeployResult` rides on `data.deployResult`; on a deploy failure the raw
-   * `DeployResult` rides on `error` — read defensively from either. Returns
-   * `undefined` when no positive total is available (so nothing is emitted).
+   * Resolve the deploy's total component count for the deploy-scale bucket.
+   *
+   * Prefers the server's authoritative tally (`response.numberComponentsTotal`),
+   * which rides on `data.deployResult` on success and on the raw `error` on a
+   * deploy-responded failure. Falls back to the count the deploy step captured
+   * BEFORE the round-trip (`context.deployComponentCount`) so a no-response
+   * failure — timeout / transport / auth, which carries no DeployResult — still
+   * reports a bucket (the failures a size signal is most useful for). Returns
+   * `undefined` when neither yields a positive total (so nothing is emitted).
+   *
+   * The `deployResult` cast is a read-only structural probe for one optional
+   * numeric field, deliberately spanning both the success (`data.deployResult`)
+   * and failure (`error`) shapes; a non-deploy error (e.g. a `PreviewOrgError`)
+   * has no `.response` and simply reads as `undefined`.
    */
-  private readDeployComponentTotal(result: SetupStepResult): number | undefined {
+  private readDeployComponentTotal(result: SetupStepResult, context: SetupContext): number | undefined {
     const deployResult = (result.data?.deployResult ?? result.error) as
       | { response?: { numberComponentsTotal?: number } }
       | undefined;
-    const total = deployResult?.response?.numberComponentsTotal;
+    const serverTotal = deployResult?.response?.numberComponentsTotal;
+    const total = typeof serverTotal === 'number' && serverTotal > 0 ? serverTotal : context.deployComponentCount;
     return typeof total === 'number' && total > 0 ? total : undefined;
   }
 
@@ -197,16 +208,30 @@ export class PreviewOrchestrator {
       if (step.name === StepName.GetOrCreateOrg && typeof result.data?.isReuse === 'boolean') {
         stepProperties.reused = String(result.data.isReuse);
       }
-      this.telemetry.sendEvent(CoreTelemetryEvent.SetupStep, stepProperties, { durationMs: stepDurationMs });
 
-      // Deploy scale: a coarse, non-fingerprinting size bucket for the deploy's
-      // total component count. Emitted whether the deploy succeeded or failed,
-      // whenever a positive total is available.
-      if (step.name === StepName.DeployMetadata) {
-        const total = this.readDeployComponentTotal(result);
-        if (total !== undefined) {
-          this.telemetry.sendEvent(CoreTelemetryEvent.DeployScale, { scaleBucket: bucketComponentScale(total) });
+      // Emit best-effort: a host-supplied `ITelemetry` MUST NOT throw (documented
+      // contract), but wrap the emissions so even a misbehaving third-party host
+      // can never abort a preview between here and the failure return below.
+      try {
+        this.telemetry.sendEvent(CoreTelemetryEvent.SetupStep, stepProperties, { durationMs: stepDurationMs });
+
+        // Deploy scale: a coarse, non-fingerprinting size bucket for the deploy's
+        // total component count. Emitted whether the deploy succeeded or failed,
+        // and — via the count captured at deploy-start — even on a no-response
+        // failure that returns no DeployResult.
+        if (step.name === StepName.DeployMetadata) {
+          const total = this.readDeployComponentTotal(result, context);
+          const scaleBucket = total !== undefined ? bucketComponentScale(total) : undefined;
+          if (scaleBucket) {
+            this.telemetry.sendEvent(CoreTelemetryEvent.DeployScale, { scaleBucket });
+          }
         }
+      } catch (telemetryError) {
+        this.logger.debug(
+          `Telemetry emission failed (ignored, best-effort): ${
+            telemetryError instanceof Error ? telemetryError.message : String(telemetryError)
+          }`
+        );
       }
 
       if (!result.success) {

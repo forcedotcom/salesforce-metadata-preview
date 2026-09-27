@@ -31,12 +31,18 @@ export type CoreTelemetryEventName = (typeof CoreTelemetryEvent)[keyof typeof Co
 export type DeployScaleBucket = '1-10' | '11-50' | '51-200' | '201-500' | '500+';
 
 /**
- * Map a deploy's total component count to a coarse size bucket. Deliberately
- * lossy: we report the ORDER OF MAGNITUDE of a project's scale, never the exact
- * count, so the signal can't be joined with other dimensions to fingerprint a
- * specific project. Values `<= 0` never reach here (the caller drops them).
+ * Map a deploy's total component count to a coarse size bucket, or `undefined`
+ * when there is nothing meaningful to report. Deliberately lossy: we report the
+ * ORDER OF MAGNITUDE of a project's scale, never the exact count, so the signal
+ * can't be joined with other dimensions to fingerprint a specific project.
+ *
+ * Non-positive and non-finite inputs are guarded HERE (returning `undefined`)
+ * rather than trusting the caller: this is a public SDK export, so a future
+ * caller that skips the orchestrator's own guard still can't emit a misleading
+ * bucket for a `0`, `-5`, or `NaN` total.
  */
-export function bucketComponentScale(total: number): DeployScaleBucket {
+export function bucketComponentScale(total: number): DeployScaleBucket | undefined {
+  if (!Number.isFinite(total) || total <= 0) return undefined;
   if (total <= 10) return '1-10';
   if (total <= 50) return '11-50';
   if (total <= 200) return '51-200';

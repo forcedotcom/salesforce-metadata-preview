@@ -5,13 +5,19 @@ import { ILogger } from '../../../../sdk/logger';
 /**
  * Deploy a project's `{ fsPaths }` (from `IProjectFiles.getSourcePaths()`) to
  * the given preview-org connection. `username` is for logging only.
+ *
+ * `reportComponentCount`, when supplied, is invoked with the attempted component
+ * count the moment the ComponentSet is built — BEFORE the deploy round-trip — so
+ * a caller can record deploy scale even if the deploy later times out or the
+ * transport fails with no DeployResult to read the count from.
  */
 export const deployMetadata = async (
   connection: Connection,
   sourcePaths: { fsPaths: string[] },
   rootLogger: ILogger,
   timeout?: number,
-  username?: string
+  username?: string,
+  reportComponentCount?: (count: number) => void
 ) => {
   const logger = rootLogger.child('DeployMetadataService');
   // Log the human username, not `connection.getUsername()` — on a preview
@@ -20,6 +26,9 @@ export const deployMetadata = async (
   logger.debug(`Deploying metadata to org/username: ${username ?? '<preview-org>'}`);
 
   const componentSet = ComponentSet.fromSource(sourcePaths.fsPaths);
+  // Surface the attempted count now, before the round-trip, so deploy scale is
+  // known even on a no-response failure below (timeout / transport / auth).
+  reportComponentCount?.(componentSet.size);
   const deploy = await componentSet.deploy({
     usernameOrConnection: connection,
     apiOptions: {

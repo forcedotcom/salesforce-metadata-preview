@@ -101,7 +101,12 @@ export class DeployMetadataStep extends BaseSetupStep {
     const sourcePaths = await context.projectFiles.getSourcePaths();
 
     const deployResult = await context.uiService.withProgress('Deploying metadata to org...', async () =>
-      deployMetadata(context.connection!, sourcePaths, context.logger, timeout, context.record!.username)
+      deployMetadata(context.connection!, sourcePaths, context.logger, timeout, context.record!.username, count => {
+        // Stamp the attempted count on the context BEFORE the round-trip so the
+        // orchestrator can emit deploy scale even when this deploy fails with no
+        // DeployResult (timeout / transport / auth).
+        context.deployComponentCount = count;
+      })
     );
 
     const isSuccess = deployResult?.response?.success ?? false;

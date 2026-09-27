@@ -278,6 +278,11 @@ describe('extension telemetry emission', () => {
 
     await expect(previewHandler()({ fsPath: '/x/A.flexipage-meta.xml' })).rejects.toThrow('handoff blew up');
     expect(sendExceptionMock).toHaveBeenCalledWith('preview.pipelineError', expect.any(Error), { phase: 'command' });
+    // Completion is recorded only AFTER a successful handoff, so a rejecting
+    // `simpleBrowser.show` emits NO `preview.completed` — an `status:'ok'`
+    // completion here would inflate the success rate for a preview never reached.
+    const completedCalls = sendEventMock.mock.calls.filter(call => call[0] === 'preview.completed');
+    expect(completedCalls).toHaveLength(0);
   });
 
   it('deactivate disposes telemetry and resets the Core broker', async () => {

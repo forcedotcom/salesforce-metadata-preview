@@ -65,6 +65,15 @@ export interface SetupContext {
   stepConfigs?: StepConfigMap;
 
   /**
+   * Attempted deploy component count, stamped by the deploy step the moment its
+   * ComponentSet is built — BEFORE the server round-trip. Lets the orchestrator
+   * emit a deploy-scale bucket even for a no-response deploy failure (timeout /
+   * transport / auth), where no DeployResult (and thus no `numberComponentsTotal`)
+   * ever comes back. A plain count only; never a path, name, or identifier.
+   */
+  deployComponentCount?: number;
+
+  /**
    * Dynamic "Stage N of M" planner. Steps emit their progress stage through it
    * (deploy/perms when they execute); the org step seeds it once the record is
    * resolved. Optional so non-orchestrated callers don't need one.

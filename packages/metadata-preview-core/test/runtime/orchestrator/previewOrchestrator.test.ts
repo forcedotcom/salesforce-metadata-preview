@@ -526,6 +526,77 @@ describe('PreviewOrchestrator', () => {
       expect(scaleEvents[0].properties).toEqual({ scaleBucket: '1-10' });
     });
 
+    it('emits deployScale from the count captured on context when the deploy fails with NO DeployResult', async () => {
+      const { telemetry, events } = createRecordingTelemetry();
+      const orchestrator = new PreviewOrchestrator(
+        { storage: createStorage() } as unknown as OrgManager,
+        createProjectFiles(),
+        createUiService(),
+        logger,
+        telemetry
+      );
+      const registry = orchestrator.getStepRegistry();
+      registry.clear();
+
+      // A no-response failure (timeout / transport / auth): the deploy step
+      // captured the attempted count on the context before the round-trip, then
+      // failed with a plain Error that carries no DeployResult (no numberComponentsTotal).
+      const deploy = createStep(StepName.DeployMetadata);
+      deploy.executeMock.mockImplementation(async context => {
+        context.deployComponentCount = 30;
+        return {
+          success: false,
+          message: 'Deployment timed out after 180000ms',
+          error: new Error('Deployment timed out after 180000ms')
+        };
+      });
+      registry.register(deploy);
+
+      await orchestrator.setupPreviewOrg();
+
+      const scaleEvents = events.filter(e => e.name === CoreTelemetryEvent.DeployScale);
+      expect(scaleEvents).toHaveLength(1);
+      expect(scaleEvents[0].properties).toEqual({ scaleBucket: '11-50' });
+    });
+
+    it('never lets a throwing telemetry sink abort a preview (best-effort emission)', async () => {
+      const throwingTelemetry = {
+        sendEvent: jest.fn(() => {
+          throw new Error('telemetry provider blew up');
+        }),
+        sendException: jest.fn(),
+        startSpan: jest.fn(),
+        withSpan: jest.fn(),
+        createChild: jest.fn(),
+        isTelemetryEnabled: jest.fn(() => true),
+        dispose: jest.fn(async () => undefined)
+      } as unknown as ITelemetry;
+
+      const orchestrator = new PreviewOrchestrator(
+        { storage: createStorage() } as unknown as OrgManager,
+        createProjectFiles(),
+        createUiService(),
+        logger,
+        throwingTelemetry
+      );
+      const registry = orchestrator.getStepRegistry();
+      registry.clear();
+
+      const step = createStep(StepName.GetOrCreateOrg);
+      step.executeMock.mockImplementation(async context => {
+        context.connection = {} as Connection;
+        context.record = { orgId: 'x' } as PreviewOrgRecord;
+        return { success: true };
+      });
+      registry.register(step);
+
+      const result = await orchestrator.setupPreviewOrg();
+
+      // The sink threw on every emit, but the preview still completed.
+      expect(result.ok).toBe(true);
+      expect(throwingTelemetry.sendEvent).toHaveBeenCalled();
+    });
+
     it('does NOT emit deployScale when the deploy result carries no component total', async () => {
       const { telemetry, events } = createRecordingTelemetry();
       const orchestrator = new PreviewOrchestrator(

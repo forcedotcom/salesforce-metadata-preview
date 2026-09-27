@@ -103,6 +103,42 @@ describe('deployMetadata service', () => {
     expect(error.message).toBe('Deployment timed out after 1000ms');
   });
 
+  it('reports the attempted component count before the round-trip, even when the deploy times out', async () => {
+    const pollStatus = jest.fn(
+      () =>
+        new Promise(resolve => {
+          setTimeout(() => resolve({ response: { success: true } }), 5000);
+        })
+    );
+
+    (ComponentSet.fromSource as jest.Mock).mockReturnValue({
+      size: 7,
+      deploy: jest.fn(async () => ({
+        onUpdate: jest.fn(),
+        onFinish: jest.fn(),
+        pollStatus
+      }))
+    } as any);
+
+    const reportComponentCount = jest.fn();
+    const pending = deployMetadata(
+      createConnection(),
+      { fsPaths: ['/tmp/src'] },
+      logger,
+      1000,
+      undefined,
+      reportComponentCount
+    ).catch(error => error as Error);
+
+    // The count is surfaced synchronously when the ComponentSet is built, before
+    // the deploy is even awaited — so it survives a subsequent timeout.
+    expect(reportComponentCount).toHaveBeenCalledWith(7);
+
+    await jest.advanceTimersByTimeAsync(1001);
+    const error = (await pending) as Error;
+    expect(error.message).toBe('Deployment timed out after 1000ms');
+  });
+
   it('accepts an array of source paths via fsPaths', async () => {
     const pollStatus = jest.fn(async () => ({ response: { success: true } }));
     const fromSource = ComponentSet.fromSource as jest.Mock;
