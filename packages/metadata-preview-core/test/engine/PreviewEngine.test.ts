@@ -431,7 +431,7 @@ describe('PreviewEngine', () => {
     expect(ui.reportStage).toHaveBeenLastCalledWith({
       index: 4,
       total: 4,
-      label: 'Grabbing the metadata URL'
+      label: 'Finishing up and logging you in'
     });
   });
 

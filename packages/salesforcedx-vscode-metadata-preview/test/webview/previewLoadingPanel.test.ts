@@ -101,7 +101,7 @@ describe('PreviewLoadingPanel', () => {
     expect(html).toContain('viewBox="0 0 300 192"');
     expect(html).toContain('paint0_linear_5831_120765');
     // The big static title, the dynamic message line, and the dot-bar container.
-    expect(html).toContain('Agentforce is creating your Preview');
+    expect(html).toContain('Your preview org is on its way');
     expect(html).toContain('id="stage-label"');
     expect(html).toContain('id="stepper"');
     // #stage-label is a polite live region so each stage change is announced to a

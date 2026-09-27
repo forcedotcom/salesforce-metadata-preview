@@ -411,7 +411,7 @@ export class PreviewLoadingPanel {
   </head>
   <body>
     <div class="illustration">${this.svgMarkup}</div>
-    <h1 class="title">Agentforce is creating your Preview</h1>
+    <h1 class="title">Your preview org is on its way</h1>
     <!-- role="status" (aria-live="polite") makes each stage change announce to a
          screen reader as its textContent is updated — this is the panel's live
          progress surface for assistive tech. -->

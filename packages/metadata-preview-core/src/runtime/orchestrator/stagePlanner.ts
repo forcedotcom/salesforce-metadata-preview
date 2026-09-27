@@ -9,9 +9,9 @@ import { PreviewOrgRecord } from '../../sdk/previewStorage';
 export const STAGE_LABELS = {
   orgCreate: 'Creating a new preview org',
   orgReuse: 'Reusing your existing preview org',
-  deploy: 'Deploying metadata to org',
-  perms: 'Assigning permission sets',
-  final: 'Grabbing the metadata URL'
+  deploy: 'Deploying metadata to the preview org',
+  perms: 'Setting up permissions',
+  final: 'Finishing up and logging you in'
 } as const;
 
 /** The conditional roles in the dynamic stage plan, in pipeline order. */
