@@ -14,7 +14,10 @@ export const CONFIG_SECTION = 'salesforce.metadataPreview';
 
 /**
  * Setting key (within {@link CONFIG_SECTION}) gating the "Fix with Vibes" button
- * on a fixable deploy failure. Defaults to `false` while the Agentforce Vibes
- * hand-off is being stabilized; flip it on (in Settings) to restore the button.
+ * on a fixable deploy failure. The feature is dark-launched: this setting is
+ * intentionally NOT declared in `contributes.configuration`, so it never appears
+ * in the Settings UI. The code still reads it with a `false` default, so it stays
+ * off unless an internal user opts in by hand-editing settings.json. To surface
+ * it to users, re-declare it in the manifest (boolean, default false).
  */
 export const FIX_WITH_VIBES_SETTING = 'enableFixWithVibes';

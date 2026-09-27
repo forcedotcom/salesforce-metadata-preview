@@ -7,30 +7,24 @@ describe('constants', () => {
   });
 
   describe('Fix with Vibes setting wiring', () => {
-    // The runtime reads getConfiguration(CONFIG_SECTION).get(FIX_WITH_VIBES_SETTING),
-    // so the fully-qualified key is CONFIG_SECTION + '.' + FIX_WITH_VIBES_SETTING.
-    // That MUST match the property key declared in package.json's
-    // contributes.configuration, or the read silently resolves to a non-existent
-    // key and the setting is stuck at its default forever. Pin both halves and
-    // the composition against the manifest so a rename of one without the other
-    // fails here rather than shipping a dead toggle.
+    // The runtime reads getConfiguration(CONFIG_SECTION).get(FIX_WITH_VIBES_SETTING, false),
+    // so the fully-qualified key is CONFIG_SECTION + '.' + FIX_WITH_VIBES_SETTING. Pin the
+    // composition so a rename of one half without the other is caught here.
     const fullKey = `${CONFIG_SECTION}.${FIX_WITH_VIBES_SETTING}`;
 
-    it('composes to the package.json configuration property key', () => {
+    it('composes to the expected fully-qualified setting key', () => {
       expect(fullKey).toBe('salesforce.metadataPreview.enableFixWithVibes');
-      const properties = packageJson.contributes.configuration.properties as Record<string, unknown>;
-      // Pass the key as a single-element array so Jest treats it literally; a
-      // dotted string is split into a nested path (properties.salesforce...),
-      // which would never match this flat, dot-containing manifest key.
-      expect(properties).toHaveProperty([fullKey]);
     });
 
-    it('declares the setting as a boolean defaulting to false in the manifest', () => {
-      const property = (
-        packageJson.contributes.configuration.properties as Record<string, { type: string; default: unknown }>
-      )[fullKey];
-      expect(property.type).toBe('boolean');
-      expect(property.default).toBe(false);
+    it('is dark-launched: intentionally NOT declared in the manifest', () => {
+      // "Fix with Vibes" is dark-launched. The setting is deliberately omitted
+      // from contributes.configuration so it never appears in the Settings UI;
+      // the code reads it with a `false` default, so it stays off unless an
+      // internal user opts in by hand-editing settings.json. If the feature is
+      // ever surfaced to users, re-declare the setting (boolean, default false)
+      // and restore the manifest type/default assertions this test used to make.
+      const contributes = packageJson.contributes as { configuration?: unknown };
+      expect(contributes.configuration).toBeUndefined();
     });
   });
 });
