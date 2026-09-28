@@ -1,0 +1,40 @@
+# =============================================================================
+# Unit Tests Windows - Reusable Workflow
+# =============================================================================
+# Same as the Linux job, but on Windows. git autocrlf is disabled first so
+# line endings do not trip up the checkout or the tests.
+# Designed to be called by the unit tests orchestrator.
+# =============================================================================
+
+name: Unit Tests Windows
+
+on:
+  workflow_call:
+
+jobs:
+  windows-unit-tests:
+    name: Unit Tests (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Configure git for Windows (prevent CRLF issues)
+        run: git config --global core.autocrlf false
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: '.nvmrc'
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Compile
+        run: npm run compile
+
+      - name: Run unit tests
+        run: npm run test

@@ -1,0 +1,50 @@
+# =============================================================================
+# Commit Workflow - Primary CI Pipeline
+# =============================================================================
+# Runs on every push to main and on every pull request targeting main.
+# It orchestrates modular reusable workflows so each stage shows up as its
+# own check, making it obvious which part of the pipeline failed:
+#   - Code Quality (compile / type check + lint)
+#   - Unit Tests (Linux + Windows)
+#   - Build Extension (packages the VSIX artifact)
+# =============================================================================
+
+name: Commit Workflow
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+# Cancel in-progress runs for the same branch so only the latest commit runs.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # ===========================================================================
+  # Job: Code Quality
+  # ===========================================================================
+  code-quality:
+    name: Code Quality
+    uses: ./.github/workflows/codeQuality.yml
+    secrets: inherit
+
+  # ===========================================================================
+  # Job: Unit Tests
+  # ===========================================================================
+  unit-tests:
+    name: Unit Tests
+    uses: ./.github/workflows/unitTests.yml
+    secrets: inherit
+
+  # ===========================================================================
+  # Job: Build Extension
+  # ===========================================================================
+  build-extension:
+    name: Build Extension
+    uses: ./.github/workflows/build.yml
+    secrets: inherit
+    with:
+      label: vsix-${{ github.sha }}

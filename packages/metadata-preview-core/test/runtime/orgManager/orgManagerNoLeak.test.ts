@@ -11,6 +11,11 @@ import { createStubLogger } from '../../helpers/loggerTestUtils';
 
 jest.mock('../../../src/runtime/orgManager/createOrg', () => ({ createOrg: jest.fn() }));
 
+// The raw, writable `os` module object (=== require('node:os'), which is what
+// @salesforce/core calls). The `import * as os` namespace above exposes
+// getter-only accessors under ts-jest, so homedir must be redirected here.
+const osRuntime = require('os') as { homedir: () => string };
+
 /**
  * Regression test for the ~/.sfdx preview-token leak (Option C).
  *
@@ -34,6 +39,8 @@ describe('OrgManager preview-token leak (real @salesforce/core, isolated HOME)',
   let tmpHome: string;
   let prevHome: string | undefined;
   let prevUserProfile: string | undefined;
+  let prevGenericKeychain: string | undefined;
+  let realHomedir: typeof os.homedir;
   let logger: ILogger;
 
   const createUiService = (): IUIService => ({
@@ -83,16 +90,50 @@ describe('OrgManager preview-token leak (real @salesforce/core, isolated HOME)',
     tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'preview-leak-home-'));
     prevHome = process.env.HOME;
     prevUserProfile = process.env.USERPROFILE;
-    // @salesforce/core derives ~/.sfdx from os.homedir(), which reads these.
+    // @salesforce/core derives ~/.sfdx from os.homedir(). Jest sandboxes
+    // process.env, so mutating HOME/USERPROFILE here never reaches the native
+    // os.homedir() that core actually calls; without the redirect below core would
+    // read the developer's real ~/.sfdx (passing only where that state dir
+    // happens to exist) while these assertions inspected an untouched tmpHome.
+    // Redirect homedir() itself so core's state dir IS this isolated tmpHome on
+    // every platform, and the leak assertions inspect the dir core truly uses.
+    // (os.homedir is writable but non-configurable, so assign it directly
+    // rather than via jest.spyOn, which would defineProperty and throw.)
     process.env.HOME = tmpHome;
     process.env.USERPROFILE = tmpHome;
+    realHomedir = osRuntime.homedir;
+    osRuntime.homedir = () => tmpHome;
+
+    // Force the file-based ("generic unix") keychain instead of the OS keychain.
+    // Core reads this from process.env at Crypto-init time (which jest DOES
+    // share with core, unlike the native homedir), so it takes effect here.
+    // This keeps the crypto key inside the isolated tmpHome rather than the
+    // developer's real login keychain, avoids spawning the macOS `security`
+    // binary (fast, and no lingering child-process handle), and matches how
+    // Linux CI resolves the keychain by default.
+    prevGenericKeychain = process.env.SF_USE_GENERIC_UNIX_KEYCHAIN;
+    process.env.SF_USE_GENERIC_UNIX_KEYCHAIN = 'true';
+
+    // Seed an empty-but-valid state dir. In production @salesforce/core
+    // self-heals a missing alias.json / state dir (its catch does mkdir + write
+    // an empty store), but jest runs this file in a VM whose `Error` global
+    // differs from the one Node's fs uses to construct errors, so core's
+    // `err instanceof Error` ENOENT-recovery check is false and it rethrows.
+    // Pre-creating the dir + empty alias.json makes StateAggregator's reads
+    // (orgs/sandboxes readdir, aliases readFile) succeed without that branch.
+    fs.mkdirSync(path.join(tmpHome, '.sfdx'), { recursive: true });
+    fs.writeFileSync(path.join(tmpHome, '.sfdx', 'alias.json'), '{}');
   });
 
   afterEach(() => {
+    osRuntime.homedir = realHomedir;
+    jest.restoreAllMocks();
     if (prevHome === undefined) delete process.env.HOME;
     else process.env.HOME = prevHome;
     if (prevUserProfile === undefined) delete process.env.USERPROFILE;
     else process.env.USERPROFILE = prevUserProfile;
+    if (prevGenericKeychain === undefined) delete process.env.SF_USE_GENERIC_UNIX_KEYCHAIN;
+    else process.env.SF_USE_GENERIC_UNIX_KEYCHAIN = prevGenericKeychain;
     fs.rmSync(tmpHome, { recursive: true, force: true });
   });
 
@@ -132,5 +173,7 @@ describe('OrgManager preview-token leak (real @salesforce/core, isolated HOME)',
     for (const file of written) {
       expect(fs.readFileSync(file, 'utf8')).not.toContain(ACCESS_TOKEN);
     }
-  });
+    // Real @salesforce/core crypto init on a cold, isolated HOME can take a few
+    // seconds under full-suite/coverage contention; keep well clear of the 5s default.
+  }, 30_000);
 });
