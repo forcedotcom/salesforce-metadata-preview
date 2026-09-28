@@ -54,16 +54,6 @@
           "group": "navigation@1"
         }
       ]
-    },
-    "configuration": {
-      "title": "Salesforce Metadata Preview",
-      "properties": {
-        "salesforce.metadataPreview.enableFixWithVibes": {
-          "type": "boolean",
-          "default": false,
-          "description": "Show the \"Fix with Vibes\" button on a fixable deploy failure, which hands the error to Agentforce Vibes."
-        }
-      }
     }
   },
   "scripts": {

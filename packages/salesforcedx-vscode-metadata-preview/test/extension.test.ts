@@ -53,6 +53,7 @@ type MockPanel = {
   dispose: jest.Mock;
   updateStage: jest.Mock;
   showError: jest.Mock;
+  showLoading: jest.Mock;
   onDidUserClose: jest.Mock;
   // Fire the captured user-close callback, simulating the user closing the tab.
   fireUserClose: () => void;
@@ -64,6 +65,7 @@ const panelCreateMock = jest.fn(() => {
     dispose: jest.fn(),
     updateStage: jest.fn(),
     showError: jest.fn(),
+    showLoading: jest.fn(),
     onDidUserClose: jest.fn((cb: () => void) => {
       closeHandler = cb;
     }),
@@ -552,11 +554,50 @@ describe('extension', () => {
 
     expect(previewMock).toHaveBeenCalledTimes(2);
     expect(previewMock).toHaveBeenLastCalledWith({ filePath: '/workspace/x.cls' });
+    // Retry swaps the panel out of the error state back to the loading stepper
+    // before the re-run; otherwise the error screen stays frozen the whole time.
+    expect(createdPanels[0].showLoading).toHaveBeenCalledTimes(1);
     // On retry success the SAME panel disposes and Simple Browser opens.
     expect(createdPanels[0].dispose).toHaveBeenCalledTimes(1);
     expect(vscode.commands.executeCommand).toHaveBeenCalledWith('simpleBrowser.show', 'https://x/secur/frontdoor.jsp');
     // No second panel was created — retry reuses the existing one.
     expect(panelCreateMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('retry swaps to the loading stepper BEFORE the awaited re-run resolves (ordering, not just call count)', async () => {
+    const channel = { appendLine: jest.fn(), show: jest.fn(), dispose: jest.fn() };
+    (vscode.window.createOutputChannel as jest.Mock).mockReturnValue(channel);
+    (vscode.workspace as any).workspaceFolders = undefined;
+    (vscode.window as any).activeTextEditor = {
+      document: { uri: { fsPath: '/workspace/x.cls' } }
+    };
+
+    // First run fails so the error panel and its onRetry are wired.
+    previewMock.mockResolvedValueOnce({ status: 'failed', reason: 'boom', retryable: true });
+    activate(createContext());
+    await getPreviewHandler()();
+    const onRetry = createdPanels[0].showError.mock.calls[0][1] as () => void;
+
+    // Hold the RETRY's re-run unresolved so we can observe ordering: the swap
+    // must fire while engine.preview() is still pending. If showLoading were
+    // moved AFTER the awaited re-run (the frozen-error regression this fix
+    // targets), it would NOT yet have been called at this checkpoint. The
+    // plain call-count assertion above cannot catch that, this one can.
+    let resolveRetry: ((value: unknown) => void) | undefined;
+    previewMock.mockImplementationOnce(() => new Promise(res => (resolveRetry = res)));
+
+    onRetry();
+
+    // The re-run has started (preview called a 2nd time) but not resolved, yet
+    // the panel has ALREADY been swapped back to the loading stepper.
+    expect(previewMock).toHaveBeenCalledTimes(2);
+    expect(createdPanels[0].showLoading).toHaveBeenCalledTimes(1);
+    expect(createdPanels[0].dispose).not.toHaveBeenCalled();
+
+    // Settle the retry so no pending promise leaks into the next test.
+    resolveRetry?.({ status: 'ok', frontdoorUrl: 'https://x/secur/frontdoor.jsp' });
+    await Promise.resolve();
+    await Promise.resolve();
   });
 
   it('retry that succeeds but whose Simple Browser hand-off rejects surfaces the failure and does not wedge', async () => {
@@ -653,6 +694,7 @@ describe('extension', () => {
         dispose: jest.fn(),
         updateStage: jest.fn(),
         showError: jest.fn(),
+        showLoading: jest.fn(),
         onDidUserClose: jest.fn(),
         fireUserClose: () => undefined
       };

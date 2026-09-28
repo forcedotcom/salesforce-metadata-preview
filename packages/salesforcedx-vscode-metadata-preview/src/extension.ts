@@ -34,8 +34,11 @@ let telemetry: ITelemetry | undefined;
 /**
  * Whether the "Fix with Vibes" affordance is enabled, read from the
  * `salesforce.metadataPreview.enableFixWithVibes` setting (default `false`).
- * Read per-failure rather than cached at activation so toggling the setting
- * takes effect on the next preview without a window reload.
+ * The feature is dark-launched: the setting is not declared in the manifest
+ * (invisible in the Settings UI), so this stays `false` unless an internal user
+ * opts in by hand-editing settings.json. Read per-failure rather than cached at
+ * activation so a settings.json toggle takes effect on the next preview without
+ * a window reload.
  */
 const isFixWithVibesEnabled = (): boolean =>
   vscode.workspace.getConfiguration(CONFIG_SECTION).get<boolean>(FIX_WITH_VIBES_SETTING, false);
@@ -395,6 +398,13 @@ export function activate(context: vscode.ExtensionContext): void {
             }
             isExecuting = true;
             telemetry?.sendEvent(TelemetryEvent.RetryInvoked, pluginId ? { pluginId } : undefined);
+            // Swap the panel out of the error state and back to the loading
+            // stepper BEFORE the (awaited) re-run begins. Otherwise the error
+            // screen stays frozen for the whole retry: the error document's
+            // listener ignores the pipeline's stage posts, so the user sees no
+            // change even though work is happening. showLoading re-renders the
+            // loading document, whose stage listener then drives the stepper.
+            panel.showLoading();
             void (async () => {
               const startedAt = Date.now();
               try {

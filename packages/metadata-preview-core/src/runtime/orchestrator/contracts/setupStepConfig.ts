@@ -1,7 +1,7 @@
 /**
- * Default timeout for setup steps (3 minutes)
+ * Default timeout for setup steps (5 minutes)
  */
-export const DEFAULT_STEP_TIMEOUT = 3 * 60 * 1000;
+export const DEFAULT_STEP_TIMEOUT = 5 * 60 * 1000;
 
 /**
  * Base configuration for all setup steps

@@ -25,7 +25,7 @@ export interface PreviewSetupHandle {
   record: PreviewOrgRecord;
   /**
    * The invocation's dynamic stage planner. The engine emits the final
-   * "Grabbing the metadata URL..." stage through it after setup succeeds.
+   * "Finishing up and logging you in" stage through it after setup succeeds.
    */
   stagePlanner: StagePlanner;
 }

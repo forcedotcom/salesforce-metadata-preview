@@ -74,6 +74,7 @@ const panelMock = {
   dispose: jest.fn(),
   updateStage: jest.fn(),
   showError: panelShowError,
+  showLoading: jest.fn(),
   onDidUserClose: jest.fn((cb: () => void) => {
     userCloseHandler = cb;
   })
