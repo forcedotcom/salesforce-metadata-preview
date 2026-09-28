@@ -1,5 +1,6 @@
 import { ILogger } from '../sdk/logger';
 import { IUIService } from '../sdk/uiService';
+import { ITelemetry, NoOpTelemetry } from '../sdk/telemetry';
 import { PreviewContext } from '../sdk/previewContext';
 import { PreviewPlugin, PluginProjectFiles } from '../sdk/previewPlugin';
 import { PreviewResult, PreviewProvisionResult, PreviewDeployResult, PreviewAppUrlResult } from '../sdk/previewResult';
@@ -126,10 +127,17 @@ export class PreviewEngine {
    * host that omits it just makes those plugins degrade.
    */
   private readonly projectFiles: PluginProjectFiles;
+  /**
+   * Host telemetry sink (or {@link NoOpTelemetry} when the host provides none /
+   * disables it). Threaded into the orchestrator so the pipeline can emit
+   * low-cardinality per-step timing and deploy-scale events. Best-effort by
+   * contract: implementations never throw, so emitting can't break a preview.
+   */
+  private readonly telemetry: ITelemetry;
 
   /**
    * @param ctx - Construction-time context (storage, project files, source
-   * connection callback, optional logger / UI).
+   * connection callback, optional logger / UI / telemetry).
    *
    * The supplied `ILogger` (or the console fallback) is held as engine-scoped
    * instance state and threaded into the runtime — no process-global slot — so
@@ -139,9 +147,16 @@ export class PreviewEngine {
   constructor(ctx: PreviewContext) {
     this.logger = ctx.logger ?? consoleLogger;
     this.ui = ctx.ui ?? noopUIService;
+    this.telemetry = ctx.telemetry ?? new NoOpTelemetry();
     this.pluginManager = new PluginManager(this.ui, this.logger);
     this.orgManager = new OrgManager(ctx.storage, ctx.getSourceConnection, this.ui, this.logger, ctx.projectId);
-    this.orchestrator = new PreviewOrchestrator(this.orgManager, ctx.projectFiles, this.ui, this.logger);
+    this.orchestrator = new PreviewOrchestrator(
+      this.orgManager,
+      ctx.projectFiles,
+      this.ui,
+      this.logger,
+      this.telemetry
+    );
     // Narrow to just `readFile` for plugins — they can't reach getSourcePaths /
     // listPermissionSets. `readFile` stays optional, so a host that omits it
     // makes source-inspecting plugins (customApp UIBundle detection) degrade.
@@ -393,9 +408,14 @@ export class PreviewEngine {
     await this.orgManager.markPreviewOrgDirty();
   }
 
-  /** Delete every preview org for the current source org. */
-  async deleteAll(): Promise<void> {
-    await this.orgManager.deleteAllPreviewOrgs();
+  /**
+   * Delete every preview org for the current source org. Returns the number of
+   * preview orgs torn down (0 when there were none) so a host can record that a
+   * file delete invalidated the reusable org — the next preview then pays the
+   * full fresh-provisioning cost instead of a near-instant reuse.
+   */
+  async deleteAll(): Promise<number> {
+    return this.orgManager.deleteAllPreviewOrgs();
   }
 
   /**

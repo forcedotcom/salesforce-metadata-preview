@@ -283,15 +283,19 @@ export class OrgManager {
   /**
    * Delete every preview org belonging to the current source org.
    * Storage is responsible for cleaning up the persisted record.
+   *
+   * Returns the number of matching preview orgs torn down (0 when there were
+   * none, or when the source org id couldn't be resolved), so a caller can tell
+   * whether a delete actually invalidated a reusable org.
    */
-  async deleteAllPreviewOrgs(): Promise<void> {
+  async deleteAllPreviewOrgs(): Promise<number> {
     this.logger.info('Deleting all preview orgs');
 
     const sourceConnection = await this.getSourceConnection();
     const sourceOrgId = sourceConnection.getAuthInfoFields().orgId;
     if (!sourceOrgId) {
       this.logger.debug('No sourceOrgId; nothing to delete');
-      return;
+      return 0;
     }
 
     const records = await this.storage.list();
@@ -299,7 +303,7 @@ export class OrgManager {
 
     if (matching.length === 0) {
       this.logger.info('No preview orgs to delete');
-      return;
+      return 0;
     }
 
     this.logger.info(`Found ${matching.length} preview org(s) to delete`);
@@ -314,6 +318,7 @@ export class OrgManager {
     }
 
     this.logger.info(`Deleted ${matching.length} preview org(s)`);
+    return matching.length;
   }
 }
 

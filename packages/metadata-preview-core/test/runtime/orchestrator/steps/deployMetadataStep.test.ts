@@ -18,8 +18,8 @@ describe('DeployMetadataStep', () => {
     showError: jest.fn(),
     showWarning: jest.fn(),
     showInfo: jest.fn(),
-    withProgress: jest.fn(async <T>(_title: string, cb: () => Promise<T>): Promise<T> =>
-      cb()
+    withProgress: jest.fn(
+      async <T>(_title: string, cb: () => Promise<T>): Promise<T> => cb()
     ) as unknown as IUIService['withProgress']
   });
 
@@ -131,6 +131,22 @@ describe('DeployMetadataStep', () => {
     expect(result.success).toBe(true);
     expect(result.detail).toBeUndefined();
     expect(result.fixable).toBeUndefined();
+  });
+
+  it('stamps the attempted component count on the context via deployMetadata callback', async () => {
+    // deployMetadata reports the count the moment its ComponentSet is built
+    // (before the round-trip); the step stamps it on the context so the
+    // orchestrator can emit deploy scale even on a no-response failure.
+    mockDeployMetadata.mockImplementation(async (_conn, _paths, _logger, _timeout, _username, reportComponentCount) => {
+      reportComponentCount?.(42);
+      return { response: { success: true } } as any;
+    });
+    const step = new DeployMetadataStep();
+    const context = createContext();
+
+    await step.execute(context);
+
+    expect(context.deployComponentCount).toBe(42);
   });
 
   it('threads a formatted component-failure summary as detail and marks the failure fixable', async () => {
@@ -470,7 +486,9 @@ describe('DeployMetadataStep', () => {
       { fsPaths: ['/custom/path'] },
       context.logger,
       expect.anything(),
-      'preview@example.com'
+      'preview@example.com',
+      // The step now threads a component-count reporter as the 6th argument (C13).
+      expect.any(Function)
     );
   });
 });

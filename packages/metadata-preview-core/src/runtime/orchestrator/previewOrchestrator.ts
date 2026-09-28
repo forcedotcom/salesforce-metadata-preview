@@ -1,11 +1,13 @@
 import { Connection } from '@salesforce/core';
 import { ILogger } from '../../sdk/logger';
 import { IUIService } from '../../sdk/uiService';
+import { ITelemetry, NoOpTelemetry, TelemetryProperties } from '../../sdk/telemetry';
+import { CoreTelemetryEvent, bucketComponentScale } from '../../sdk/telemetryEvents';
 import { PreviewOrgRecord } from '../../sdk/previewStorage';
 import { IProjectFiles } from '../../sdk/projectFiles';
 import { OrgManager } from '../orgManager/orgManager';
 import { SetupStepRegistry } from './setupStepRegistry';
-import { SetupContext } from './contracts/setupContext';
+import { SetupContext, SetupStepResult } from './contracts/setupContext';
 import { StepConfigMap } from './contracts/setupStepConfig';
 import { StepName } from './steps/stepNameEnum';
 import { GetOrCreateOrgStep } from './steps/getOrCreateOrg';
@@ -57,15 +59,53 @@ export class PreviewOrchestrator {
   private readonly rootLogger: ILogger;
   /** This orchestrator's own tagged logger. */
   private readonly logger: ILogger;
+  /**
+   * Telemetry sink for low-cardinality per-step timing / deploy-scale events.
+   * Optional at construction (defaults to {@link NoOpTelemetry}) so existing
+   * callers and tests need no change; best-effort by contract (never throws).
+   */
+  private readonly telemetry: ITelemetry;
 
-  constructor(orgManager: OrgManager, projectFiles: IProjectFiles, uiService: IUIService, logger: ILogger) {
+  constructor(
+    orgManager: OrgManager,
+    projectFiles: IProjectFiles,
+    uiService: IUIService,
+    logger: ILogger,
+    telemetry: ITelemetry = new NoOpTelemetry()
+  ) {
     this.orgManager = orgManager;
     this.projectFiles = projectFiles;
     this.uiService = uiService;
     this.rootLogger = logger;
     this.logger = logger.child('PreviewOrchestrator');
+    this.telemetry = telemetry;
     this.stepRegistry = new SetupStepRegistry(logger);
     this.registerDefaultSteps();
+  }
+
+  /**
+   * Resolve the deploy's total component count for the deploy-scale bucket.
+   *
+   * Prefers the server's authoritative tally (`response.numberComponentsTotal`),
+   * which rides on `data.deployResult` on success and on the raw `error` on a
+   * deploy-responded failure. Falls back to the count the deploy step captured
+   * BEFORE the round-trip (`context.deployComponentCount`) so a no-response
+   * failure — timeout / transport / auth, which carries no DeployResult — still
+   * reports a bucket (the failures a size signal is most useful for). Returns
+   * `undefined` when neither yields a positive total (so nothing is emitted).
+   *
+   * The `deployResult` cast is a read-only structural probe for one optional
+   * numeric field, deliberately spanning both the success (`data.deployResult`)
+   * and failure (`error`) shapes; a non-deploy error (e.g. a `PreviewOrgError`)
+   * has no `.response` and simply reads as `undefined`.
+   */
+  private readDeployComponentTotal(result: SetupStepResult, context: SetupContext): number | undefined {
+    const deployResult = (result.data?.deployResult ?? result.error) as
+      | { response?: { numberComponentsTotal?: number } }
+      | undefined;
+    const serverTotal = deployResult?.response?.numberComponentsTotal;
+    const total = typeof serverTotal === 'number' && serverTotal > 0 ? serverTotal : context.deployComponentCount;
+    return typeof total === 'number' && total > 0 ? total : undefined;
   }
 
   private registerDefaultSteps(): void {
@@ -148,8 +188,51 @@ export class PreviewOrchestrator {
 
       this.logger.info(`Executing step: ${step.name}`);
 
+      const stepStartedAt = Date.now();
       const result = await step.execute(context);
+      const stepDurationMs = Date.now() - stepStartedAt;
       context.results.set(step.name, result);
+
+      // Per-step timing (one event per EXECUTED step). Privacy: a fixed
+      // step-name enum, a fixed success/failed enum, and a duration number —
+      // never file names, paths, or content. `status` is derived from
+      // `result.success` (NOT from a thrown error): steps catch-and-return their
+      // failures, so a failed step would otherwise look successful.
+      const stepProperties: TelemetryProperties = {
+        step: step.name,
+        status: result.success ? 'success' : 'failed'
+      };
+      // Create-vs-reuse: the org step reports whether an existing warm org was
+      // reused (near-instant) or a fresh one was created (the slow provisioning
+      // path). A boolean string only — never an org id, url, or username.
+      if (step.name === StepName.GetOrCreateOrg && typeof result.data?.isReuse === 'boolean') {
+        stepProperties.reused = String(result.data.isReuse);
+      }
+
+      // Emit best-effort: a host-supplied `ITelemetry` MUST NOT throw (documented
+      // contract), but wrap the emissions so even a misbehaving third-party host
+      // can never abort a preview between here and the failure return below.
+      try {
+        this.telemetry.sendEvent(CoreTelemetryEvent.SetupStep, stepProperties, { durationMs: stepDurationMs });
+
+        // Deploy scale: a coarse, non-fingerprinting size bucket for the deploy's
+        // total component count. Emitted whether the deploy succeeded or failed,
+        // and — via the count captured at deploy-start — even on a no-response
+        // failure that returns no DeployResult.
+        if (step.name === StepName.DeployMetadata) {
+          const total = this.readDeployComponentTotal(result, context);
+          const scaleBucket = total !== undefined ? bucketComponentScale(total) : undefined;
+          if (scaleBucket) {
+            this.telemetry.sendEvent(CoreTelemetryEvent.DeployScale, { scaleBucket });
+          }
+        }
+      } catch (telemetryError) {
+        this.logger.debug(
+          `Telemetry emission failed (ignored, best-effort): ${
+            telemetryError instanceof Error ? telemetryError.message : String(telemetryError)
+          }`
+        );
+      }
 
       if (!result.success) {
         this.logger.error(`Step '${step.name}' failed: ${result.message}`);

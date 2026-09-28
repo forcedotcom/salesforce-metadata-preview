@@ -8,14 +8,16 @@ import { OrgManager } from '../../../src/runtime/orgManager/orgManager';
 import { SetupStepStrategy } from '../../../src/runtime/orchestrator/contracts/setupStep';
 import { SetupContext, SetupStepResult } from '../../../src/runtime/orchestrator/contracts/setupContext';
 import { ILogger } from '../../../src/sdk/logger';
+import { ITelemetry } from '../../../src/sdk/telemetry';
+import { CoreTelemetryEvent } from '../../../src/sdk/telemetryEvents';
 import { createStubLogger } from '../../helpers/loggerTestUtils';
 
 const createUiService = (): IUIService => ({
   showError: jest.fn(),
   showWarning: jest.fn(),
   showInfo: jest.fn(),
-  withProgress: jest.fn(async <T>(_title: string, callback: () => Promise<T>): Promise<T> =>
-    callback()
+  withProgress: jest.fn(
+    async <T>(_title: string, callback: () => Promise<T>): Promise<T> => callback()
   ) as unknown as IUIService['withProgress']
 });
 
@@ -50,6 +52,29 @@ const createStep = (
     shouldExecuteMock,
     executeMock
   };
+};
+
+/** A telemetry sink that records every `sendEvent` call for assertions. */
+interface RecordedEvent {
+  name: string;
+  properties?: Record<string, string>;
+  measurements?: Record<string, number>;
+}
+
+const createRecordingTelemetry = (): { telemetry: ITelemetry; events: RecordedEvent[] } => {
+  const events: RecordedEvent[] = [];
+  const telemetry: ITelemetry = {
+    sendEvent: jest.fn((name: string, properties?: Record<string, string>, measurements?: Record<string, number>) => {
+      events.push({ name, properties, measurements });
+    }),
+    sendException: jest.fn(),
+    startSpan: jest.fn(),
+    withSpan: jest.fn(),
+    createChild: jest.fn(),
+    isTelemetryEnabled: jest.fn(() => true),
+    dispose: jest.fn(async () => undefined)
+  } as unknown as ITelemetry;
+  return { telemetry, events };
 };
 
 describe('PreviewOrchestrator', () => {
@@ -284,5 +309,317 @@ describe('PreviewOrchestrator', () => {
     // No connection/record was set (step skipped, none seeded) → ok:false, but
     // that's the "run only the prefix" contract, not a run-past.
     expect(result.ok).toBe(false);
+  });
+
+  describe('telemetry emission', () => {
+    it('emits one setupStep event per EXECUTED step with step name, status, and durationMs', async () => {
+      const { telemetry, events } = createRecordingTelemetry();
+      const orchestrator = new PreviewOrchestrator(
+        { storage: createStorage() } as unknown as OrgManager,
+        createProjectFiles(),
+        createUiService(),
+        logger,
+        telemetry
+      );
+      const registry = orchestrator.getStepRegistry();
+      registry.clear();
+
+      const s1 = createStep(StepName.GetOrCreateOrg);
+      s1.executeMock.mockImplementation(async context => {
+        context.connection = {} as Connection;
+        context.record = { orgId: 'x' } as PreviewOrgRecord;
+        return { success: true };
+      });
+      const s2 = createStep(StepName.AssignPermissions);
+      registry.register(s1);
+      registry.register(s2);
+
+      await orchestrator.setupPreviewOrg();
+
+      const stepEvents = events.filter(e => e.name === CoreTelemetryEvent.SetupStep);
+      expect(stepEvents).toHaveLength(2);
+      expect(stepEvents[0].properties).toEqual({ step: StepName.GetOrCreateOrg, status: 'success' });
+      expect(stepEvents[1].properties).toEqual({ step: StepName.AssignPermissions, status: 'success' });
+      for (const event of stepEvents) {
+        expect(typeof event.measurements?.durationMs).toBe('number');
+        expect(event.measurements?.durationMs).toBeGreaterThanOrEqual(0);
+      }
+    });
+
+    it.each([
+      [true, 'true'],
+      [false, 'false']
+    ])('stamps reused:"%s" on the getOrCreateOrg step from result.data.isReuse=%s', async (isReuse, expected) => {
+      const { telemetry, events } = createRecordingTelemetry();
+      const orchestrator = new PreviewOrchestrator(
+        { storage: createStorage() } as unknown as OrgManager,
+        createProjectFiles(),
+        createUiService(),
+        logger,
+        telemetry
+      );
+      const registry = orchestrator.getStepRegistry();
+      registry.clear();
+
+      const orgStep = createStep(StepName.GetOrCreateOrg);
+      orgStep.executeMock.mockImplementation(async context => {
+        context.connection = {} as Connection;
+        context.record = { orgId: 'x' } as PreviewOrgRecord;
+        return { success: true, data: { isReuse } };
+      });
+      // A non-org step carrying isReuse must NOT be stamped — the flag is org-only.
+      const other = createStep(StepName.DeployMetadata);
+      other.executeMock.mockResolvedValue({ success: true, data: { isReuse } });
+      registry.register(orgStep);
+      registry.register(other);
+
+      await orchestrator.setupPreviewOrg();
+
+      const stepEvents = events.filter(e => e.name === CoreTelemetryEvent.SetupStep);
+      expect(stepEvents[0].properties).toEqual({
+        step: StepName.GetOrCreateOrg,
+        status: 'success',
+        reused: expected
+      });
+      expect(stepEvents[1].properties).toEqual({ step: StepName.DeployMetadata, status: 'success' });
+    });
+
+    it('omits reused when the getOrCreateOrg step reports no isReuse', async () => {
+      const { telemetry, events } = createRecordingTelemetry();
+      const orchestrator = new PreviewOrchestrator(
+        { storage: createStorage() } as unknown as OrgManager,
+        createProjectFiles(),
+        createUiService(),
+        logger,
+        telemetry
+      );
+      const registry = orchestrator.getStepRegistry();
+      registry.clear();
+
+      const orgStep = createStep(StepName.GetOrCreateOrg);
+      orgStep.executeMock.mockImplementation(async context => {
+        context.connection = {} as Connection;
+        context.record = { orgId: 'x' } as PreviewOrgRecord;
+        return { success: true };
+      });
+      registry.register(orgStep);
+
+      await orchestrator.setupPreviewOrg();
+
+      const stepEvents = events.filter(e => e.name === CoreTelemetryEvent.SetupStep);
+      expect(stepEvents[0].properties).toEqual({ step: StepName.GetOrCreateOrg, status: 'success' });
+    });
+
+    it('marks a failed step status:"failed" (derived from result.success, not a throw) and emits none past it', async () => {
+      const { telemetry, events } = createRecordingTelemetry();
+      const orchestrator = new PreviewOrchestrator(
+        { storage: createStorage() } as unknown as OrgManager,
+        createProjectFiles(),
+        createUiService(),
+        logger,
+        telemetry
+      );
+      const registry = orchestrator.getStepRegistry();
+      registry.clear();
+
+      // The step catches-and-returns its failure (success:false) rather than
+      // throwing — status must still read 'failed'.
+      const failing = createStep(StepName.GetOrCreateOrg);
+      failing.executeMock.mockResolvedValue({ success: false, message: 'boom' });
+      const never = createStep(StepName.DeployMetadata);
+      registry.register(failing);
+      registry.register(never);
+
+      await orchestrator.setupPreviewOrg();
+
+      const stepEvents = events.filter(e => e.name === CoreTelemetryEvent.SetupStep);
+      expect(stepEvents).toHaveLength(1);
+      expect(stepEvents[0].properties).toEqual({ step: StepName.GetOrCreateOrg, status: 'failed' });
+      expect(never.executeMock).not.toHaveBeenCalled();
+    });
+
+    it('does NOT emit a setupStep event for a SKIPPED step', async () => {
+      const { telemetry, events } = createRecordingTelemetry();
+      const orchestrator = new PreviewOrchestrator(
+        { storage: createStorage() } as unknown as OrgManager,
+        createProjectFiles(),
+        createUiService(),
+        logger,
+        telemetry
+      );
+      const registry = orchestrator.getStepRegistry();
+      registry.clear();
+
+      const skipped = createStep(StepName.GetOrCreateOrg);
+      skipped.shouldExecuteMock.mockResolvedValue(false);
+      const executed = createStep(StepName.DeployMetadata);
+      executed.executeMock.mockImplementation(async context => {
+        context.connection = {} as Connection;
+        context.record = { orgId: 'x' } as PreviewOrgRecord;
+        return { success: true };
+      });
+      registry.register(skipped);
+      registry.register(executed);
+
+      await orchestrator.setupPreviewOrg();
+
+      const stepStatuses = events.filter(e => e.name === CoreTelemetryEvent.SetupStep).map(e => e.properties?.step);
+      expect(stepStatuses).toEqual([StepName.DeployMetadata]);
+    });
+
+    it('emits deployScale with a bucketed component count when the deploy SUCCEEDS', async () => {
+      const { telemetry, events } = createRecordingTelemetry();
+      const orchestrator = new PreviewOrchestrator(
+        { storage: createStorage() } as unknown as OrgManager,
+        createProjectFiles(),
+        createUiService(),
+        logger,
+        telemetry
+      );
+      const registry = orchestrator.getStepRegistry();
+      registry.clear();
+
+      // On success the DeployResult rides on data.deployResult.
+      const deploy = createStep(StepName.DeployMetadata);
+      deploy.executeMock.mockImplementation(async context => {
+        context.connection = {} as Connection;
+        context.record = { orgId: 'x' } as PreviewOrgRecord;
+        return {
+          success: true,
+          data: { deployResult: { response: { numberComponentsTotal: 470 } } }
+        } as unknown as SetupStepResult;
+      });
+      registry.register(deploy);
+
+      await orchestrator.setupPreviewOrg();
+
+      const scaleEvents = events.filter(e => e.name === CoreTelemetryEvent.DeployScale);
+      expect(scaleEvents).toHaveLength(1);
+      expect(scaleEvents[0].properties).toEqual({ scaleBucket: '201-500' });
+    });
+
+    it('emits deployScale even when the deploy FAILS (count rides on result.error)', async () => {
+      const { telemetry, events } = createRecordingTelemetry();
+      const orchestrator = new PreviewOrchestrator(
+        { storage: createStorage() } as unknown as OrgManager,
+        createProjectFiles(),
+        createUiService(),
+        logger,
+        telemetry
+      );
+      const registry = orchestrator.getStepRegistry();
+      registry.clear();
+
+      // On failure the raw DeployResult rides on result.error.
+      const deploy = createStep(StepName.DeployMetadata);
+      deploy.executeMock.mockResolvedValue({
+        success: false,
+        message: 'deploy failed',
+        error: { response: { numberComponentsTotal: 5 } }
+      } as unknown as SetupStepResult);
+      registry.register(deploy);
+
+      await orchestrator.setupPreviewOrg();
+
+      const scaleEvents = events.filter(e => e.name === CoreTelemetryEvent.DeployScale);
+      expect(scaleEvents).toHaveLength(1);
+      expect(scaleEvents[0].properties).toEqual({ scaleBucket: '1-10' });
+    });
+
+    it('emits deployScale from the count captured on context when the deploy fails with NO DeployResult', async () => {
+      const { telemetry, events } = createRecordingTelemetry();
+      const orchestrator = new PreviewOrchestrator(
+        { storage: createStorage() } as unknown as OrgManager,
+        createProjectFiles(),
+        createUiService(),
+        logger,
+        telemetry
+      );
+      const registry = orchestrator.getStepRegistry();
+      registry.clear();
+
+      // A no-response failure (timeout / transport / auth): the deploy step
+      // captured the attempted count on the context before the round-trip, then
+      // failed with a plain Error that carries no DeployResult (no numberComponentsTotal).
+      const deploy = createStep(StepName.DeployMetadata);
+      deploy.executeMock.mockImplementation(async context => {
+        context.deployComponentCount = 30;
+        return {
+          success: false,
+          message: 'Deployment timed out after 180000ms',
+          error: new Error('Deployment timed out after 180000ms')
+        };
+      });
+      registry.register(deploy);
+
+      await orchestrator.setupPreviewOrg();
+
+      const scaleEvents = events.filter(e => e.name === CoreTelemetryEvent.DeployScale);
+      expect(scaleEvents).toHaveLength(1);
+      expect(scaleEvents[0].properties).toEqual({ scaleBucket: '11-50' });
+    });
+
+    it('never lets a throwing telemetry sink abort a preview (best-effort emission)', async () => {
+      const throwingTelemetry = {
+        sendEvent: jest.fn(() => {
+          throw new Error('telemetry provider blew up');
+        }),
+        sendException: jest.fn(),
+        startSpan: jest.fn(),
+        withSpan: jest.fn(),
+        createChild: jest.fn(),
+        isTelemetryEnabled: jest.fn(() => true),
+        dispose: jest.fn(async () => undefined)
+      } as unknown as ITelemetry;
+
+      const orchestrator = new PreviewOrchestrator(
+        { storage: createStorage() } as unknown as OrgManager,
+        createProjectFiles(),
+        createUiService(),
+        logger,
+        throwingTelemetry
+      );
+      const registry = orchestrator.getStepRegistry();
+      registry.clear();
+
+      const step = createStep(StepName.GetOrCreateOrg);
+      step.executeMock.mockImplementation(async context => {
+        context.connection = {} as Connection;
+        context.record = { orgId: 'x' } as PreviewOrgRecord;
+        return { success: true };
+      });
+      registry.register(step);
+
+      const result = await orchestrator.setupPreviewOrg();
+
+      // The sink threw on every emit, but the preview still completed.
+      expect(result.ok).toBe(true);
+      expect(throwingTelemetry.sendEvent).toHaveBeenCalled();
+    });
+
+    it('does NOT emit deployScale when the deploy result carries no component total', async () => {
+      const { telemetry, events } = createRecordingTelemetry();
+      const orchestrator = new PreviewOrchestrator(
+        { storage: createStorage() } as unknown as OrgManager,
+        createProjectFiles(),
+        createUiService(),
+        logger,
+        telemetry
+      );
+      const registry = orchestrator.getStepRegistry();
+      registry.clear();
+
+      const deploy = createStep(StepName.DeployMetadata);
+      deploy.executeMock.mockImplementation(async context => {
+        context.connection = {} as Connection;
+        context.record = { orgId: 'x' } as PreviewOrgRecord;
+        return { success: true };
+      });
+      registry.register(deploy);
+
+      await orchestrator.setupPreviewOrg();
+
+      expect(events.filter(e => e.name === CoreTelemetryEvent.DeployScale)).toHaveLength(0);
+    });
   });
 });

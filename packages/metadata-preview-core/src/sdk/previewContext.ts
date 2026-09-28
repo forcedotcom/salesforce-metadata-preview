@@ -3,6 +3,7 @@ import type { IPreviewStorage } from './previewStorage';
 import type { IProjectFiles } from './projectFiles';
 import type { ILogger } from './logger';
 import type { IUIService } from './uiService';
+import type { ITelemetry } from './telemetry';
 
 /**
  * Construction-time context the host wires once (or per-request, for stateless
@@ -34,6 +35,15 @@ export interface PreviewContext {
   logger?: ILogger;
   /** Optional UI surface; defaults to a no-op implementation if omitted. */
   ui?: IUIService;
+  /**
+   * Optional telemetry sink. The core pipeline emits low-cardinality events
+   * through it: per-step timing and a deploy-scale bucket (see the orchestrator
+   * and `CoreTelemetryEvent`). Defaults to `NoOpTelemetry` when a host provides
+   * none or disables telemetry, so emitting is always safe. Hosts wire a
+   * `VSCodeTelemetryProvider` (or equivalent) here. Implementations MUST be
+   * best-effort and never throw.
+   */
+  telemetry?: ITelemetry;
   /**
    * Opaque, stable, project-unique grouping key supplied by the host.
    * When provided, preview-org reuse is scoped to the (sourceOrgId, projectId)

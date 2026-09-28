@@ -1,7 +1,13 @@
 import * as vscode from 'vscode';
 import { createHash } from 'node:crypto';
 import { Org } from '@salesforce/core';
-import { PreviewEngine, type PreviewContext, type PreviewResult } from '@salesforce/metadata-preview-core';
+import {
+  PreviewEngine,
+  getAllPlugins,
+  type PreviewContext,
+  type PreviewResult,
+  type ITelemetry
+} from '@salesforce/metadata-preview-core';
 import { VSCodePreviewStorage } from './adapters/vscodePreviewStorage';
 import { VSCodeProjectFiles, getPackageDirectories } from './adapters/vscodeProjectFiles';
 import { VSCodeLogger } from './adapters/vscodeLogger';
@@ -9,9 +15,21 @@ import { VSCodeUIService } from './adapters/vscodeUIService';
 import { PreviewLoadingPanel } from './webview/previewLoadingPanel';
 import { mapErrorView } from './webview/previewErrorView';
 import { CONFIG_SECTION, FIX_WITH_VIBES_SETTING } from './constants/constants';
+import { CoreExtensionService } from './services/coreExtensionService';
+import { VSCodeTelemetryProvider } from './telemetry/vscodeTelemetryProvider';
+import { TelemetryEvent } from './telemetry/sanitize';
 
 let outputChannel: vscode.OutputChannel | undefined;
 let isExecuting = false;
+
+/**
+ * The telemetry sink for the whole extension. Assigned synchronously in
+ * {@link activate} to a {@link VSCodeTelemetryProvider}, which no-ops every call
+ * until {@link bootstrapTelemetry} finishes loading Core (and stays no-op if the
+ * user has opted out). Emit sites use `telemetry?.…` so a not-yet-assigned or
+ * disposed sink is a safe no-op — telemetry never breaks a preview.
+ */
+let telemetry: ITelemetry | undefined;
 
 /**
  * Whether the "Fix with Vibes" affordance is enabled, read from the
@@ -28,7 +46,11 @@ const isFixWithVibesEnabled = (): boolean =>
  * default org. App Studio's adapter would build this from request-scoped
  * alias resolution — same shape, different lookup path.
  */
-const buildVSCodeContext = (channel: vscode.OutputChannel, ui: VSCodeUIService): PreviewContext => {
+const buildVSCodeContext = (
+  channel: vscode.OutputChannel,
+  ui: VSCodeUIService,
+  telemetrySink?: ITelemetry
+): PreviewContext => {
   const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
   const projectId = workspaceRoot ? createHash('sha256').update(workspaceRoot).digest('hex') : undefined;
 
@@ -39,9 +61,56 @@ const buildVSCodeContext = (channel: vscode.OutputChannel, ui: VSCodeUIService):
     getSourceConnection: async () => (await Org.create()).getConnection(),
     ui,
     logger,
-    projectId
+    projectId,
+    // Telemetry seam: core emits per-step timing + deploy-scale events through
+    // this today; richer per-stage spans can be layered on later with no
+    // contract change.
+    telemetry: telemetrySink
   };
 };
+
+/**
+ * Initialize telemetry after synchronous activation. Fire-and-forget and fully
+ * guarded: it finds/activates the Salesforce Core extension, and only once that
+ * succeeds does the provider actually publish. On failure (Core missing/old, or
+ * anything else) it degrades to "no telemetry" and never rejects — activation
+ * must not depend on it. `activationStart` lets us report end-to-end activation
+ * cost (from {@link activate} entry to telemetry-ready).
+ */
+async function bootstrapTelemetry(
+  context: vscode.ExtensionContext,
+  channel: vscode.OutputChannel,
+  activationStart: number
+): Promise<void> {
+  try {
+    CoreExtensionService.setLogger(new VSCodeLogger(channel));
+    await CoreExtensionService.loadDependencies(context);
+
+    // Core is loaded; the provider now publishes. Emit the activation snapshot.
+    telemetry?.sendEvent(TelemetryEvent.Activated, undefined, {
+      pluginCount: getAllPlugins().length,
+      activationTimeMs: Date.now() - activationStart
+    });
+    telemetry?.sendEvent(TelemetryEvent.SettingsSnapshot, {
+      enableFixWithVibes: String(isFixWithVibesEnabled())
+    });
+
+    // Report toggles of the one non-identifying setting we expose.
+    context.subscriptions.push(
+      vscode.workspace.onDidChangeConfiguration(event => {
+        if (event.affectsConfiguration(`${CONFIG_SECTION}.${FIX_WITH_VIBES_SETTING}`)) {
+          telemetry?.sendEvent(TelemetryEvent.SettingsChanged, {
+            settingKey: FIX_WITH_VIBES_SETTING,
+            newValue: String(isFixWithVibesEnabled())
+          });
+        }
+      })
+    );
+  } catch (error) {
+    // Degrade to no telemetry; leave a breadcrumb for diagnosis.
+    channel.appendLine(`Telemetry unavailable: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
 
 /**
  * Resolve the path of the file the user is acting on: the URI from the
@@ -49,6 +118,56 @@ const buildVSCodeContext = (channel: vscode.OutputChannel, ui: VSCodeUIService):
  */
 const getActiveFilePath = (uri?: vscode.Uri): string | undefined =>
   uri?.fsPath ?? vscode.window.activeTextEditor?.document.uri.fsPath;
+
+/**
+ * Optional invocation descriptor a PROGRAMMATIC caller (e.g. Agentforce Vibes)
+ * passes as the preview command's second argument to attribute where the
+ * preview was started from. VS Code menu contributions cannot pass a literal
+ * argument, so native invocations carry no descriptor and are inferred from URI
+ * presence instead (see {@link resolveInvocation}).
+ *
+ * The accepted low-cardinality values are:
+ *   source:  'vscode-ui' | 'agentforce-vibes'
+ *   trigger: 'editor-button' | 'command-palette' | 'agent-tool'
+ *          | 'preview-org-button' | 'validate-in-preview'
+ */
+interface PreviewInvocation {
+  source?: string;
+  trigger?: string;
+}
+
+/** Allowlist of accepted `source` values; anything else buckets to `unknown`. */
+const PREVIEW_SOURCES = new Set(['vscode-ui', 'agentforce-vibes']);
+/** Allowlist of accepted `trigger` values; anything else buckets to `unknown`. */
+const PREVIEW_TRIGGERS = new Set([
+  'editor-button', // vscode-ui: the "Preview in Org" editor-title button (carries a file)
+  'command-palette', // vscode-ui: the Command Palette (no file)
+  'agent-tool', // afv: the agent's preview-org tool
+  'preview-org-button', // afv: the "Create Preview Org" / "Open Preview Org" row (one row, two states)
+  'validate-in-preview' // afv: the "Validate in Preview" file chip
+]);
+
+/**
+ * Resolve the low-cardinality `{ source, trigger }` to stamp on preview
+ * telemetry. A programmatic caller's descriptor wins when present, but each
+ * field is validated against a fixed allowlist so a foreign caller can NEVER
+ * inject free text — an off-list (or partial) descriptor buckets to `unknown`.
+ * With no descriptor (every native VS Code menu path, which cannot pass one) we
+ * infer the surface from the URI: the editor-title button supplies one, the
+ * command palette does not.
+ */
+const resolveInvocation = (
+  uri: vscode.Uri | undefined,
+  invocation: PreviewInvocation | undefined
+): { source: string; trigger: string } => {
+  if (invocation && (invocation.source !== undefined || invocation.trigger !== undefined)) {
+    return {
+      source: PREVIEW_SOURCES.has(invocation.source as string) ? (invocation.source as string) : 'unknown',
+      trigger: PREVIEW_TRIGGERS.has(invocation.trigger as string) ? (invocation.trigger as string) : 'unknown'
+    };
+  }
+  return { source: 'vscode-ui', trigger: uri !== undefined ? 'editor-button' : 'command-palette' };
+};
 
 /** Agentforce Vibes caps the composer payload; truncate host-side to fit. */
 const AFV_COMPOSER_MAX_CHARS = 100000;
@@ -66,9 +185,14 @@ async function fixWithVibes(errorText: string): Promise<void> {
     errorText.length > AFV_COMPOSER_MAX_CHARS
       ? errorText.slice(0, AFV_COMPOSER_MAX_CHARS) + '\n\n[Truncated]'
       : errorText;
+  // Whether the AFV command resolved (i.e. AFV was installed AND ready). The
+  // try/catch is the authoritative readiness check; we report only this
+  // boolean plus a length count — never the error text itself.
+  let available = true;
   try {
     await vscode.commands.executeCommand('agentforce.populateComposer', { text: truncated });
   } catch (error) {
+    available = false;
     // A missing / not-yet-ready AFV is the likely cause (the command isn't
     // registered), but the command could also throw internally with AFV
     // installed and ready. Log the real error so that case is diagnosable
@@ -80,13 +204,33 @@ async function fixWithVibes(errorText: string): Promise<void> {
       'Agentforce Vibes is not available. Install and set it up to use "Fix with Vibes".'
     );
   }
+  telemetry?.sendEvent(
+    TelemetryEvent.FixWithVibesInvoked,
+    { available: String(available) },
+    // Raw error-text length, pre-truncation — the size of the failure payload,
+    // not the (possibly capped) string actually handed to AFV.
+    { errorTextLength: errorText.length }
+  );
 }
 
 export function activate(context: vscode.ExtensionContext): void {
+  const activationStart = Date.now();
   outputChannel = vscode.window.createOutputChannel('Metadata Preview');
 
+  // Construct the telemetry sink synchronously so every command handler closes
+  // over a live reference. It no-ops until Core is loaded by the fire-and-forget
+  // bootstrap below (and stays no-op if the user opted out).
+  telemetry = new VSCodeTelemetryProvider({ logger: new VSCodeLogger(outputChannel) });
+
   const uiService = new VSCodeUIService();
-  const engine = new PreviewEngine(buildVSCodeContext(outputChannel, uiService));
+  const engine = new PreviewEngine(buildVSCodeContext(outputChannel, uiService, telemetry));
+
+  // Telemetry init depends on `context.extension` (extension name + Core
+  // handshake). It's always present in real VS Code; guarding it also keeps
+  // activation side-effect-free under unit tests that stub a bare context.
+  if (context.extension) {
+    void bootstrapTelemetry(context, outputChannel, activationStart);
+  }
 
   // The single owning reference to the currently-live preview panel, kept across
   // command invocations (per the error-state lifecycle plan). It survives the
@@ -116,8 +260,9 @@ export function activate(context: vscode.ExtensionContext): void {
   context.subscriptions.push(
     vscode.commands.registerCommand(
       'sf.metadata.preview',
-      async (uri?: vscode.Uri): Promise<PreviewResult | undefined> => {
+      async (uri?: vscode.Uri, invocation?: PreviewInvocation): Promise<PreviewResult | undefined> => {
         if (isExecuting) {
+          telemetry?.sendEvent(TelemetryEvent.ConcurrentRefused);
           await vscode.window.showInformationMessage('Preview is already in progress');
           // The ONLY undefined return: a concurrent invocation is refused before
           // any preview runs, so there is no PreviewResult to hand back.
@@ -133,6 +278,58 @@ export function activate(context: vscode.ExtensionContext): void {
         let retained = false;
         try {
           const filePath = getActiveFilePath(uri);
+          // A fixed catalog ID (e.g. `salesforce.flow`) or, for a no-file
+          // invocation, the home plugin the engine will select. Never derived
+          // from the filename/path. `undefined` (unsupported file) is omitted.
+          const pluginId = filePath ? engine.findPlugin(filePath)?.metadata.id : 'salesforce.home';
+
+          // Where the preview was started from. From a programmatic caller's
+          // (allowlisted) descriptor, else inferred from URI presence for the
+          // native menu surfaces. Both fields are low-cardinality enums.
+          const { source, trigger } = resolveInvocation(uri, invocation);
+
+          telemetry?.sendEvent(TelemetryEvent.Requested, {
+            hasUri: String(uri !== undefined),
+            hasFile: String(filePath !== undefined),
+            source,
+            trigger,
+            ...(pluginId ? { pluginId } : {})
+          });
+
+          // Emit the terminal outcome of a run. Carries only classifiers — never
+          // `reason` / `detail` / `frontdoorUrl`. `durationMs` is high-signal
+          // because org provisioning can take 15-30 min.
+          const emitCompleted = (result: PreviewResult, isRetry: boolean, startedAt: number): void => {
+            const properties: Record<string, string> = {
+              status: result.status,
+              isRetry: String(isRetry),
+              source,
+              trigger
+            };
+            if (pluginId) {
+              properties.pluginId = pluginId;
+            }
+            if (result.status === 'failed') {
+              if (result.code) {
+                properties.code = result.code;
+              }
+              if (result.errorCode) {
+                // `errorCode` is a server-originated Salesforce StatusCode passthrough.
+                // It is an UPPER_SNAKE enum by contract, but gate on that SHAPE so a
+                // contract violation can never emit free-text: anything else buckets to
+                // OTHER. (`code` is our own local enum, so it needs no such guard.)
+                properties.errorCode = /^[A-Z0-9_]+$/.test(result.errorCode) ? result.errorCode : 'OTHER';
+              }
+              if (result.retryable !== undefined) {
+                properties.retryable = String(result.retryable);
+              }
+              if (result.fixable !== undefined) {
+                properties.fixable = String(result.fixable);
+              }
+            }
+            telemetry?.sendEvent(TelemetryEvent.Completed, properties, { durationMs: Date.now() - startedAt });
+          };
+
           // Open the loading panel BEFORE running the pipeline so the user sees
           // immediate, structured progress (the core reports stages into it).
           const panel = PreviewLoadingPanel.create(context);
@@ -151,6 +348,7 @@ export function activate(context: vscode.ExtensionContext): void {
               currentPanel = undefined;
               uiService.setPanel(undefined);
               retained = true;
+              telemetry?.sendEvent(TelemetryEvent.PanelClosedByUser);
             }
           });
 
@@ -196,11 +394,18 @@ export function activate(context: vscode.ExtensionContext): void {
               return;
             }
             isExecuting = true;
+            telemetry?.sendEvent(TelemetryEvent.RetryInvoked, pluginId ? { pluginId } : undefined);
             void (async () => {
+              const startedAt = Date.now();
               try {
                 const retryResult = await engine.preview({ filePath });
+                // Record completion AFTER the handoff (see the command path): a
+                // rejecting ok-branch handoff must not leave a successful
+                // completion for a preview the user never reached.
                 await handleResult(retryResult);
+                emitCompleted(retryResult, true, startedAt);
               } catch (error) {
+                telemetry?.sendException(TelemetryEvent.PipelineError, error, { phase: 'retry' });
                 // This retry runs in a void-invoked IIFE, so — unlike the command
                 // path, whose rejection reaches VS Code's dispatcher — a throw here
                 // would float unobserved. `engine.preview` maps its own failures to
@@ -221,8 +426,16 @@ export function activate(context: vscode.ExtensionContext): void {
             })();
           };
 
+          const startedAt = Date.now();
           const result = await engine.preview({ filePath });
+          // Record the terminal outcome AFTER the browser handoff, not before:
+          // the ok-branch's `simpleBrowser.show` can reject, and emitting first
+          // would leave a `status:'ok'` completion for a preview the user never
+          // actually reached, inflating the success rate. On that reject
+          // `handleResult` throws to the catch below (which records the
+          // pipelineError) and no `completed` event is emitted for the run.
           await handleResult(result);
+          emitCompleted(result, false, startedAt);
           // Hand the first PreviewResult back to a programmatic caller (e.g. an
           // executeCommand<PreviewResult> consumer) alongside the UI side effects.
           // The returned promise carries the FIRST result only; a later onRetry
@@ -230,6 +443,14 @@ export function activate(context: vscode.ExtensionContext): void {
           // When filePath is undefined, `result` is the home-page preview, never
           // undefined.
           return result;
+        } catch (error) {
+          // The realistic throw is the ok-branch Simple Browser hand-off
+          // rejecting. `emitCompleted` runs only AFTER a successful handoff, so no
+          // `status:'ok'` completion was recorded for this run; record the
+          // pipeline error (sanitized) then rethrow so the command's rejection
+          // still reaches VS Code's dispatcher unchanged.
+          telemetry?.sendException(TelemetryEvent.PipelineError, error, { phase: 'command' });
+          throw error;
         } finally {
           // Defensive single dispose: guarantees the "no infinite spinner"
           // invariant holds even if `engine.preview` (or code before result
@@ -324,7 +545,21 @@ export function activate(context: vscode.ExtensionContext): void {
         void engine.markDirty();
       });
       watcher.onDidDelete(() => {
-        void engine.deleteAll();
+        void (async () => {
+          try {
+            // A delete tears down the reusable preview org(s); record it only
+            // when one was actually invalidated, so the next preview's fresh
+            // rebuild can be attributed to a delete rather than looking random.
+            const orgCount = await engine.deleteAll();
+            if (orgCount > 0) {
+              telemetry?.sendEvent(TelemetryEvent.OrgInvalidated, undefined, { orgCount });
+            }
+          } catch (error) {
+            outputChannel?.appendLine(
+              `deleteAll failed after a file delete: ${error instanceof Error ? error.message : String(error)}`
+            );
+          }
+        })();
       });
       context.subscriptions.push(watcher);
     }
@@ -332,6 +567,11 @@ export function activate(context: vscode.ExtensionContext): void {
 }
 
 export function deactivate(): void {
+  // Release telemetry (Core owns its lifecycle; this is a no-op today) and reset
+  // the Core broker so a re-activation re-initializes cleanly.
+  void telemetry?.dispose();
+  telemetry = undefined;
+  CoreExtensionService.reset();
   // Disposing the output channel is all that's needed — the engine holds no
   // global state of its own.
   outputChannel?.dispose();

@@ -17,8 +17,8 @@ describe('OrgManager', () => {
     showError: jest.fn(),
     showWarning: jest.fn(),
     showInfo: jest.fn(),
-    withProgress: jest.fn(async <T>(_title: string, cb: () => Promise<T>): Promise<T> =>
-      cb()
+    withProgress: jest.fn(
+      async <T>(_title: string, cb: () => Promise<T>): Promise<T> => cb()
     ) as unknown as IUIService['withProgress']
   });
 
@@ -512,7 +512,8 @@ describe('OrgManager', () => {
     const { conn } = createSourceConnection('00Dsrc000000000AAA');
 
     const manager = new OrgManager(storage, async () => conn, createUiService(), logger);
-    await manager.deleteAllPreviewOrgs();
+    // Returns the count of matching orgs torn down (only the same-source one).
+    await expect(manager.deleteAllPreviewOrgs()).resolves.toBe(1);
 
     expect(storage.deleteMock).toHaveBeenCalledWith('00Dprv000000001AAA');
     expect(storage.deleteMock).not.toHaveBeenCalledWith('00Dprv000000002AAA');
@@ -523,7 +524,8 @@ describe('OrgManager', () => {
     const { conn } = createSourceConnection();
 
     const manager = new OrgManager(storage, async () => conn, createUiService(), logger);
-    await expect(manager.deleteAllPreviewOrgs()).resolves.toBeUndefined();
+    // Returns 0 (nothing torn down) so a caller can tell no reusable org was invalidated.
+    await expect(manager.deleteAllPreviewOrgs()).resolves.toBe(0);
     expect(storage.deleteMock).not.toHaveBeenCalled();
   });
 
