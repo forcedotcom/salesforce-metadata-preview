@@ -3,8 +3,9 @@
  * telemetry (exception messages and any exception-context property values), so
  * it is deliberately aggressive: it over-scrubs rather than risk leaking a
  * path, username, org host, email, or Salesforce ID. Outcome/lifecycle events
- * never route through here — they carry only enums, booleans, codes, and
- * numeric measurements by construction.
+ * never route through here — they carry only enums, booleans, codes, numeric
+ * measurements, and deliberate non-personal identifiers (`projectId`, org IDs)
+ * stamped structurally, never parsed out of free text.
  *
  * Hardened superset of the sister repo's single path regex: it also strips
  * emails, URLs, 15/18-char Salesforce IDs, absolute paths whose directory
@@ -122,7 +123,9 @@ export function sanitizeProperties(properties: Record<string, string>): Record<s
 
 /**
  * Canonical telemetry event names (preview domain). Every property these carry
- * is non-PII by construction.
+ * is non-PII by construction; the two deliberate identifiers that ride alongside
+ * (the SHA-256 `projectId` and the Salesforce org IDs) are documented on the
+ * telemetry provider.
  */
 export const TelemetryEvent = {
   /** Extension finished activating. Measures `pluginCount`, `activationTimeMs`. */
@@ -133,7 +136,7 @@ export const TelemetryEvent = {
   Requested: 'preview.requested',
   /** A second preview was refused while one was running. */
   ConcurrentRefused: 'preview.concurrentRefused',
-  /** Terminal outcome of a run: `status`, `source`, `trigger`, `pluginId`, `isRetry` (+ failure classifiers); `durationMs`. */
+  /** Terminal outcome of a run: `status`, `source`, `trigger`, `pluginId`, `isRetry`, `sourceOrgId`/`orgId` (once provisioned) (+ failure classifiers); `durationMs`. */
   Completed: 'preview.completed',
   /** "Try Again" clicked: `pluginId`. */
   RetryInvoked: 'preview.retryInvoked',

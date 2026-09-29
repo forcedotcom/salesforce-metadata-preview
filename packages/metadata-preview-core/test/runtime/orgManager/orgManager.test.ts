@@ -512,8 +512,12 @@ describe('OrgManager', () => {
     const { conn } = createSourceConnection('00Dsrc000000000AAA');
 
     const manager = new OrgManager(storage, async () => conn, createUiService(), logger);
-    // Returns the count of matching orgs torn down (only the same-source one).
-    await expect(manager.deleteAllPreviewOrgs()).resolves.toBe(1);
+    // Returns the count of matching orgs torn down (only the same-source one)
+    // plus the resolved source org id, so a host can attribute the teardown.
+    await expect(manager.deleteAllPreviewOrgs()).resolves.toEqual({
+      count: 1,
+      sourceOrgId: '00Dsrc000000000AAA'
+    });
 
     expect(storage.deleteMock).toHaveBeenCalledWith('00Dprv000000001AAA');
     expect(storage.deleteMock).not.toHaveBeenCalledWith('00Dprv000000002AAA');
@@ -524,8 +528,22 @@ describe('OrgManager', () => {
     const { conn } = createSourceConnection();
 
     const manager = new OrgManager(storage, async () => conn, createUiService(), logger);
-    // Returns 0 (nothing torn down) so a caller can tell no reusable org was invalidated.
-    await expect(manager.deleteAllPreviewOrgs()).resolves.toBe(0);
+    // count 0 (nothing torn down) so a caller can tell no reusable org was
+    // invalidated; sourceOrgId still resolved so the caller could attribute it.
+    await expect(manager.deleteAllPreviewOrgs()).resolves.toEqual({
+      count: 0,
+      sourceOrgId: '00Dsrc000000000AAA'
+    });
+    expect(storage.deleteMock).not.toHaveBeenCalled();
+  });
+
+  it('deleteAllPreviewOrgs returns count 0 and no sourceOrgId when the source org cannot be resolved', async () => {
+    const storage = createStorage([baseRecord({ orgId: '00Dprv000000001AAA' })]);
+    const { conn } = createSourceConnection(NO_ORG_ID);
+
+    const manager = new OrgManager(storage, async () => conn, createUiService(), logger);
+    // No source org id → nothing to key the delete on; the return omits it.
+    await expect(manager.deleteAllPreviewOrgs()).resolves.toEqual({ count: 0 });
     expect(storage.deleteMock).not.toHaveBeenCalled();
   });
 
@@ -601,6 +619,57 @@ describe('OrgManager', () => {
 
       const manager = new OrgManager(storage, async () => conn, createUiService(), logger);
       await expect(manager.getOrCreatePreviewOrg()).resolves.toBeDefined();
+    });
+  });
+
+  describe('onSourceOrgResolved callback (source-org capture for pre-org-failure triage)', () => {
+    it('fires with the resolved source org id BEFORE creating a new org, so a create failure still has it', async () => {
+      const storage = createStorage([]);
+      const { conn } = createSourceConnection('00Dsrc000000000AAA');
+
+      const callOrder: string[] = [];
+      const onSourceOrgResolved = jest.fn(() => callOrder.push('onSourceOrgResolved'));
+      // Create fails: the callback must already have fired, so the source org id
+      // is captured despite there being no preview-org record.
+      mockedCreateOrg.mockImplementation(async () => {
+        callOrder.push('createOrg');
+        throw new Error('creation rejected');
+      });
+
+      const manager = new OrgManager(storage, async () => conn, createUiService(), logger);
+      await expect(manager.getOrCreatePreviewOrg(undefined, onSourceOrgResolved)).rejects.toThrow(/creation rejected/);
+
+      expect(onSourceOrgResolved).toHaveBeenCalledWith('00Dsrc000000000AAA');
+      expect(callOrder).toEqual(['onSourceOrgResolved', 'createOrg']);
+    });
+
+    it('fires with the resolved source org id on the reuse path', async () => {
+      const record = baseRecord({ isDeploymentDone: true });
+      const storage = createStorage([record]);
+      const { conn } = createSourceConnection('00Dsrc000000000AAA', async () => ({
+        Status: 'CREATED',
+        AccessToken: 'FRESH',
+        LoginUrl: 'https://fresh.my.salesforce.com'
+      }));
+      jest.spyOn(AuthInfo, 'create').mockResolvedValue({ update: jest.fn() } as any);
+      jest.spyOn(Connection, 'create').mockResolvedValue({ refreshAuth: jest.fn(async () => undefined) } as any);
+
+      const onSourceOrgResolved = jest.fn();
+      const manager = new OrgManager(storage, async () => conn, createUiService(), logger);
+      await manager.getOrCreatePreviewOrg(undefined, onSourceOrgResolved);
+
+      expect(onSourceOrgResolved).toHaveBeenCalledWith('00Dsrc000000000AAA');
+    });
+
+    it('does NOT fire when the source org id cannot be resolved', async () => {
+      const storage = createStorage([]);
+      const { conn } = createSourceConnection(NO_ORG_ID);
+
+      const onSourceOrgResolved = jest.fn();
+      const manager = new OrgManager(storage, async () => conn, createUiService(), logger);
+      await manager.getOrCreatePreviewOrg(undefined, onSourceOrgResolved);
+
+      expect(onSourceOrgResolved).not.toHaveBeenCalled();
     });
   });
 

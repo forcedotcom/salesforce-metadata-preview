@@ -44,6 +44,19 @@ const isFixWithVibesEnabled = (): boolean =>
   vscode.workspace.getConfiguration(CONFIG_SECTION).get<boolean>(FIX_WITH_VIBES_SETTING, false);
 
 /**
+ * A stable, non-identifying project key: the SHA-256 of the open workspace
+ * root path. A one-way hash (never reversible to the folder name/username), so
+ * it is safe to stamp on every telemetry event as a correlation key that ties a
+ * customer's events together for support triage WITHOUT leaking the path. Also
+ * used to scope preview-org reuse to `(sourceOrgId, projectId)`. `undefined`
+ * when no folder is open.
+ */
+const computeProjectId = (): string | undefined => {
+  const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+  return workspaceRoot ? createHash('sha256').update(workspaceRoot).digest('hex') : undefined;
+};
+
+/**
  * Build the {@link PreviewContext} the engine needs at activation time.
  * VS Code: source connection comes from the user's currently authenticated
  * default org. App Studio's adapter would build this from request-scoped
@@ -52,11 +65,9 @@ const isFixWithVibesEnabled = (): boolean =>
 const buildVSCodeContext = (
   channel: vscode.OutputChannel,
   ui: VSCodeUIService,
+  projectId: string | undefined,
   telemetrySink?: ITelemetry
 ): PreviewContext => {
-  const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
-  const projectId = workspaceRoot ? createHash('sha256').update(workspaceRoot).digest('hex') : undefined;
-
   const logger = new VSCodeLogger(channel);
   return {
     storage: new VSCodePreviewStorage(),
@@ -220,13 +231,22 @@ export function activate(context: vscode.ExtensionContext): void {
   const activationStart = Date.now();
   outputChannel = vscode.window.createOutputChannel('Metadata Preview');
 
+  // Computed once here so it can seed the telemetry default below and the
+  // engine's org-reuse scope. `undefined` (no folder open) omits the default
+  // rather than stamping an empty value.
+  const projectId = computeProjectId();
+
   // Construct the telemetry sink synchronously so every command handler closes
   // over a live reference. It no-ops until Core is loaded by the fire-and-forget
-  // bootstrap below (and stays no-op if the user opted out).
-  telemetry = new VSCodeTelemetryProvider({ logger: new VSCodeLogger(outputChannel) });
+  // bootstrap below (and stays no-op if the user opted out). `projectId` seeds
+  // `defaultProps` so it merges into every event, host and core.
+  telemetry = new VSCodeTelemetryProvider({
+    logger: new VSCodeLogger(outputChannel),
+    defaultProps: projectId ? { projectId } : {}
+  });
 
   const uiService = new VSCodeUIService();
-  const engine = new PreviewEngine(buildVSCodeContext(outputChannel, uiService, telemetry));
+  const engine = new PreviewEngine(buildVSCodeContext(outputChannel, uiService, projectId, telemetry));
 
   // Telemetry init depends on `context.extension` (extension name + Core
   // handshake). It's always present in real VS Code; guarding it also keeps
@@ -311,6 +331,15 @@ export function activate(context: vscode.ExtensionContext): void {
             };
             if (pluginId) {
               properties.pluginId = pluginId;
+            }
+            // Non-personal org IDs for support triage: `sourceOrgId` once the
+            // source org resolved (so it rides an early failure too), `orgId`
+            // once a preview org existed. Absent for `no-plugin`.
+            if ('sourceOrgId' in result && result.sourceOrgId) {
+              properties.sourceOrgId = result.sourceOrgId;
+            }
+            if ('orgId' in result && result.orgId) {
+              properties.orgId = result.orgId;
             }
             if (result.status === 'failed') {
               if (result.code) {
@@ -560,9 +589,12 @@ export function activate(context: vscode.ExtensionContext): void {
             // A delete tears down the reusable preview org(s); record it only
             // when one was actually invalidated, so the next preview's fresh
             // rebuild can be attributed to a delete rather than looking random.
-            const orgCount = await engine.deleteAll();
-            if (orgCount > 0) {
-              telemetry?.sendEvent(TelemetryEvent.OrgInvalidated, undefined, { orgCount });
+            // `sourceOrgId` (present whenever count > 0) attributes the teardown.
+            const { count, sourceOrgId } = await engine.deleteAll();
+            if (count > 0) {
+              telemetry?.sendEvent(TelemetryEvent.OrgInvalidated, sourceOrgId ? { sourceOrgId } : undefined, {
+                orgCount: count
+              });
             }
           } catch (error) {
             outputChannel?.appendLine(

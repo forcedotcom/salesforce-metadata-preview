@@ -198,6 +198,34 @@ describe('PreviewOrchestrator', () => {
     expect(s2.executeMock).not.toHaveBeenCalled();
   });
 
+  it('carries sourceOrgId out to a PRE-org failure outcome (from context.sourceOrgId, no record yet)', async () => {
+    const orchestrator = new PreviewOrchestrator(
+      { storage: createStorage() } as unknown as OrgManager,
+      createProjectFiles(),
+      createUiService(),
+      logger
+    );
+    const registry = orchestrator.getStepRegistry();
+    registry.clear();
+
+    // The org step resolved the source org (captured onto context.sourceOrgId)
+    // but then failed BEFORE a preview org was provisioned — so there is no
+    // record, hence no orgId, but sourceOrgId must still reach the outcome so the
+    // engine can lift it onto the failed run's telemetry.
+    const orgStep = createStep(StepName.GetOrCreateOrg);
+    orgStep.executeMock.mockImplementation(async context => {
+      context.sourceOrgId = 'sandbox18';
+      return { success: false, message: 'creation rejected' };
+    });
+    registry.register(orgStep);
+
+    const result = await orchestrator.setupPreviewOrg();
+
+    expect(result.ok).toBe(false);
+    expect(result.ok === false && result.sourceOrgId).toBe('sandbox18');
+    expect(result.ok === false && result.orgId).toBeUndefined();
+  });
+
   it('threads a failing step detail and fixable flag out to the outcome', async () => {
     const orchestrator = new PreviewOrchestrator(
       { storage: createStorage() } as unknown as OrgManager,
@@ -338,12 +366,57 @@ describe('PreviewOrchestrator', () => {
 
       const stepEvents = events.filter(e => e.name === CoreTelemetryEvent.SetupStep);
       expect(stepEvents).toHaveLength(2);
-      expect(stepEvents[0].properties).toEqual({ step: StepName.GetOrCreateOrg, status: 'success' });
-      expect(stepEvents[1].properties).toEqual({ step: StepName.AssignPermissions, status: 'success' });
+      // `orgId: 'x'` rides on both events: the org step populates `context.record`
+      // (which persists across the shared context), so every step after it stamps it.
+      expect(stepEvents[0].properties).toEqual({ step: StepName.GetOrCreateOrg, status: 'success', orgId: 'x' });
+      expect(stepEvents[1].properties).toEqual({ step: StepName.AssignPermissions, status: 'success', orgId: 'x' });
       for (const event of stepEvents) {
         expect(typeof event.measurements?.durationMs).toBe('number');
         expect(event.measurements?.durationMs).toBeGreaterThanOrEqual(0);
       }
+    });
+
+    it('stamps BOTH sourceOrgId and orgId from context.record onto setupStep and deployScale', async () => {
+      const { telemetry, events } = createRecordingTelemetry();
+      const orchestrator = new PreviewOrchestrator(
+        { storage: createStorage() } as unknown as OrgManager,
+        createProjectFiles(),
+        createUiService(),
+        logger,
+        telemetry
+      );
+      const registry = orchestrator.getStepRegistry();
+      registry.clear();
+
+      // The org step populates BOTH identifiers; both are non-personal org IDs
+      // and must ride on every event emitted from here on (triage correlation).
+      const orgStep = createStep(StepName.GetOrCreateOrg);
+      orgStep.executeMock.mockImplementation(async context => {
+        context.connection = {} as Connection;
+        context.record = { orgId: 'previewOrg18', sourceOrgId: 'sandbox18' } as PreviewOrgRecord;
+        return { success: true };
+      });
+      const deploy = createStep(StepName.DeployMetadata);
+      deploy.executeMock.mockResolvedValue({
+        success: true,
+        data: { deployResult: { response: { numberComponentsTotal: 3 } } }
+      } as unknown as SetupStepResult);
+      registry.register(orgStep);
+      registry.register(deploy);
+
+      await orchestrator.setupPreviewOrg();
+
+      const stepEvents = events.filter(e => e.name === CoreTelemetryEvent.SetupStep);
+      expect(stepEvents.length).toBeGreaterThan(0);
+      for (const event of stepEvents) {
+        expect(event.properties).toMatchObject({ sourceOrgId: 'sandbox18', orgId: 'previewOrg18' });
+      }
+      const scaleEvents = events.filter(e => e.name === CoreTelemetryEvent.DeployScale);
+      expect(scaleEvents[0].properties).toEqual({
+        scaleBucket: '1-10',
+        sourceOrgId: 'sandbox18',
+        orgId: 'previewOrg18'
+      });
     });
 
     it.each([
@@ -379,9 +452,10 @@ describe('PreviewOrchestrator', () => {
       expect(stepEvents[0].properties).toEqual({
         step: StepName.GetOrCreateOrg,
         status: 'success',
-        reused: expected
+        reused: expected,
+        orgId: 'x'
       });
-      expect(stepEvents[1].properties).toEqual({ step: StepName.DeployMetadata, status: 'success' });
+      expect(stepEvents[1].properties).toEqual({ step: StepName.DeployMetadata, status: 'success', orgId: 'x' });
     });
 
     it('omits reused when the getOrCreateOrg step reports no isReuse', async () => {
@@ -407,7 +481,7 @@ describe('PreviewOrchestrator', () => {
       await orchestrator.setupPreviewOrg();
 
       const stepEvents = events.filter(e => e.name === CoreTelemetryEvent.SetupStep);
-      expect(stepEvents[0].properties).toEqual({ step: StepName.GetOrCreateOrg, status: 'success' });
+      expect(stepEvents[0].properties).toEqual({ step: StepName.GetOrCreateOrg, status: 'success', orgId: 'x' });
     });
 
     it('marks a failed step status:"failed" (derived from result.success, not a throw) and emits none past it', async () => {
@@ -436,6 +510,39 @@ describe('PreviewOrchestrator', () => {
       expect(stepEvents).toHaveLength(1);
       expect(stepEvents[0].properties).toEqual({ step: StepName.GetOrCreateOrg, status: 'failed' });
       expect(never.executeMock).not.toHaveBeenCalled();
+    });
+
+    it('stamps sourceOrgId (but no orgId) on a PRE-org failed setupStep event from context.sourceOrgId', async () => {
+      const { telemetry, events } = createRecordingTelemetry();
+      const orchestrator = new PreviewOrchestrator(
+        { storage: createStorage() } as unknown as OrgManager,
+        createProjectFiles(),
+        createUiService(),
+        logger,
+        telemetry
+      );
+      const registry = orchestrator.getStepRegistry();
+      registry.clear();
+
+      // Source org resolved (captured onto context) but the org step then failed
+      // before a preview org existed: the failed step event must carry sourceOrgId
+      // for triage, and no orgId (no record yet).
+      const failing = createStep(StepName.GetOrCreateOrg);
+      failing.executeMock.mockImplementation(async context => {
+        context.sourceOrgId = 'sandbox18';
+        return { success: false, message: 'creation rejected' };
+      });
+      registry.register(failing);
+
+      await orchestrator.setupPreviewOrg();
+
+      const stepEvents = events.filter(e => e.name === CoreTelemetryEvent.SetupStep);
+      expect(stepEvents).toHaveLength(1);
+      expect(stepEvents[0].properties).toEqual({
+        step: StepName.GetOrCreateOrg,
+        status: 'failed',
+        sourceOrgId: 'sandbox18'
+      });
     });
 
     it('does NOT emit a setupStep event for a SKIPPED step', async () => {
@@ -495,7 +602,8 @@ describe('PreviewOrchestrator', () => {
 
       const scaleEvents = events.filter(e => e.name === CoreTelemetryEvent.DeployScale);
       expect(scaleEvents).toHaveLength(1);
-      expect(scaleEvents[0].properties).toEqual({ scaleBucket: '201-500' });
+      // The deploy step set `context.record`, so the org id rides on deployScale too.
+      expect(scaleEvents[0].properties).toEqual({ scaleBucket: '201-500', orgId: 'x' });
     });
 
     it('emits deployScale even when the deploy FAILS (count rides on result.error)', async () => {

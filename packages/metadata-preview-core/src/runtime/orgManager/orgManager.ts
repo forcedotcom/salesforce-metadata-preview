@@ -85,10 +85,14 @@ export class OrgManager {
    * @param onResolved Optional callback fired on the reuse path with the resolved
    *   record, so a caller can compute the dynamic stage plan (M) and emit the
    *   "Reusing..." org stage.
+   * @param onSourceOrgResolved Optional callback fired the moment the source org
+   *   id is resolved (before any create/reuse work that might fail), so a caller
+   *   can capture it even when the run later fails before a preview org exists.
    * @returns `sourceConnection` always; `handle` when a live org was reused.
    */
   async getExistingPreviewOrg(
-    onResolved?: (resolution: { isReuse: boolean; record?: PreviewOrgRecord }) => void
+    onResolved?: (resolution: { isReuse: boolean; record?: PreviewOrgRecord }) => void,
+    onSourceOrgResolved?: (sourceOrgId: string) => void
   ): Promise<{ handle?: PreviewOrgHandle; sourceConnection: Connection }> {
     const sourceConnection = await this.getSourceConnection();
     const sourceOrgId = sourceConnection.getAuthInfoFields().orgId;
@@ -97,6 +101,10 @@ export class OrgManager {
       this.logger.warn('Source connection is missing orgId; cannot resolve preview org');
       return { sourceConnection };
     }
+
+    // Surface the source org id the instant it's known, before any create/reuse
+    // work that could fail (see the onSourceOrgResolved param).
+    onSourceOrgResolved?.(sourceOrgId);
 
     const records = await this.storage.list();
     const candidates = records.filter(r => r.sourceOrgId === sourceOrgId && this.matchesProject(r));
@@ -183,9 +191,10 @@ export class OrgManager {
    *   and emit the org progress stage with the correct total on both paths.
    */
   async getOrCreatePreviewOrg(
-    onResolved?: (resolution: { isReuse: boolean; record?: PreviewOrgRecord }) => void
+    onResolved?: (resolution: { isReuse: boolean; record?: PreviewOrgRecord }) => void,
+    onSourceOrgResolved?: (sourceOrgId: string) => void
   ): Promise<PreviewOrgHandle | undefined> {
-    const { handle, sourceConnection } = await this.getExistingPreviewOrg(onResolved);
+    const { handle, sourceConnection } = await this.getExistingPreviewOrg(onResolved, onSourceOrgResolved);
     if (handle) {
       return handle;
     }
@@ -285,17 +294,19 @@ export class OrgManager {
    * Storage is responsible for cleaning up the persisted record.
    *
    * Returns the number of matching preview orgs torn down (0 when there were
-   * none, or when the source org id couldn't be resolved), so a caller can tell
-   * whether a delete actually invalidated a reusable org.
+   * none, or when the source org id couldn't be resolved) plus the resolved
+   * `sourceOrgId` (present whenever the source org resolved, so a caller can
+   * attribute the teardown to that org for support triage). A caller reads
+   * `count` to tell whether a delete actually invalidated a reusable org.
    */
-  async deleteAllPreviewOrgs(): Promise<number> {
+  async deleteAllPreviewOrgs(): Promise<{ count: number; sourceOrgId?: string }> {
     this.logger.info('Deleting all preview orgs');
 
     const sourceConnection = await this.getSourceConnection();
     const sourceOrgId = sourceConnection.getAuthInfoFields().orgId;
     if (!sourceOrgId) {
       this.logger.debug('No sourceOrgId; nothing to delete');
-      return 0;
+      return { count: 0 };
     }
 
     const records = await this.storage.list();
@@ -303,7 +314,7 @@ export class OrgManager {
 
     if (matching.length === 0) {
       this.logger.info('No preview orgs to delete');
-      return 0;
+      return { count: 0, sourceOrgId };
     }
 
     this.logger.info(`Found ${matching.length} preview org(s) to delete`);
@@ -318,7 +329,7 @@ export class OrgManager {
     }
 
     this.logger.info(`Deleted ${matching.length} preview org(s)`);
-    return matching.length;
+    return { count: matching.length, sourceOrgId };
   }
 }
 

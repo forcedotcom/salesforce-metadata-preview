@@ -233,6 +233,16 @@ export class PreviewEngine {
           outcome.detail,
           outcome.fixable
         );
+        // Lift the org IDs the orchestrator captured so a host can stamp them on
+        // outcome telemetry for support triage. sourceOrgId is present once the
+        // source org resolved, so it survives a pre-org failure; orgId only once
+        // a preview org was provisioned (e.g. a later deploy/assign failure).
+        if (outcome.sourceOrgId) {
+          result.sourceOrgId = outcome.sourceOrgId;
+        }
+        if (outcome.orgId) {
+          result.orgId = outcome.orgId;
+        }
         this.surfaceFailure(result);
         return result;
       }
@@ -249,7 +259,15 @@ export class PreviewEngine {
       const frontdoorUrl = await this.ui.withProgress('Opening org in browser...', () =>
         orgUtils.getFrontdoorUrl(relativeUrl)
       );
-      return { status: 'ok', frontdoorUrl };
+      // Surface the run's org IDs (source/sandbox + minted preview org) so a
+      // host can stamp them on outcome telemetry for support triage. `orgId` is
+      // always present on a prepared record; `sourceOrgId` may be undefined.
+      return {
+        status: 'ok',
+        frontdoorUrl,
+        sourceOrgId: outcome.handle.record.sourceOrgId,
+        orgId: outcome.handle.record.orgId
+      };
     } catch (error) {
       // Log the original throwable before mapping: a step-originated failure
       // already logged itself, but an unexpected throw here (or a non-Error
@@ -410,11 +428,12 @@ export class PreviewEngine {
 
   /**
    * Delete every preview org for the current source org. Returns the number of
-   * preview orgs torn down (0 when there were none) so a host can record that a
-   * file delete invalidated the reusable org — the next preview then pays the
-   * full fresh-provisioning cost instead of a near-instant reuse.
+   * preview orgs torn down (`count`, 0 when there were none) so a host can record
+   * that a file delete invalidated the reusable org — the next preview then pays
+   * the full fresh-provisioning cost instead of a near-instant reuse — plus the
+   * resolved `sourceOrgId` so the host can attribute the teardown to that org.
    */
-  async deleteAll(): Promise<number> {
+  async deleteAll(): Promise<{ count: number; sourceOrgId?: string }> {
     return this.orgManager.deleteAllPreviewOrgs();
   }
 

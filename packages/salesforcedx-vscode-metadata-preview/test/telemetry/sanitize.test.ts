@@ -96,6 +96,16 @@ describe('sanitizeMessage (no-PII guard)', () => {
     expect(sanitizeMessage(`legacy id ${id15} here`)).toBe('legacy id [id] here');
   });
 
+  it('preserves a 64-char hex projectId (a non-PII default that rides the sanitized companion path)', () => {
+    // The SHA-256 projectId is stamped on every event, including the sanitized
+    // exception-companion (where defaultProps are scrubbed). It must survive: the
+    // 15/18-char ID patterns are word-boundary anchored, so a continuous 64-char
+    // run has no interior boundary at 15 or 18 chars and is never matched.
+    const projectId = 'a3f1'.repeat(16); // 64 hex chars
+    expect(projectId).toHaveLength(64);
+    expect(sanitizeMessage(projectId)).toBe(projectId);
+  });
+
   it('collapses whitespace and trims', () => {
     expect(sanitizeMessage('line1\n\n   line2\t\tline3   ')).toBe('line1 line2 line3');
   });

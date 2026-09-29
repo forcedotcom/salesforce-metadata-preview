@@ -23,8 +23,12 @@ interface VSCodeTelemetryProviderOptions {
  * bug can never break a preview. Before Core is loaded (or if the user has
  * opted out), `getTelemetryService()` throws and each call quietly no-ops.
  *
- * PII discipline: outcome/lifecycle events carry only low-cardinality
- * enums/booleans/codes and numeric measurements. The only free-text path
+ * PII discipline: outcome/lifecycle events carry low-cardinality
+ * enums/booleans/codes, numeric measurements, and a small set of deliberate
+ * non-personal identifiers for support triage — a SHA-256 `projectId` (a
+ * {@link VSCodeTelemetryProviderOptions.defaultProps} default merged into every
+ * event) and Salesforce org IDs on the events that have an org in scope. None is
+ * a username, url, email, or path. The only free-text path
  * ({@link sendException}) is run through the hardened sanitizer, and any
  * exception-context property values are sanitized too.
  */
