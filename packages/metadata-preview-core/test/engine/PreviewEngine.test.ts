@@ -522,6 +522,43 @@ describe('PreviewEngine', () => {
     });
   });
 
+  it('lifts BOTH org IDs onto a POST-provision failure (frontdoor mint throws after setup)', async () => {
+    // Setup succeeds (the org is provisioned, so record carries both IDs), then
+    // getFrontdoorUrl throws — landing in runPreview's catch. That catch is the
+    // one failure path that used to lose both IDs even though the org exists; the
+    // engine must still stamp them so a post-provision failure stays correlatable.
+    const plugin = {
+      metadata: { id: 'p', assignPermsets: false },
+      getMetadataUIURL: jest.fn().mockResolvedValue('/lightning/setup/foo')
+    } as any;
+    MockedPluginManager.prototype.findPluginForFile = jest.fn().mockReturnValue(plugin);
+
+    const connection = {} as Connection;
+    const record: PreviewOrgRecord = {
+      orgId: 'previewOrg18',
+      sourceOrgId: 'sandbox18',
+      username: 'u',
+      recordId: 'rec',
+      instanceUrl: 'i'
+    };
+    MockedOrchestrator.prototype.setupPreviewOrg = jest
+      .fn()
+      .mockResolvedValue({ ok: true, handle: { connection, record, stagePlanner: { reportFinal: jest.fn() } } });
+    MockedOrgUtilsImpl.prototype.getFrontdoorUrl = jest.fn().mockRejectedValue(new Error('frontdoor mint failed'));
+
+    const engine = new PreviewEngine({
+      storage: createStorage(),
+      projectFiles: createProjectFiles(),
+      getSourceConnection: async () => ({}) as Connection,
+      ui: createUI()
+    });
+
+    const result = (await engine.preview({ filePath: '/foo.cls' })) as Extract<PreviewResult, { status: 'failed' }>;
+    expect(result.status).toBe('failed');
+    expect(result.sourceOrgId).toBe('sandbox18');
+    expect(result.orgId).toBe('previewOrg18');
+  });
+
   it('emits the final stage with the planner-computed (index, total) for a cold M=4 preview', async () => {
     const plugin = {
       metadata: { id: 'p', assignPermsets: true },
@@ -590,7 +627,9 @@ describe('PreviewEngine', () => {
     });
 
     const result = await engine.preview({ filePath: '/foo.cls' });
-    expect(result).toEqual({ status: 'failed', reason: 'plugin blew up' });
+    // The throw happened AFTER a successful provision, so the failed result now
+    // carries the run's `orgId` for telemetry (record has no `sourceOrgId`).
+    expect(result).toEqual({ status: 'failed', reason: 'plugin blew up', orgId: 'org' });
     // A generic (non-PreviewOrg) error never populates `detail` — we do not
     // expose a raw top-level JS stack.
     expect((result as Extract<PreviewResult, { status: 'failed' }>).detail).toBeUndefined();
@@ -639,7 +678,8 @@ describe('PreviewEngine', () => {
     // The catch path uses the default fallback ('Preview failed') for a non-Error
     // throw; the surfaced reason is human-usable, not the raw stringified value.
     const result = await engine.preview({ filePath: '/foo.cls' });
-    expect(result).toEqual({ status: 'failed', reason: 'Preview failed' });
+    // Post-provision throw, so the failed result carries the run's `orgId`.
+    expect(result).toEqual({ status: 'failed', reason: 'Preview failed', orgId: 'org' });
     expect(ui.showError).toHaveBeenCalledWith('Preview failed');
   });
 
@@ -728,7 +768,9 @@ describe('PreviewEngine', () => {
       });
 
       const result = await engine.preview({ filePath: '/foo.cls' });
-      expect(result).toEqual({ status: 'failed', reason: 'kaboom' });
+      // Post-provision throw (getMetadataUIURL rejected after a successful setup),
+      // so the failed result carries the provisioned org's `orgId` for telemetry.
+      expect(result).toEqual({ status: 'failed', reason: 'kaboom', orgId: 'org' });
       expect(ui.showError).toHaveBeenCalledTimes(1);
       expect(ui.showError).toHaveBeenCalledWith('kaboom');
     });
@@ -754,7 +796,9 @@ describe('PreviewEngine', () => {
 
       const result = await engine.preview({ filePath: '/foo.cls' });
       // The result is still returned so the host can render its in-panel error…
-      expect(result).toEqual({ status: 'failed', reason: 'kaboom' });
+      // Post-provision throw (getMetadataUIURL rejected after a successful setup),
+      // so the failed result carries the provisioned org's `orgId` for telemetry.
+      expect(result).toEqual({ status: 'failed', reason: 'kaboom', orgId: 'org' });
       // …but the engine does NOT toast (the host owns the failure surface).
       expect(ui.showError).not.toHaveBeenCalled();
     });

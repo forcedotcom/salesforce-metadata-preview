@@ -221,6 +221,13 @@ export class PreviewEngine {
    * setup, stage reporting, URL resolution, and failure mapping stay identical.
    */
   private async runPreview(plugin: PreviewPlugin, filePath: string): Promise<PreviewResult> {
+    // Hold the run's org IDs at function scope so a throw AFTER a successful
+    // provision (the URL/frontdoor resolution below lands in the catch, past the
+    // point `outcome` is in scope) still carries them onto the failed result,
+    // matching the !ok branch. Without this, a post-provision failure would emit
+    // an outcome event with neither ID even though the org exists.
+    let sourceOrgId: string | undefined;
+    let orgId: string | undefined;
     try {
       const outcome = await this.orchestrator.setupPreviewOrg(plugin.metadata.assignPermsets ?? false);
       if (!outcome.ok) {
@@ -247,6 +254,12 @@ export class PreviewEngine {
         return result;
       }
 
+      // Capture the provisioned org's IDs now so a throw in the URL/frontdoor
+      // resolution below (which lands in the catch) can still stamp them. `orgId`
+      // is always present on a prepared record; `sourceOrgId` may be undefined.
+      sourceOrgId = outcome.handle.record.sourceOrgId;
+      orgId = outcome.handle.record.orgId;
+
       // Final dynamic stage — always runs once org setup succeeds. The planner
       // knows its precomputed index/total (M), so the stepper completes instead
       // of hanging on the last setup stage.
@@ -260,13 +273,12 @@ export class PreviewEngine {
         orgUtils.getFrontdoorUrl(relativeUrl)
       );
       // Surface the run's org IDs (source/sandbox + minted preview org) so a
-      // host can stamp them on outcome telemetry for support triage. `orgId` is
-      // always present on a prepared record; `sourceOrgId` may be undefined.
+      // host can stamp them on outcome telemetry for support triage.
       return {
         status: 'ok',
         frontdoorUrl,
-        sourceOrgId: outcome.handle.record.sourceOrgId,
-        orgId: outcome.handle.record.orgId
+        sourceOrgId,
+        orgId
       };
     } catch (error) {
       // Log the original throwable before mapping: a step-originated failure
@@ -274,6 +286,15 @@ export class PreviewEngine {
       // value) would otherwise leave the cause recorded nowhere.
       this.logger.error('Preview pipeline threw', error);
       const result = toFailedResult(error);
+      // A throw after a successful provision (URL/frontdoor mint) still knows the
+      // run's org IDs, so stamp them here too — otherwise a post-provision failure
+      // would be the one failure path that loses both, even though the org exists.
+      if (sourceOrgId) {
+        result.sourceOrgId = sourceOrgId;
+      }
+      if (orgId) {
+        result.orgId = orgId;
+      }
       this.surfaceFailure(result);
       return result;
     }

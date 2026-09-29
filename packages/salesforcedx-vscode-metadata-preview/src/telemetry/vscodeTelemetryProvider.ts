@@ -27,10 +27,13 @@ interface VSCodeTelemetryProviderOptions {
  * enums/booleans/codes, numeric measurements, and a small set of deliberate
  * non-personal identifiers for support triage — a SHA-256 `projectId` (a
  * {@link VSCodeTelemetryProviderOptions.defaultProps} default merged into every
- * event) and Salesforce org IDs on the events that have an org in scope. None is
- * a username, url, email, or path. The only free-text path
- * ({@link sendException}) is run through the hardened sanitizer, and any
- * exception-context property values are sanitized too.
+ * command event, so it rides {@link sendEvent} and every span event) and
+ * Salesforce org IDs on the events that have an org in scope. None is a
+ * username, url, email, or path. The free-text path ({@link sendException}) is
+ * the exception: its raw exception record carries only the sanitized message
+ * (no `defaultProps`, hence no `projectId` on the exceptions table row); the
+ * identifiers ride its `.context` companion event instead, which merges
+ * `defaultProps` and sanitizes every value.
  */
 export class VSCodeTelemetryProvider implements ITelemetry {
   private readonly defaultProps: TelemetryProperties;

@@ -319,17 +319,23 @@ export class OrgManager {
 
     this.logger.info(`Found ${matching.length} preview org(s) to delete`);
 
+    let deleted = 0;
     for (const record of matching) {
       try {
         await this.storage.delete(record.orgId);
+        deleted++;
       } catch (err) {
         const error = err as Error;
         this.logger.warn(`Failed to delete preview org ${record.username}: ${scrubSecrets(error.message)}`);
       }
     }
 
-    this.logger.info(`Deleted ${matching.length} preview org(s)`);
-    return { count: matching.length, sourceOrgId };
+    // Count only successful deletes: the loop swallows a delete failure, so
+    // returning matching.length would report a teardown that never happened and
+    // the host would emit preview.orgInvalidated for an org still reusable.
+    // count > 0 therefore still means at least one org was actually torn down.
+    this.logger.info(`Deleted ${deleted} of ${matching.length} preview org(s)`);
+    return { count: deleted, sourceOrgId };
   }
 }
 

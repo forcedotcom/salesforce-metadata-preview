@@ -523,6 +523,31 @@ describe('OrgManager', () => {
     expect(storage.deleteMock).not.toHaveBeenCalledWith('00Dprv000000002AAA');
   });
 
+  it('deleteAllPreviewOrgs counts only successful deletes, not matched records', async () => {
+    // Two orgs match the source org, but one delete fails and is swallowed. The
+    // returned count must be 1 (the delete that actually happened), not 2 — else
+    // the host emits preview.orgInvalidated reporting a teardown that half failed,
+    // and in the all-fail case would fire for an org still reusable.
+    const first = baseRecord({ orgId: '00Dprv000000001AAA' });
+    const second = baseRecord({ orgId: '00Dprv000000002AAA' });
+    const storage = createStorage([first, second]);
+    storage.deleteMock.mockImplementation(async (orgId: string) => {
+      if (orgId === '00Dprv000000002AAA') {
+        throw new Error('storage delete failed');
+      }
+    });
+    const { conn } = createSourceConnection('00Dsrc000000000AAA');
+
+    const manager = new OrgManager(storage, async () => conn, createUiService(), logger);
+    await expect(manager.deleteAllPreviewOrgs()).resolves.toEqual({
+      count: 1,
+      sourceOrgId: '00Dsrc000000000AAA'
+    });
+    // Both deletes were attempted; the failing one was swallowed, not rethrown.
+    expect(storage.deleteMock).toHaveBeenCalledWith('00Dprv000000001AAA');
+    expect(storage.deleteMock).toHaveBeenCalledWith('00Dprv000000002AAA');
+  });
+
   it('deleteAllPreviewOrgs exits when no preview orgs found', async () => {
     const storage = createStorage([]);
     const { conn } = createSourceConnection();
