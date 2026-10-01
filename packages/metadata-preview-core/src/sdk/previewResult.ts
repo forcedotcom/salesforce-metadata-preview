@@ -30,6 +30,10 @@ import { PreviewOrgRecord } from './previewStorage';
  * unavailability) or infrastructure failure, which leave it undefined. A host
  * may use it to offer an agent-remediation affordance; it is gated on this
  * flag, NOT on `detail` presence (lifecycle failures also carry `detail`).
+ * `sourceOrgId` / `orgId` are the run's non-personal (18-char) source-org and
+ * preview-org identifiers, for a host to stamp on outcome telemetry. They are
+ * asymmetric: `sourceOrgId` is set once the source org resolved (so it survives
+ * an early org-creation failure), `orgId` only once a preview org existed.
  */
 export type PreviewFailure = {
   status: 'failed';
@@ -39,6 +43,8 @@ export type PreviewFailure = {
   errorCode?: string;
   detail?: string[];
   fixable?: boolean;
+  sourceOrgId?: string;
+  orgId?: string;
 };
 
 /**
@@ -48,11 +54,15 @@ export type PreviewFailure = {
  * messages are still surfaced via {@link IUIService} — this type is purely
  * for programmatic routing (HTTP status codes, telemetry buckets, etc.).
  *
- *  - `ok` — pipeline succeeded; `frontdoorUrl` is ready to open.
+ *  - `ok` — pipeline succeeded; `frontdoorUrl` is ready to open. Carries the
+ *    run's `sourceOrgId` / `orgId` (see {@link PreviewFailure}) for telemetry.
  *  - `no-plugin` — no registered plugin matches the file path.
  *  - `failed` — see {@link PreviewFailure}.
  */
-export type PreviewResult = { status: 'ok'; frontdoorUrl: string } | { status: 'no-plugin' } | PreviewFailure;
+export type PreviewResult =
+  | { status: 'ok'; frontdoorUrl: string; sourceOrgId?: string; orgId?: string }
+  | { status: 'no-plugin' }
+  | PreviewFailure;
 
 /**
  * Result of {@link PreviewEngine.provision} — get-or-create a preview org for
@@ -84,4 +94,6 @@ export type PreviewDeployResult = { status: 'ok' } | { status: 'no-plugin' } | P
  *    `appUrl`; omitted when the preview-org token can't be upgraded to a session.
  */
 export type PreviewAppUrlResult =
-  { status: 'ok'; appUrl: string; frontdoorUrl?: string } | { status: 'no-plugin' } | PreviewFailure;
+  | { status: 'ok'; appUrl: string; frontdoorUrl?: string }
+  | { status: 'no-plugin' }
+  | PreviewFailure;

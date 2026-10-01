@@ -5,22 +5,27 @@
  *
  * Every property these events carry is non-PII BY CONSTRUCTION: a fixed
  * step-name enum, a fixed status enum, a fixed size bucket, and numeric
- * durations. No file names, paths, org identifiers, or content ever ride here,
- * so these events never route through a sanitizer. A non-VS-Code host (or
- * disabled telemetry) gets {@link NoOpTelemetry}, so emitting is always safe.
+ * durations. They also carry Salesforce org identifiers (`sourceOrgId`, `orgId`)
+ * when an org has been provisioned — non-personal 18-char org IDs, deliberately
+ * included so support can correlate a customer's telemetry with their org. No
+ * file names, paths, usernames, emails, or content ever ride here, so these
+ * events never route through a sanitizer. A non-VS-Code host (or disabled
+ * telemetry) gets {@link NoOpTelemetry}, so emitting is always safe.
  */
 export const CoreTelemetryEvent = {
   /**
    * One per EXECUTED setup step (skipped steps emit nothing). Carries the fixed
-   * step name and outcome as properties `{ step, status }` and the step's
-   * wall-clock cost as measurement `{ durationMs }`. The deploy step's
-   * `durationMs` is the deploy's own start-to-end time.
+   * step name and outcome as properties `{ step, status }`, the org identifiers
+   * `{ sourceOrgId?, orgId? }` once an org exists, and the step's wall-clock cost
+   * as measurement `{ durationMs }`. The deploy step's `durationMs` is the
+   * deploy's own start-to-end time.
    */
   SetupStep: 'preview.setupStep',
   /**
-   * Emitted once when the deploy step runs, carrying only a coarse size bucket
+   * Emitted once when the deploy step runs, carrying a coarse size bucket
    * `{ scaleBucket }` for the deploy's total component count — never the exact
-   * count, so it cannot fingerprint a project.
+   * count, so it cannot fingerprint a project — plus the org identifiers
+   * `{ sourceOrgId?, orgId? }`.
    */
   DeployScale: 'preview.deployScale'
 } as const;

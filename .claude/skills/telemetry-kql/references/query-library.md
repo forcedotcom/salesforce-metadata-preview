@@ -1,6 +1,6 @@
 # KQL Query Library
 
-A curated set of ten ready-to-run KQL queries for the Metadata Preview extension. Each one targets a different preview event slice and a different KQL technique, so use them as starting points and adjust the time window, the `by` dimension, or the chart type to fit the real question.
+A curated set of eleven ready-to-run KQL queries for the Metadata Preview extension. Each one targets a different preview event slice and a different KQL technique, so use them as starting points and adjust the time window, the `by` dimension, or the chart type to fit the real question.
 
 Every query already applies the two required filters:
 `common.extname == 'salesforcedx-vscode-metadata-preview'` and a `commandName` match. See [../SKILL.md](../SKILL.md) for the schema and the four query rules; see [event-catalog.md](event-catalog.md) for every event's full property and measurement list. Most events' emit sites live in [extension.ts](../../../../packages/salesforcedx-vscode-metadata-preview/src/extension.ts); the two CORE events (`preview.setupStep`, `preview.deployScale`) are emitted from [previewOrchestrator.ts](../../../../packages/metadata-preview-core/src/runtime/orchestrator/previewOrchestrator.ts) but land in the same `customEvents` table.
@@ -114,7 +114,7 @@ customEvents
 | render piechart with (title="Fix with Vibes: AFV Availability at Click")
 ```
 
-That measures click volume. To measure per-user adoption instead, count distinct users with `dcount(user_Id)`. `user_Id` is the standard App Insights column carrying the anonymized user identifier that the Salesforce platform telemetry layer attaches (preview's own code never sets it, and it is the only identity dimension, used purely to count unique users in aggregate, per [docs/telemetry-overview.md](../../../../docs/telemetry-overview.md)):
+That measures click volume. To measure per-user adoption instead, count distinct users with `dcount(user_Id)`. `user_Id` is the standard App Insights column carrying the anonymized user identifier that the Salesforce platform telemetry layer attaches (preview's own code never sets it, and it is the only PER-USER identity dimension, used purely to count unique users in aggregate, per [docs/telemetry-overview.md](../../../../docs/telemetry-overview.md)). The `projectId` / `sourceOrgId` / `orgId` correlation dimensions (query 11) identify a workspace or an org, never a person, so they do not overlap with `user_Id`:
 
 ```kql
 customEvents
@@ -216,7 +216,7 @@ customEvents
 | render timechart with (title="Preview Org Invalidations per Day")
 ```
 
-The event only fires when at least one org was actually torn down (`orgCount >= 1`), so every row is a real rebuild trigger. A delete that invalidated nothing, or a `deleteAll` that threw, emits nothing. Correlate a spike here with a rise in the "Fresh org build" / "Long build" buckets of query 4.
+The event only fires when at least one org was actually torn down (`orgCount >= 1`), so every row is a real rebuild trigger. A delete that invalidated nothing, or a `deleteAll` that threw, emits nothing. Correlate a spike here with a rise in the "Fresh org build" / "Long build" buckets of query 4. This event also carries `sourceOrgId` (the source org whose preview orgs were torn down), so you can scope it to one customer by adding `| where tostring(customDimensions['sourceOrgId']) == "00Dxx0000000000AAA"` (see query 11).
 
 ---
 
@@ -240,9 +240,37 @@ customEvents
 
 ---
 
+## 11. Triage One Customer's Runs (the global correlation dimensions)
+
+Three non-personal dimensions ride on top of the per-event fields and are the correlation keys for support triage: `projectId` (a one-way SHA-256 hash of the workspace ROOT path, stamped on EVERY event), and `sourceOrgId` / `orgId` (the 18-char source/sandbox org and the minted preview org). The two org IDs are NOT stamped in lockstep: `sourceOrgId` rides once the source org resolves (`preview.completed` including a pre-org `failed` run, `preview.setupStep` including a failed `getOrCreateOrg`, `preview.deployScale`, and `preview.orgInvalidated`), while `orgId` rides only once a preview org is provisioned (so it is absent on any pre-org failure). Keying triage on `sourceOrgId` therefore catches strictly more of a customer's runs than `orgId`. See [Global correlation dimensions](event-catalog.md#global-correlation-dimensions-not-repeated-per-event) for exactly which events carry each. Technique: filter one correlation dimension to a known value from a support report, then list the terminal outcomes newest-first. None of the three is a username, URL, or raw path.
+
+```kql
+// One customer's recent preview outcomes, keyed on their source org id.
+// Swap sourceOrgId->orgId to match on the minted preview org, or ->projectId for the workspace hash.
+let targetOrgId = "00Dxx0000000000AAA";   // the affected org id from the support report
+customEvents
+| where customDimensions['common.extname'] == 'salesforcedx-vscode-metadata-preview'
+| where customDimensions['commandName'] == "preview.completed"
+| where timestamp > ago(30d)
+| where tostring(customDimensions['sourceOrgId']) == targetOrgId
+| extend status     = tostring(customDimensions['status']),
+         pluginId   = tostring(customDimensions['pluginId']),
+         code       = tostring(customDimensions['code']),
+         errorCode  = tostring(customDimensions['errorCode']),
+         projectId  = tostring(customDimensions['projectId']),
+         orgId      = tostring(customDimensions['orgId']),
+         durationMs = todouble(customMeasurements['durationMs'])
+| project timestamp, status, pluginId, code, errorCode, projectId, orgId, durationMs
+| order by timestamp desc
+```
+
+To widen the triage to the whole setup pipeline for that org, run the same `sourceOrgId` filter against `preview.setupStep` (project `step`, `status`, `reused`, and `durationMs`) to see which stage failed; filter on `sourceOrgId` rather than `orgId` here, because a failure in the `getOrCreateOrg` step never minted a preview org, so those failed-stage rows carry `sourceOrgId` but no `orgId`. To break adoption or reliability down by distinct workspace instead of org, add `projectId` to any query: `summarize dcount(tostring(customDimensions['projectId']))` counts unique projects, and `... by tostring(customDimensions['projectId'])` groups any metric per project. The org IDs and `projectId` ride the structured `sendEvent` path (forwarded verbatim, never through the exception sanitizer), so they are always present as sent on the events listed above.
+
+---
+
 ## Notes on what is NOT queryable here
 
-- **No single-session trace.** The sister visualizer skill ships a "reconstruct one user journey" query keyed on a `sessionId` (`viz_{uuid}`). Preview has NO session concept and emits no `sessionId`, so that query has no preview equivalent. Do not port it. Correlate preview events by `timestamp` and `user_Id` instead.
+- **No single-session trace.** The sister visualizer skill ships a "reconstruct one user journey" query keyed on a `sessionId` (`viz_{uuid}`). Preview has NO session concept and emits no `sessionId`, so that query has no preview equivalent. Do not port it. Correlate preview events by `timestamp`, `user_Id`, and the global `projectId` / `sourceOrgId` / `orgId` dimensions instead (see query 11 and [Global correlation dimensions](event-catalog.md#global-correlation-dimensions-not-repeated-per-event)): `projectId` groups events from one workspace, and the org IDs group events touching one org, so a run's events chain together even without a session id.
 - **Pipeline errors are split across two tables.** `preview.pipelineError` sends its sanitized, truncated exception MESSAGE through Core's `sendException`, which App Insights records in the `exceptions` table (not `customEvents`); read the message text there. The queryable-in-`customEvents` artifact is the companion `preview.pipelineError.context` event (a `commandName`), which you can count and slice by `errorType` (`error.constructor.name`, or `typeof` for a non-Error thrown value) and `phase` (`command` vs. `retry`). Query that event for pipeline-error volume and breakdown.
 - **Activation failures are not live (deferred).** There is no `preview.activationFailed` event: telemetry only becomes live once `bootstrapTelemetry` has loaded Core, so an activation failure has no live sink. It surfaces analytically as the ABSENCE of a `preview.activated` event; a bootstrap failure is logged locally to the "Metadata Preview" output channel as `Telemetry unavailable: ...`, not to App Insights.
 

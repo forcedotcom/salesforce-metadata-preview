@@ -44,11 +44,20 @@ export interface PreviewSetupHandle {
  * `detail` carries the failing step's optional formatted diagnostic chain (a
  * deploy component-failure summary), and `fixable` marks a user-code error an
  * agent can repair — both threaded straight from the step result so the engine
- * can lift them into `PreviewResult`.
+ * can lift them into `PreviewResult`. `sourceOrgId` / `orgId` ride along so the
+ * engine can stamp the failed run's non-personal org IDs onto telemetry.
  */
 export type PreviewSetupOutcome =
   | { ok: true; handle: PreviewSetupHandle }
-  | { ok: false; error?: unknown; reason?: string; detail?: string[]; fixable?: boolean };
+  | {
+      ok: false;
+      error?: unknown;
+      reason?: string;
+      detail?: string[];
+      fixable?: boolean;
+      sourceOrgId?: string;
+      orgId?: string;
+    };
 
 export class PreviewOrchestrator {
   private readonly orgManager: OrgManager;
@@ -106,6 +115,18 @@ export class PreviewOrchestrator {
     const serverTotal = deployResult?.response?.numberComponentsTotal;
     const total = typeof serverTotal === 'number' && serverTotal > 0 ? serverTotal : context.deployComponentCount;
     return typeof total === 'number' && total > 0 ? total : undefined;
+  }
+
+  /**
+   * The run's org identifiers, each included only when known. `sourceOrgId`
+   * prefers the persisted record but falls back to the id the org step captured
+   * before provisioning, so a PRE-org failure still carries it; `orgId` exists
+   * only once a record does. Non-personal 18-char org IDs, for support triage.
+   */
+  private orgIds(context: SetupContext): { sourceOrgId?: string; orgId?: string } {
+    const sourceOrgId = context.record?.sourceOrgId ?? context.sourceOrgId;
+    const orgId = context.record?.orgId;
+    return { ...(sourceOrgId ? { sourceOrgId } : {}), ...(orgId ? { orgId } : {}) };
   }
 
   private registerDefaultSteps(): void {
@@ -194,13 +215,17 @@ export class PreviewOrchestrator {
       context.results.set(step.name, result);
 
       // Per-step timing (one event per EXECUTED step). Privacy: a fixed
-      // step-name enum, a fixed success/failed enum, and a duration number —
-      // never file names, paths, or content. `status` is derived from
-      // `result.success` (NOT from a thrown error): steps catch-and-return their
-      // failures, so a failed step would otherwise look successful.
+      // step-name enum, a fixed success/failed enum, a duration number, and the
+      // run's non-personal org IDs — never file names, paths, or content.
+      // `status` is derived from `result.success` (NOT from a thrown error):
+      // steps catch-and-return their failures, so a failed step would otherwise
+      // look successful. Org IDs are computed once and reused for the deploy-scale
+      // event and the failure return below.
+      const orgIds = this.orgIds(context);
       const stepProperties: TelemetryProperties = {
         step: step.name,
-        status: result.success ? 'success' : 'failed'
+        status: result.success ? 'success' : 'failed',
+        ...orgIds
       };
       // Create-vs-reuse: the org step reports whether an existing warm org was
       // reused (near-instant) or a fresh one was created (the slow provisioning
@@ -223,7 +248,7 @@ export class PreviewOrchestrator {
           const total = this.readDeployComponentTotal(result, context);
           const scaleBucket = total !== undefined ? bucketComponentScale(total) : undefined;
           if (scaleBucket) {
-            this.telemetry.sendEvent(CoreTelemetryEvent.DeployScale, { scaleBucket });
+            this.telemetry.sendEvent(CoreTelemetryEvent.DeployScale, { scaleBucket, ...orgIds });
           }
         }
       } catch (telemetryError) {
@@ -240,14 +265,16 @@ export class PreviewOrchestrator {
         // PreviewOrgError's code/retryable rather than a flat sentinel; carry the
         // step's message as `reason` so the engine has a usable fallback when the
         // captured error is not an Error (e.g. a raw deploy-response object).
-        // `detail`/`fixable` ride along so a deploy failure's component summary
-        // and agent-repairable flag reach the engine unchanged.
+        // `detail`/`fixable` and the run's org IDs ride along so a deploy
+        // failure's component summary, agent-repairable flag, and non-personal
+        // org IDs reach the engine unchanged.
         return {
           ok: false,
           error: result.error,
           reason: result.message,
           detail: result.detail,
-          fixable: result.fixable
+          fixable: result.fixable,
+          ...orgIds
         };
       }
 

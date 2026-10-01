@@ -107,7 +107,7 @@ describe('extension', () => {
     findPluginMock.mockReturnValue(undefined);
     previewMock.mockResolvedValue({ status: 'no-plugin' });
     markDirtyMock.mockResolvedValue(undefined);
-    deleteAllMock.mockResolvedValue(undefined);
+    deleteAllMock.mockResolvedValue({ count: 0 });
     hasValidPreviewOrgMock.mockResolvedValue(false);
     // clearAllMocks() wipes call records but not implementations; restore the
     // single-package default so a multi-package override in one test can't leak.

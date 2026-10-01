@@ -221,6 +221,13 @@ export class PreviewEngine {
    * setup, stage reporting, URL resolution, and failure mapping stay identical.
    */
   private async runPreview(plugin: PreviewPlugin, filePath: string): Promise<PreviewResult> {
+    // Hold the run's org IDs at function scope so a throw AFTER a successful
+    // provision (the URL/frontdoor resolution below lands in the catch, past the
+    // point `outcome` is in scope) still carries them onto the failed result,
+    // matching the !ok branch. Without this, a post-provision failure would emit
+    // an outcome event with neither ID even though the org exists.
+    let sourceOrgId: string | undefined;
+    let orgId: string | undefined;
     try {
       const outcome = await this.orchestrator.setupPreviewOrg(plugin.metadata.assignPermsets ?? false);
       if (!outcome.ok) {
@@ -233,9 +240,25 @@ export class PreviewEngine {
           outcome.detail,
           outcome.fixable
         );
+        // Lift the org IDs the orchestrator captured so a host can stamp them on
+        // outcome telemetry for support triage. sourceOrgId is present once the
+        // source org resolved, so it survives a pre-org failure; orgId only once
+        // a preview org was provisioned (e.g. a later deploy/assign failure).
+        if (outcome.sourceOrgId) {
+          result.sourceOrgId = outcome.sourceOrgId;
+        }
+        if (outcome.orgId) {
+          result.orgId = outcome.orgId;
+        }
         this.surfaceFailure(result);
         return result;
       }
+
+      // Capture the provisioned org's IDs now so a throw in the URL/frontdoor
+      // resolution below (which lands in the catch) can still stamp them. `orgId`
+      // is always present on a prepared record; `sourceOrgId` may be undefined.
+      sourceOrgId = outcome.handle.record.sourceOrgId;
+      orgId = outcome.handle.record.orgId;
 
       // Final dynamic stage — always runs once org setup succeeds. The planner
       // knows its precomputed index/total (M), so the stepper completes instead
@@ -249,13 +272,29 @@ export class PreviewEngine {
       const frontdoorUrl = await this.ui.withProgress('Opening org in browser...', () =>
         orgUtils.getFrontdoorUrl(relativeUrl)
       );
-      return { status: 'ok', frontdoorUrl };
+      // Surface the run's org IDs (source/sandbox + minted preview org) so a
+      // host can stamp them on outcome telemetry for support triage.
+      return {
+        status: 'ok',
+        frontdoorUrl,
+        sourceOrgId,
+        orgId
+      };
     } catch (error) {
       // Log the original throwable before mapping: a step-originated failure
       // already logged itself, but an unexpected throw here (or a non-Error
       // value) would otherwise leave the cause recorded nowhere.
       this.logger.error('Preview pipeline threw', error);
       const result = toFailedResult(error);
+      // A throw after a successful provision (URL/frontdoor mint) still knows the
+      // run's org IDs, so stamp them here too — otherwise a post-provision failure
+      // would be the one failure path that loses both, even though the org exists.
+      if (sourceOrgId) {
+        result.sourceOrgId = sourceOrgId;
+      }
+      if (orgId) {
+        result.orgId = orgId;
+      }
       this.surfaceFailure(result);
       return result;
     }
@@ -410,11 +449,12 @@ export class PreviewEngine {
 
   /**
    * Delete every preview org for the current source org. Returns the number of
-   * preview orgs torn down (0 when there were none) so a host can record that a
-   * file delete invalidated the reusable org — the next preview then pays the
-   * full fresh-provisioning cost instead of a near-instant reuse.
+   * preview orgs torn down (`count`, 0 when there were none) so a host can record
+   * that a file delete invalidated the reusable org — the next preview then pays
+   * the full fresh-provisioning cost instead of a near-instant reuse — plus the
+   * resolved `sourceOrgId` so the host can attribute the teardown to that org.
    */
-  async deleteAll(): Promise<number> {
+  async deleteAll(): Promise<{ count: number; sourceOrgId?: string }> {
     return this.orgManager.deleteAllPreviewOrgs();
   }
 

@@ -1,6 +1,8 @@
+import { createHash } from 'node:crypto';
 import * as vscode from 'vscode';
 import { activate, deactivate } from '../../src/extension';
 import { getPackageDirectories } from '../../src/adapters/vscodeProjectFiles';
+import { VSCodeTelemetryProvider } from '../../src/telemetry/vscodeTelemetryProvider';
 import { FIX_WITH_VIBES_SETTING } from '../../src/constants/constants';
 
 // --- Engine + core mock (adds getAllPlugins for the activation snapshot) ---
@@ -122,6 +124,29 @@ describe('extension telemetry emission', () => {
     expect(sendEventMock).toHaveBeenCalledWith('settings.snapshot', { enableFixWithVibes: 'false' });
   });
 
+  it('stamps the sha256 projectId as a telemetry default so it rides every event', () => {
+    // The projectId is a provider defaultProps default, which the provider merges
+    // into EVERY sendEvent/sendException (host and the shared core pipeline).
+    // Asserting only the engine context (as the org-reuse-scope tests do) would
+    // NOT catch dropping it here, silently breaking "projectId rides every event".
+    (vscode.workspace as any).workspaceFolders = [{ uri: { fsPath: '/path/to/project' } }];
+
+    activate(createContext());
+
+    const expectedProjectId = createHash('sha256').update('/path/to/project').digest('hex');
+    expect(VSCodeTelemetryProvider).toHaveBeenCalledWith(
+      expect.objectContaining({ defaultProps: { projectId: expectedProjectId } })
+    );
+  });
+
+  it('stamps an empty defaultProps (no projectId) when no workspace folder is open', () => {
+    (vscode.workspace as any).workspaceFolders = undefined;
+
+    activate(createContext());
+
+    expect(VSCodeTelemetryProvider).toHaveBeenCalledWith(expect.objectContaining({ defaultProps: {} }));
+  });
+
   it('does NOT bootstrap telemetry when context.extension is absent', async () => {
     activate({ subscriptions: [] } as any);
     await flush();
@@ -198,6 +223,42 @@ describe('extension telemetry emission', () => {
       },
       expect.objectContaining({ durationMs: expect.any(Number) })
     );
+  });
+
+  it('stamps sourceOrgId + orgId on completed when the result carries them (org correlation for triage)', async () => {
+    previewMock.mockResolvedValue({
+      status: 'ok',
+      frontdoorUrl: 'https://x.my.salesforce.com/secur/frontdoor?sid=SIDTOKEN',
+      sourceOrgId: '00Dxx0000000001AAA',
+      orgId: '00Dyy0000000002BBB'
+    });
+    activate(createContext());
+    await flush();
+
+    await previewHandler()({ fsPath: '/x/A.flexipage-meta.xml' });
+
+    expect(sendEventMock).toHaveBeenCalledWith(
+      'preview.completed',
+      expect.objectContaining({
+        status: 'ok',
+        sourceOrgId: '00Dxx0000000001AAA',
+        orgId: '00Dyy0000000002BBB'
+      }),
+      expect.objectContaining({ durationMs: expect.any(Number) })
+    );
+  });
+
+  it('omits org ids from completed when the result carries none (an early failure never provisioned an org)', async () => {
+    previewMock.mockResolvedValue({ status: 'failed', reason: 'boom', code: 'X', retryable: true, fixable: false });
+    activate(createContext());
+    await flush();
+
+    await previewHandler()({ fsPath: '/x/A.flexipage-meta.xml' });
+
+    const completedCall = sendEventMock.mock.calls.find(call => call[0] === 'preview.completed');
+    expect(completedCall).toBeDefined();
+    expect(completedCall?.[1]).not.toHaveProperty('orgId');
+    expect(completedCall?.[1]).not.toHaveProperty('sourceOrgId');
   });
 
   it('emits completed(failed) with only classifier flags, never reason/detail', async () => {
@@ -505,19 +566,39 @@ describe('extension telemetry emission', () => {
       return deleteHandler;
     };
 
-    it('emits orgInvalidated with the torn-down count when a delete invalidates preview org(s)', async () => {
-      deleteAllMock.mockResolvedValue(2);
+    it('emits orgInvalidated with the torn-down count AND sourceOrgId when a delete invalidates preview org(s)', async () => {
+      deleteAllMock.mockResolvedValue({ count: 2, sourceOrgId: '00Dsrc000000000AAA' });
       const onDidDelete = await activateWithDeleteWatcher();
 
       onDidDelete();
       await flush();
 
       expect(deleteAllMock).toHaveBeenCalledTimes(1);
-      expect(sendEventMock).toHaveBeenCalledWith('preview.orgInvalidated', undefined, { orgCount: 2 });
+      // The source (sandbox) org id rides along so support can correlate the
+      // teardown with the customer's org; the count is a measurement.
+      expect(sendEventMock).toHaveBeenCalledWith(
+        'preview.orgInvalidated',
+        { sourceOrgId: '00Dsrc000000000AAA' },
+        { orgCount: 2 }
+      );
+    });
+
+    it('falls back to NO properties if deleteAll ever reports a count with no sourceOrgId (defensive)', async () => {
+      // The core pairs count>0 with a resolved sourceOrgId, so this shape should
+      // not occur in practice — but the host guards it (`sourceOrgId ? ... :
+      // undefined`), and this locks that guard so the event still fires cleanly
+      // (count only) rather than stamping an undefined property.
+      deleteAllMock.mockResolvedValue({ count: 1 });
+      const onDidDelete = await activateWithDeleteWatcher();
+
+      onDidDelete();
+      await flush();
+
+      expect(sendEventMock).toHaveBeenCalledWith('preview.orgInvalidated', undefined, { orgCount: 1 });
     });
 
     it('does NOT emit orgInvalidated when a delete tears down no preview org (count 0)', async () => {
-      deleteAllMock.mockResolvedValue(0);
+      deleteAllMock.mockResolvedValue({ count: 0 });
       const onDidDelete = await activateWithDeleteWatcher();
 
       onDidDelete();

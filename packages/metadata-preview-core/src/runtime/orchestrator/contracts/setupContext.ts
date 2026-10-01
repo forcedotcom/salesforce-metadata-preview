@@ -43,6 +43,14 @@ export interface SetupContext {
   /** The persisted preview-org record. Set by GetOrCreateOrgStep. */
   record?: PreviewOrgRecord;
 
+  /**
+   * The source (sandbox) org id, captured by GetOrCreateOrgStep the moment it
+   * resolves — BEFORE a preview org is provisioned. Unlike `record.sourceOrgId`
+   * (set only once an org is created/reused), this survives a PRE-org failure, so
+   * the orchestrator can stamp the source org onto a failed run's telemetry.
+   */
+  sourceOrgId?: string;
+
   /** Whether to assign permission sets */
   assignPermsets: boolean;
 

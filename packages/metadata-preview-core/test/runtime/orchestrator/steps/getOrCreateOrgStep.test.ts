@@ -109,6 +109,30 @@ describe('GetOrCreateOrgStep', () => {
     expect(result.data?.isReuse).toBe(true);
   });
 
+  it('captures context.sourceOrgId from onSourceOrgResolved even when the org step later fails', async () => {
+    // The callback fires the instant the source org resolves — BEFORE a preview
+    // org exists. So a subsequent create/reuse failure must still leave
+    // context.sourceOrgId set, so the orchestrator can stamp it onto the failed
+    // run's telemetry for support triage.
+    const orgManager = {
+      getOrCreatePreviewOrg: jest.fn(
+        async (_onResolved?: unknown, onSourceOrgResolved?: (sourceOrgId: string) => void) => {
+          onSourceOrgResolved?.('00Dsrc000000000AAA');
+          throw new PreviewOrgIneligibleError('not eligible');
+        }
+      )
+    } as unknown as OrgManager;
+    const step = new GetOrCreateOrgStep(orgManager);
+    const context = createContext();
+
+    const result = await step.execute(context);
+
+    expect(result.success).toBe(false);
+    expect(context.sourceOrgId).toBe('00Dsrc000000000AAA');
+    // No preview org was ever provisioned, so no record.
+    expect(context.record).toBeUndefined();
+  });
+
   it('returns a failure result carrying the real message WITHOUT toasting or leaking a sentinel when no org selected', async () => {
     const orgManager = {
       getOrCreatePreviewOrg: jest.fn(async () => undefined)

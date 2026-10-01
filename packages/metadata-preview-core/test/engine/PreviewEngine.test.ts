@@ -290,6 +290,85 @@ describe('PreviewEngine', () => {
     expect(result.fixable).toBe(true);
   });
 
+  it('lifts orchestrator org IDs onto a failure that got past org creation (deploy failure)', async () => {
+    const plugin = {
+      metadata: { id: 'p', assignPermsets: false },
+      getMetadataUIURL: jest.fn()
+    } as any;
+    MockedPluginManager.prototype.findPluginForFile = jest.fn().mockReturnValue(plugin);
+    // A deploy failure: the org was provisioned, so the orchestrator carries the
+    // org IDs out; the engine lifts them onto the failed result so a host can
+    // stamp them on outcome telemetry.
+    MockedOrchestrator.prototype.setupPreviewOrg = jest.fn().mockResolvedValue({
+      ok: false,
+      error: { response: { success: false } },
+      reason: 'Deployment failed. Preview will not be opened.',
+      sourceOrgId: 'sandbox18',
+      orgId: 'previewOrg18'
+    });
+
+    const engine = new PreviewEngine({
+      storage: createStorage(),
+      projectFiles: createProjectFiles(),
+      getSourceConnection: async () => ({}) as Connection,
+      ui: createUI()
+    });
+
+    const result = (await engine.preview({ filePath: '/foo.cls' })) as Extract<PreviewResult, { status: 'failed' }>;
+    expect(result.sourceOrgId).toBe('sandbox18');
+    expect(result.orgId).toBe('previewOrg18');
+  });
+
+  it('lifts sourceOrgId (but not orgId) onto a PRE-org failure once the source org resolved', async () => {
+    const plugin = {
+      metadata: { id: 'p', assignPermsets: false },
+      getMetadataUIURL: jest.fn()
+    } as any;
+    MockedPluginManager.prototype.findPluginForFile = jest.fn().mockReturnValue(plugin);
+    // The source org resolved but org creation then failed before a preview org
+    // existed: the orchestrator carries sourceOrgId (from context.sourceOrgId) with
+    // no orgId. The engine must lift sourceOrgId onto the failed result and leave
+    // orgId undefined so support can still correlate the failed run to its sandbox.
+    MockedOrchestrator.prototype.setupPreviewOrg = jest.fn().mockResolvedValue({
+      ok: false,
+      reason: 'creation rejected',
+      sourceOrgId: 'sandbox18'
+    });
+
+    const engine = new PreviewEngine({
+      storage: createStorage(),
+      projectFiles: createProjectFiles(),
+      getSourceConnection: async () => ({}) as Connection,
+      ui: createUI()
+    });
+
+    const result = (await engine.preview({ filePath: '/foo.cls' })) as Extract<PreviewResult, { status: 'failed' }>;
+    expect(result.sourceOrgId).toBe('sandbox18');
+    expect(result.orgId).toBeUndefined();
+  });
+
+  it('leaves org IDs unset on a failure that never provisioned an org', async () => {
+    const plugin = {
+      metadata: { id: 'p', assignPermsets: false },
+      getMetadataUIURL: jest.fn()
+    } as any;
+    MockedPluginManager.prototype.findPluginForFile = jest.fn().mockReturnValue(plugin);
+    // An early org-creation failure: no record, so the orchestrator carries no
+    // org IDs and the failed result leaves them undefined.
+    MockedOrchestrator.prototype.setupPreviewOrg = jest.fn().mockResolvedValue({ ok: false, reason: 'no org' });
+
+    const engine = new PreviewEngine({
+      storage: createStorage(),
+      projectFiles: createProjectFiles(),
+      getSourceConnection: async () => ({}) as Connection,
+      ui: createUI()
+    });
+
+    const result = (await engine.preview({ filePath: '/foo.cls' })) as Extract<PreviewResult, { status: 'failed' }>;
+    expect(result.sourceOrgId).toBeUndefined();
+    expect(result.orgId).toBeUndefined();
+  });
+
   it('lifts orchestrator detail but leaves fixable unset for a non-deploy failure', async () => {
     const plugin = {
       metadata: { id: 'p', assignPermsets: false },
@@ -391,10 +470,93 @@ describe('PreviewEngine', () => {
       expect.objectContaining({ readFile: expect.any(Function) })
     );
     expect(getFrontdoorUrl).toHaveBeenCalledWith('/lightning/setup/foo');
+    // The run's org id is surfaced on the ok result (for outcome telemetry);
+    // `sourceOrgId` is absent here since the record carries none.
     expect(result).toEqual({
       status: 'ok',
-      frontdoorUrl: 'https://example.salesforce.com/secur/frontdoor.jsp'
+      frontdoorUrl: 'https://example.salesforce.com/secur/frontdoor.jsp',
+      orgId: 'org'
     });
+  });
+
+  it('surfaces BOTH sourceOrgId and orgId on an ok result when the record carries a source org', async () => {
+    // The happy-path test above uses an orgId-only record, so it never exercises
+    // the ok-path `sourceOrgId` lift. A preview minted from a known sandbox
+    // source org carries a truthy `record.sourceOrgId`; the engine must surface
+    // it on the ok result so the host can stamp it on preview.completed. Without
+    // this, dropping the `sourceOrgId` line on the ok return would go uncaught.
+    const plugin = {
+      metadata: { id: 'p', assignPermsets: true },
+      getMetadataUIURL: jest.fn().mockResolvedValue('/lightning/setup/foo')
+    } as any;
+    MockedPluginManager.prototype.findPluginForFile = jest.fn().mockReturnValue(plugin);
+
+    const connection = {} as Connection;
+    const record: PreviewOrgRecord = {
+      orgId: 'previewOrg18',
+      sourceOrgId: 'sandbox18',
+      username: 'u',
+      recordId: 'rec',
+      instanceUrl: 'i'
+    };
+    MockedOrchestrator.prototype.setupPreviewOrg = jest
+      .fn()
+      .mockResolvedValue({ ok: true, handle: { connection, record, stagePlanner: { reportFinal: jest.fn() } } });
+    MockedOrgUtilsImpl.prototype.getFrontdoorUrl = jest
+      .fn()
+      .mockResolvedValue('https://example.salesforce.com/secur/frontdoor.jsp');
+
+    const engine = new PreviewEngine({
+      storage: createStorage(),
+      projectFiles: createProjectFiles(),
+      getSourceConnection: async () => ({}) as Connection,
+      ui: createUI()
+    });
+
+    const result = await engine.preview({ filePath: '/foo.cls' });
+    expect(result).toEqual({
+      status: 'ok',
+      frontdoorUrl: 'https://example.salesforce.com/secur/frontdoor.jsp',
+      sourceOrgId: 'sandbox18',
+      orgId: 'previewOrg18'
+    });
+  });
+
+  it('lifts BOTH org IDs onto a POST-provision failure (frontdoor mint throws after setup)', async () => {
+    // Setup succeeds (the org is provisioned, so record carries both IDs), then
+    // getFrontdoorUrl throws — landing in runPreview's catch. That catch is the
+    // one failure path that used to lose both IDs even though the org exists; the
+    // engine must still stamp them so a post-provision failure stays correlatable.
+    const plugin = {
+      metadata: { id: 'p', assignPermsets: false },
+      getMetadataUIURL: jest.fn().mockResolvedValue('/lightning/setup/foo')
+    } as any;
+    MockedPluginManager.prototype.findPluginForFile = jest.fn().mockReturnValue(plugin);
+
+    const connection = {} as Connection;
+    const record: PreviewOrgRecord = {
+      orgId: 'previewOrg18',
+      sourceOrgId: 'sandbox18',
+      username: 'u',
+      recordId: 'rec',
+      instanceUrl: 'i'
+    };
+    MockedOrchestrator.prototype.setupPreviewOrg = jest
+      .fn()
+      .mockResolvedValue({ ok: true, handle: { connection, record, stagePlanner: { reportFinal: jest.fn() } } });
+    MockedOrgUtilsImpl.prototype.getFrontdoorUrl = jest.fn().mockRejectedValue(new Error('frontdoor mint failed'));
+
+    const engine = new PreviewEngine({
+      storage: createStorage(),
+      projectFiles: createProjectFiles(),
+      getSourceConnection: async () => ({}) as Connection,
+      ui: createUI()
+    });
+
+    const result = (await engine.preview({ filePath: '/foo.cls' })) as Extract<PreviewResult, { status: 'failed' }>;
+    expect(result.status).toBe('failed');
+    expect(result.sourceOrgId).toBe('sandbox18');
+    expect(result.orgId).toBe('previewOrg18');
   });
 
   it('emits the final stage with the planner-computed (index, total) for a cold M=4 preview', async () => {
@@ -465,7 +627,9 @@ describe('PreviewEngine', () => {
     });
 
     const result = await engine.preview({ filePath: '/foo.cls' });
-    expect(result).toEqual({ status: 'failed', reason: 'plugin blew up' });
+    // The throw happened AFTER a successful provision, so the failed result now
+    // carries the run's `orgId` for telemetry (record has no `sourceOrgId`).
+    expect(result).toEqual({ status: 'failed', reason: 'plugin blew up', orgId: 'org' });
     // A generic (non-PreviewOrg) error never populates `detail` — we do not
     // expose a raw top-level JS stack.
     expect((result as Extract<PreviewResult, { status: 'failed' }>).detail).toBeUndefined();
@@ -514,7 +678,8 @@ describe('PreviewEngine', () => {
     // The catch path uses the default fallback ('Preview failed') for a non-Error
     // throw; the surfaced reason is human-usable, not the raw stringified value.
     const result = await engine.preview({ filePath: '/foo.cls' });
-    expect(result).toEqual({ status: 'failed', reason: 'Preview failed' });
+    // Post-provision throw, so the failed result carries the run's `orgId`.
+    expect(result).toEqual({ status: 'failed', reason: 'Preview failed', orgId: 'org' });
     expect(ui.showError).toHaveBeenCalledWith('Preview failed');
   });
 
@@ -603,7 +768,9 @@ describe('PreviewEngine', () => {
       });
 
       const result = await engine.preview({ filePath: '/foo.cls' });
-      expect(result).toEqual({ status: 'failed', reason: 'kaboom' });
+      // Post-provision throw (getMetadataUIURL rejected after a successful setup),
+      // so the failed result carries the provisioned org's `orgId` for telemetry.
+      expect(result).toEqual({ status: 'failed', reason: 'kaboom', orgId: 'org' });
       expect(ui.showError).toHaveBeenCalledTimes(1);
       expect(ui.showError).toHaveBeenCalledWith('kaboom');
     });
@@ -629,7 +796,9 @@ describe('PreviewEngine', () => {
 
       const result = await engine.preview({ filePath: '/foo.cls' });
       // The result is still returned so the host can render its in-panel error…
-      expect(result).toEqual({ status: 'failed', reason: 'kaboom' });
+      // Post-provision throw (getMetadataUIURL rejected after a successful setup),
+      // so the failed result carries the provisioned org's `orgId` for telemetry.
+      expect(result).toEqual({ status: 'failed', reason: 'kaboom', orgId: 'org' });
       // …but the engine does NOT toast (the host owns the failure surface).
       expect(ui.showError).not.toHaveBeenCalled();
     });
@@ -714,7 +883,8 @@ describe('PreviewEngine', () => {
       );
       expect(result).toEqual({
         status: 'ok',
-        frontdoorUrl: 'https://x.salesforce.com/secur/frontdoor.jsp?retURL=/lightning/page/home'
+        frontdoorUrl: 'https://x.salesforce.com/secur/frontdoor.jsp?retURL=/lightning/page/home',
+        orgId: 'org'
       });
     });
 
@@ -739,7 +909,7 @@ describe('PreviewEngine', () => {
 
       const result = await engine.preview({ filePath: undefined });
       expect(getPluginById).toHaveBeenCalledWith('salesforce.home');
-      expect(result).toEqual({ status: 'ok', frontdoorUrl: 'https://x/secur/frontdoor.jsp' });
+      expect(result).toEqual({ status: 'ok', frontdoorUrl: 'https://x/secur/frontdoor.jsp', orgId: 'org' });
     });
 
     it('defensively returns {status:"no-plugin"} if the home plugin is missing from the registry', async () => {
@@ -779,8 +949,11 @@ describe('PreviewEngine', () => {
     expect(markPreviewOrgDirty).toHaveBeenCalled();
   });
 
-  it('deleteAll delegates to OrgManager.deleteAllPreviewOrgs', async () => {
-    const deleteAllPreviewOrgs = jest.fn().mockResolvedValue(undefined);
+  it('deleteAll delegates to OrgManager.deleteAllPreviewOrgs and returns its { count, sourceOrgId }', async () => {
+    // deleteAll now surfaces the deleted count AND the resolved source org id so
+    // the host can stamp sourceOrgId onto the orgInvalidated event; the engine
+    // must pass the OrgManager's result through unchanged.
+    const deleteAllPreviewOrgs = jest.fn().mockResolvedValue({ count: 2, sourceOrgId: 'sandbox18' });
     MockedOrgManager.prototype.deleteAllPreviewOrgs = deleteAllPreviewOrgs;
 
     const engine = new PreviewEngine({
@@ -789,7 +962,7 @@ describe('PreviewEngine', () => {
       getSourceConnection: async () => ({}) as Connection
     });
 
-    await engine.deleteAll();
+    await expect(engine.deleteAll()).resolves.toEqual({ count: 2, sourceOrgId: 'sandbox18' });
     expect(deleteAllPreviewOrgs).toHaveBeenCalled();
   });
 

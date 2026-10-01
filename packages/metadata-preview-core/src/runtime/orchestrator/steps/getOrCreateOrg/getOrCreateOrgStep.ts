@@ -58,10 +58,18 @@ export class GetOrCreateOrgStep extends BaseSetupStep {
     // telemetry: reusing a warm org is near-instant, creating a fresh one is the
     // slow 1-2 min path, so the split is a key performance signal.
     let isReuse: boolean | undefined;
-    const handle = await this.orgManager.getOrCreatePreviewOrg(resolution => {
-      isReuse = resolution.isReuse;
-      context.stagePlanner?.onOrgResolved(resolution);
-    });
+    const handle = await this.orgManager.getOrCreatePreviewOrg(
+      resolution => {
+        isReuse = resolution.isReuse;
+        context.stagePlanner?.onOrgResolved(resolution);
+      },
+      // Capture the source org id as soon as it resolves so a failure BEFORE a
+      // preview org exists still carries sourceOrgId out to the failed run's
+      // telemetry.
+      sourceOrgId => {
+        context.sourceOrgId = sourceOrgId;
+      }
+    );
 
     if (!handle) {
       // Log and return the failure result carrying the human-usable message; the
