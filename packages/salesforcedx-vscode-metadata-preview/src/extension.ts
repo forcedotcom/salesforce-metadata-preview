@@ -162,6 +162,16 @@ const PREVIEW_TRIGGERS = new Set([
 ]);
 
 /**
+ * True when a PROGRAMMATIC caller supplied the invocation descriptor. VS Code
+ * menu / command-palette contributions cannot pass a second command argument,
+ * so descriptor PRESENCE (even an empty object) is the authoritative
+ * native-vs-programmatic signal — shared by the file-path resolution and
+ * {@link resolveInvocation} so the two can never disagree on that boundary.
+ */
+const isProgrammatic = (invocation: PreviewInvocation | undefined): invocation is PreviewInvocation =>
+  invocation !== undefined;
+
+/**
  * Resolve the low-cardinality `{ source, trigger }` to stamp on preview
  * telemetry. A programmatic caller's descriptor wins when present, but each
  * field is validated against a fixed allowlist so a foreign caller can NEVER
@@ -174,7 +184,7 @@ const resolveInvocation = (
   uri: vscode.Uri | undefined,
   invocation: PreviewInvocation | undefined
 ): { source: string; trigger: string } => {
-  if (invocation && (invocation.source !== undefined || invocation.trigger !== undefined)) {
+  if (isProgrammatic(invocation)) {
     return {
       source: PREVIEW_SOURCES.has(invocation.source as string) ? (invocation.source as string) : 'unknown',
       trigger: PREVIEW_TRIGGERS.has(invocation.trigger as string) ? (invocation.trigger as string) : 'unknown'
@@ -300,7 +310,11 @@ export function activate(context: vscode.ExtensionContext): void {
         // defensive `finally` must NOT tear it down.
         let retained = false;
         try {
-          const filePath = getActiveFilePath(uri);
+          // The URI slot is authoritative for a PROGRAMMATIC caller: no URI means
+          // "open the org home page" (AFV's preview-org row), a URI means that
+          // file. The active-editor fallback is for descriptor-less NATIVE menu
+          // surfaces only, so it must never substitute a focused file here.
+          const filePath = isProgrammatic(invocation) ? uri?.fsPath : getActiveFilePath(uri);
           // A fixed catalog ID (e.g. `salesforce.flow`) or, for a no-file
           // invocation, the home plugin the engine will select. Never derived
           // from the filename/path. `undefined` (unsupported file) is omitted.

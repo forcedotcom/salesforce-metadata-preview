@@ -540,6 +540,28 @@ describe('extension telemetry emission', () => {
         expect.objectContaining({ hasUri: 'false', hasFile: 'true', source: 'vscode-ui', trigger: 'command-palette' })
       );
     });
+
+    it('ignores the active editor for a programmatic no-URI invocation: resolves home, not the focused file', async () => {
+      // A descriptor-bearing caller (AFV's "Create/Open Preview Org" row) passes
+      // no URI to mean "open the org home page". The active-editor fallback is
+      // for descriptor-less native menus ONLY, so a focused unrelated file must
+      // NOT be substituted — the preview targets home (filePath undefined).
+      (vscode.window as any).activeTextEditor = { document: { uri: { fsPath: '/x/A.flexipage-meta.xml' } } };
+      previewMock.mockResolvedValue({ status: 'ok', frontdoorUrl: 'https://x/secur/frontdoor?sid=SIDTOKEN' });
+      activate(createContext());
+      await flush();
+
+      await previewHandler()(undefined, { source: 'agentforce-vibes', trigger: 'preview-org-button' });
+
+      expect(previewMock).toHaveBeenCalledWith({ filePath: undefined });
+      expect(sendEventMock).toHaveBeenCalledWith('preview.requested', {
+        hasUri: 'false',
+        hasFile: 'false',
+        source: 'agentforce-vibes',
+        trigger: 'preview-org-button',
+        pluginId: 'salesforce.home'
+      });
+    });
   });
 
   describe('org invalidation on file delete', () => {
