@@ -29,10 +29,10 @@ Beyond the per-event fields documented below, the provider stamps deliberate, no
 | **Terminal outcome** | The single [preview.completed](#previewcompleted) event that records how a run ended (`ok`, `no-plugin`, or `failed`). This is the primary analytic event.                                                                                                |
 | **Retry**            | A re-run of the same preview via the "Try Again" button on the error panel. Recorded by [preview.retryInvoked](#previewretryinvoked) and, on completion, a second [preview.completed](#previewcompleted) with `isRetry == "true"`.                        |
 
-Every event is scoped to this extension. Prefix every query with the scoping filter:
+Every event is scoped to this extension. Prefix every query with the scoping filter. Scope on the `extensionName` custom dimension, NOT `common.extname`: Salesforce Core collapses `common.extname` to the pack name `salesforcedx-vscode` for this extension (any package `name` starting with `salesforcedx-vscode`), so a `common.extname == 'salesforcedx-vscode-metadata-preview'` filter matches nothing (see [../SKILL.md](../SKILL.md) for the full note).
 
 ```kql
-| where customDimensions['common.extname'] == 'salesforcedx-vscode-metadata-preview'
+| where customDimensions['extensionName'] == 'salesforcedx-vscode-metadata-preview'
 ```
 
 ---
@@ -249,11 +249,11 @@ The fixed, low-cardinality `pluginId` values are the analytic dimension for "whi
 
 The analytic dimensions for "who started this preview and from which surface", carried on [preview.requested](#previewrequested) and [preview.completed](#previewcompleted). Both are fixed, low-cardinality enums, resolved by `resolveInvocation` in [extension.ts:158](../../../../packages/salesforcedx-vscode-metadata-preview/src/extension.ts). A PROGRAMMATIC caller (e.g. Agentforce Vibes) passes a `{ source, trigger }` descriptor as the preview command's second argument; each field is validated INDEPENDENTLY against a fixed allowlist so a foreign caller can NEVER inject free text, an off-list or missing field buckets to the literal `unknown`. A NATIVE VS Code menu invocation carries no descriptor (menu contributions cannot pass one) and is inferred: `vscode-ui` + `editor-button` when a URI is present (the editor-title button), else `vscode-ui` + `command-palette`.
 
-| `source`           | Meaning                                                                                                                                                                                                                                            |
-| :----------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `vscode-ui`        | Started from this extension's own VS Code UI (a native menu surface, or an explicit descriptor).                                                                                                                                                   |
-| `agentforce-vibes` | Started programmatically by the Agentforce Vibes extension. This is an attribution VALUE on THIS extension's event, the row still carries `common.extname == 'salesforcedx-vscode-metadata-preview'`; it is NOT the AFV extension's own telemetry. |
-| `unknown`          | The descriptor's `source` was off-list or missing (bucketed at the source).                                                                                                                                                                        |
+| `source`           | Meaning                                                                                                                                                                                                                                           |
+| :----------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `vscode-ui`        | Started from this extension's own VS Code UI (a native menu surface, or an explicit descriptor).                                                                                                                                                  |
+| `agentforce-vibes` | Started programmatically by the Agentforce Vibes extension. This is an attribution VALUE on THIS extension's event, the row still carries `extensionName == 'salesforcedx-vscode-metadata-preview'`; it is NOT the AFV extension's own telemetry. |
+| `unknown`          | The descriptor's `source` was off-list or missing (bucketed at the source).                                                                                                                                                                       |
 
 | `trigger`             | Meaning                                                                                         |
 | :-------------------- | :---------------------------------------------------------------------------------------------- |

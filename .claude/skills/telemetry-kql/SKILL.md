@@ -32,7 +32,7 @@ Key locations (verify against these, do not re-document them):
 
 **Consequences worth knowing:**
 
-- **No KQL, Kusto, Bicep, or dashboard files live in this repo.** The App Insights connection and key are owned by the Salesforce Core extension. Queries are run in the Azure Portal against the shared App Insights resource, downstream streams are separated by `common.extname`, not from anything checked in here.
+- **No KQL, Kusto, Bicep, or dashboard files live in this repo.** The App Insights connection and key are owned by the Salesforce Core extension. Queries are run in the Azure Portal against the shared App Insights resource, and this extension's events are isolated by the `extensionName` custom dimension (NOT `common.extname`, which Core collapses to the pack name, see the scoping note below), not by anything checked in here.
 - The production provider is constructed with a **`projectId` default** (see [extension.ts](../../../packages/salesforcedx-vscode-metadata-preview/src/extension.ts)): the SHA-256 hash of the workspace root path, merged into the `customDimensions` of **every** event, host AND core (the same provider is injected into core via `PreviewContext.telemetry`, so core's `preview.setupStep` / `preview.deployScale` carry it too). It is a stable, non-reversible project correlation key for support triage, NOT the path itself. There is still **no default `ext` property**, do not assume one exists. The `projectId` default is present only when a workspace folder is open (effectively always in a real project); with no folder open the provider gets an empty `defaultProps` and `projectId` is simply absent.
 - **No spans are emitted in production.** `startSpan` / `withSpan` exist on the provider but [extension.ts](../../../packages/salesforcedx-vscode-metadata-preview/src/extension.ts) calls none of them. Activation time is a **measurement** (`activationTimeMs` on `preview.activated`), not a span. Do not query for span events such as `extension.activate`.
 - Telemetry never throws, every provider method is wrapped in try/catch and no-ops until `bootstrapTelemetry` has loaded Core (and stays no-op if the user opted out). A missing event in App Insights can mean telemetry was disabled or the Core extension was not active, not necessarily a code bug.
@@ -41,19 +41,20 @@ Key locations (verify against these, do not re-document them):
 
 Events land in the **`customEvents`** table. The most important quirk, **the event name is NOT in the top-level `name` column**, it is in `customDimensions['commandName']`.
 
-| Column                               | Contains                                        | Example                                             |
-| :----------------------------------- | :---------------------------------------------- | :-------------------------------------------------- |
-| `customDimensions['commandName']`    | The event name                                  | `preview.completed`                                 |
-| `customDimensions['common.extname']` | Extension identifier, **always filter on this** | `salesforcedx-vscode-metadata-preview`              |
-| `customDimensions`                   | All string properties (JSON)                    | `{ "status": "ok", "pluginId": "salesforce.flow" }` |
-| `customMeasurements`                 | Numeric measurements (JSON)                     | `{ "durationMs": 42120 }`                           |
-| `timestamp`                          | When the event was sent                         | `2026-09-22T10:30:00Z`                              |
+| Column                               | Contains                                                       | Example                                             |
+| :----------------------------------- | :------------------------------------------------------------- | :-------------------------------------------------- |
+| `customDimensions['commandName']`    | The event name                                                 | `preview.completed`                                 |
+| `customDimensions['extensionName']`  | Extension identifier, **always filter on this**                | `salesforcedx-vscode-metadata-preview`              |
+| `customDimensions['common.extname']` | Pack name (Core collapses it, see below), NOT a scoping filter | `salesforcedx-vscode`                               |
+| `customDimensions`                   | All string properties (JSON)                                   | `{ "status": "ok", "pluginId": "salesforce.flow" }` |
+| `customMeasurements`                 | Numeric measurements (JSON)                                    | `{ "durationMs": 42120 }`                           |
+| `timestamp`                          | When the event was sent                                        | `2026-09-22T10:30:00Z`                              |
 
-The `common.extname` value is this package's `name` field ([packages/salesforcedx-vscode-metadata-preview/package.json](../../../packages/salesforcedx-vscode-metadata-preview/package.json), `salesforcedx-vscode-metadata-preview`). It is the ONLY scoping-filter value, and the shared `aiKey` (`ec3632a4-df47-47a4-98dc-8134cacbaf7e`) is used by every Salesforce extension, so without this filter you will see other extensions' data.
+**Scope on `extensionName`, NOT `common.extname`.** Salesforce Core collapses `common.extname` to the extension-PACK name `salesforcedx-vscode` for any extension whose package `name` starts with `salesforcedx-vscode` (this one does), via Core's `getTelemetryReporterName()`. So our events are stamped `common.extname = 'salesforcedx-vscode'`, SHARED with Core and every pack extension, and a `common.extname == 'salesforcedx-vscode-metadata-preview'` filter matches ZERO rows. The raw, uncollapsed package `name` ([packages/salesforcedx-vscode-metadata-preview/package.json](../../../packages/salesforcedx-vscode-metadata-preview/package.json), `salesforcedx-vscode-metadata-preview`) rides on the `extensionName` custom dimension instead (Core stamps it from the `sendCommandEvent` base properties), so `customDimensions['extensionName'] == 'salesforcedx-vscode-metadata-preview'` is the real scoping filter. The shared `aiKey` (`ec3632a4-df47-47a4-98dc-8134cacbaf7e`) is used by every Salesforce extension, so without the `extensionName` filter you will see other extensions' data.
 
 ### The four rules every query must follow
 
-1. **Scope to this extension:** `| where customDimensions['common.extname'] == 'salesforcedx-vscode-metadata-preview'`
+1. **Scope to this extension via `extensionName`** (NOT `common.extname`, which Core collapses to the pack name `salesforcedx-vscode`): `| where customDimensions['extensionName'] == 'salesforcedx-vscode-metadata-preview'`
 2. **Match the event via `commandName`**, not `name`: `| where customDimensions['commandName'] == "preview.completed"`
 3. **Bracket notation only**, `customDimensions['pluginId']`, never `customDimensions.pluginId`.
 4. **Cast before use**, string props via `tostring(...)`, numeric measurements from `customMeasurements` via `toint(...)` / `todouble(...)`. All boolean properties arrive as the **strings** `"true"` / `"false"`.
@@ -62,7 +63,7 @@ The `common.extname` value is this package's `name` field ([packages/salesforced
 
 ```kql
 customEvents
-| where customDimensions['common.extname'] == 'salesforcedx-vscode-metadata-preview'
+| where customDimensions['extensionName'] == 'salesforcedx-vscode-metadata-preview'
 | where customDimensions['commandName'] == "<event.name>"
 | where timestamp > ago(30d)
 | extend someProp = tostring(customDimensions['<propName>'])
@@ -110,7 +111,7 @@ To read pipeline-error VOLUME and breakdown, query **`preview.pipelineError.cont
 
 **Filtering**
 
-- Always lead with the `common.extname` filter and the `commandName` filter.
+- Always lead with the `extensionName` filter (NOT `common.extname`, see the scoping note above) and the `commandName` filter.
 - Add the time filter early (`| where timestamp > ago(30d)`) so it prunes before heavier operators.
 
 **Type conversions** (values arrive as dynamic JSON):
@@ -182,5 +183,5 @@ The user's hard requirement is that this skill contains **no assumptions**. Enfo
 - The only tracked setting is `enableFixWithVibes`, there is no `autoLoadVisualization`.
 - If asked about something not covered (a new event, a metric with no backing event, a render-timing query, an activation-failure event), **say it is not confirmed** and verify against the code (grep the emit sites in [extension.ts](../../../packages/salesforcedx-vscode-metadata-preview/src/extension.ts)) before answering.
 - **`source` / `trigger` are fixed enums, not free text.** `source` is one of `vscode-ui`, `agentforce-vibes`, `unknown`. `trigger` is one of `editor-button`, `command-palette`, `agent-tool`, `preview-org-button`, `validate-in-preview`, `unknown`. Do not invent other values, an off-list value never reaches App Insights (it buckets to `unknown` at the source).
-- **`source: 'agentforce-vibes'` is an attribution VALUE on THIS extension's own events**, it does NOT mean the row came from the Agentforce Vibes extension. When AFV invokes preview it passes a `{source, trigger}` descriptor into `sf.metadata.preview`, so the `preview.requested` / `preview.completed` row still carries `common.extname == 'salesforcedx-vscode-metadata-preview'` (this extension), just with `source == 'agentforce-vibes'`. Do not confuse this with the AFV extension's own telemetry.
-- Do not import conventions from other extensions. The Agentforce Vibes extension uses a different `common.extname` (`salesforcedx-einstein-gpt`) and unrelated events, none of those apply here. This extension's extname is `salesforcedx-vscode-metadata-preview`.
+- **`source: 'agentforce-vibes'` is an attribution VALUE on THIS extension's own events**, it does NOT mean the row came from the Agentforce Vibes extension. When AFV invokes preview it passes a `{source, trigger}` descriptor into `sf.metadata.preview`, so the `preview.requested` / `preview.completed` row still carries `extensionName == 'salesforcedx-vscode-metadata-preview'` (this extension), just with `source == 'agentforce-vibes'`. Do not confuse this with the AFV extension's own telemetry.
+- Do not import conventions from other extensions. The Agentforce Vibes extension uses a different identifier (`salesforcedx-einstein-gpt`) and unrelated events, none of those apply here. This extension's scoping identifier is the `extensionName` dimension value `salesforcedx-vscode-metadata-preview`; its `common.extname` is the collapsed pack name `salesforcedx-vscode` (shared with Core), so never scope on `common.extname`.
