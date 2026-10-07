@@ -562,6 +562,69 @@ describe('extension telemetry emission', () => {
         pluginId: 'salesforce.home'
       });
     });
+
+    it('treats a null second argument as native (not programmatic) and never rejects', async () => {
+      // PreviewInvocation is compile-time only, so a caller can pass null as the
+      // second arg. The runtime object/non-null guard must treat null as native:
+      // on the OLD `!== undefined` guard this call rejected because
+      // resolveInvocation reads `.source` on null.
+      previewMock.mockResolvedValue({ status: 'ok', frontdoorUrl: 'https://x/secur/frontdoor?sid=SIDTOKEN' });
+      activate(createContext());
+      await flush();
+
+      await expect(previewHandler()({ fsPath: '/x/A.flexipage-meta.xml' }, null as any)).resolves.toBeDefined();
+
+      expect(sendEventMock).toHaveBeenCalledWith('preview.requested', {
+        hasUri: 'true',
+        hasFile: 'true',
+        source: 'vscode-ui',
+        trigger: 'editor-button',
+        pluginId: 'salesforce.flexipage'
+      });
+    });
+
+    it('treats a primitive second argument as native (not programmatic): keeps the active-editor flow', async () => {
+      // A stray primitive is NOT a descriptor. The runtime guard must treat it as
+      // native, so a no-URI call still falls back to the active editor (NOT the
+      // org-home flow). On the OLD guard a primitive counted as programmatic, so
+      // filePath was undefined -> hasFile 'false', pluginId 'salesforce.home'.
+      (vscode.window as any).activeTextEditor = { document: { uri: { fsPath: '/x/A.flexipage-meta.xml' } } };
+      previewMock.mockResolvedValue({ status: 'ok', frontdoorUrl: 'https://x/secur/frontdoor?sid=SIDTOKEN' });
+      activate(createContext());
+      await flush();
+
+      await previewHandler()(undefined, 'oops' as any);
+
+      expect(previewMock).toHaveBeenCalledWith({ filePath: '/x/A.flexipage-meta.xml' });
+      expect(sendEventMock).toHaveBeenCalledWith('preview.requested', {
+        hasUri: 'false',
+        hasFile: 'true',
+        source: 'vscode-ui',
+        trigger: 'command-palette',
+        pluginId: 'salesforce.flexipage'
+      });
+    });
+
+    it('treats the VS Code editor-title context object (second arg) as native, not programmatic', async () => {
+      // The real editor/title calling convention: VS Code invokes the command with
+      // the resource URI AND its own context object (e.g. { groupId, editorIndex }).
+      // Keying "programmatic" off presence-of-any-object mislabeled this native
+      // button click as programmatic; the shape guard (needs a source/trigger key)
+      // correctly treats VS Code's context object as native.
+      previewMock.mockResolvedValue({ status: 'ok', frontdoorUrl: 'https://x/secur/frontdoor?sid=SIDTOKEN' });
+      activate(createContext());
+      await flush();
+
+      await previewHandler()({ fsPath: '/x/A.flexipage-meta.xml' }, { groupId: 1, editorIndex: 0 });
+
+      expect(sendEventMock).toHaveBeenCalledWith('preview.requested', {
+        hasUri: 'true',
+        hasFile: 'true',
+        source: 'vscode-ui',
+        trigger: 'editor-button',
+        pluginId: 'salesforce.flexipage'
+      });
+    });
   });
 
   describe('org invalidation on file delete', () => {
