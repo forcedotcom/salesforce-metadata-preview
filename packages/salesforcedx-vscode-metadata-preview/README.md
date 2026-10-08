@@ -137,4 +137,4 @@ npm run lint
 
 ## License
 
-Copyright (c) Salesforce
+Apache-2.0

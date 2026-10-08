@@ -28,3 +28,7 @@ by the clock, token rotated server-side) is corrected transparently on the actua
 it to seed preview-org UI as "openable" cheaply; it sits alongside `markDirty()` and `deleteAll()`.
 
 The runtime classes (`OrgManager`, `PreviewOrchestrator`, the steps, `OrgUtilsImpl`, `createOrg`, `PluginManager`) are intentionally not part of the public surface — hosts only need the `PreviewEngine` constructor and the interfaces above. `OrgManager` now exposes `hasValidPreviewOrg()` as a network-free query backing the engine method above.
+
+## License
+
+Apache-2.0

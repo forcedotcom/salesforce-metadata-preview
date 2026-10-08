@@ -4,6 +4,7 @@
   "description": "VS Code extension for previewing Salesforce metadata.",
   "version": "0.0.1",
   "publisher": "salesforce",
+  "license": "Apache-2.0",
   "private": true,
   "aiKey": "ec3632a4-df47-47a4-98dc-8134cacbaf7e",
   "o11yUploadEndpoint": "https://794testsite.my.site.com/byolwr/webruntime/log/metrics",
