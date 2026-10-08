@@ -136,9 +136,9 @@ const getActiveFilePath = (uri?: vscode.Uri): string | undefined =>
 /**
  * Optional invocation descriptor a PROGRAMMATIC caller (e.g. Agentforce Vibes)
  * passes as the preview command's second argument to attribute where the
- * preview was started from. VS Code menu contributions cannot pass a literal
- * argument, so native invocations carry no descriptor and are inferred from URI
- * presence instead (see {@link resolveInvocation}).
+ * preview was started from. A native VS Code menu may pass VS Code's own context
+ * object but never a `{ source, trigger }` descriptor, so native invocations are
+ * inferred from URI presence instead (see {@link resolveInvocation}).
  *
  * The accepted low-cardinality values are:
  *   source:  'vscode-ui' | 'agentforce-vibes'
@@ -162,19 +162,32 @@ const PREVIEW_TRIGGERS = new Set([
 ]);
 
 /**
+ * True when a PROGRAMMATIC caller supplied the invocation descriptor. This is a
+ * RUNTIME SHAPE check, not a type check: PreviewInvocation is a compile-time type
+ * only, so a `vscode.commands.executeCommand` caller can hand any runtime value as
+ * the second argument. A real descriptor is a non-null object carrying a `source`
+ * or `trigger` key. A native VS Code menu invocation may carry VS Code's own
+ * context object (such as `{ groupId, editorIndex }` from the editor-title button)
+ * but never a `{ source, trigger }` descriptor, so that object (along with null and
+ * primitives) is treated as native and the surface is inferred from URI presence in
+ * {@link resolveInvocation}. Shared by the file-path resolution and
+ * {@link resolveInvocation} so the two can never disagree on that boundary.
+ */
+const isProgrammatic = (invocation: unknown): invocation is PreviewInvocation =>
+  typeof invocation === 'object' && invocation !== null && ('source' in invocation || 'trigger' in invocation);
+
+/**
  * Resolve the low-cardinality `{ source, trigger }` to stamp on preview
  * telemetry. A programmatic caller's descriptor wins when present, but each
  * field is validated against a fixed allowlist so a foreign caller can NEVER
- * inject free text — an off-list (or partial) descriptor buckets to `unknown`.
- * With no descriptor (every native VS Code menu path, which cannot pass one) we
+ * inject free text; an off-list (or partial) descriptor buckets to `unknown`.
+ * With no `{ source, trigger }` descriptor (every native VS Code menu path,
+ * which may carry VS Code's own context object but never that descriptor) we
  * infer the surface from the URI: the editor-title button supplies one, the
  * command palette does not.
  */
-const resolveInvocation = (
-  uri: vscode.Uri | undefined,
-  invocation: PreviewInvocation | undefined
-): { source: string; trigger: string } => {
-  if (invocation && (invocation.source !== undefined || invocation.trigger !== undefined)) {
+const resolveInvocation = (uri: vscode.Uri | undefined, invocation: unknown): { source: string; trigger: string } => {
+  if (isProgrammatic(invocation)) {
     return {
       source: PREVIEW_SOURCES.has(invocation.source as string) ? (invocation.source as string) : 'unknown',
       trigger: PREVIEW_TRIGGERS.has(invocation.trigger as string) ? (invocation.trigger as string) : 'unknown'
@@ -283,7 +296,7 @@ export function activate(context: vscode.ExtensionContext): void {
   context.subscriptions.push(
     vscode.commands.registerCommand(
       'sf.metadata.preview',
-      async (uri?: vscode.Uri, invocation?: PreviewInvocation): Promise<PreviewResult | undefined> => {
+      async (uri?: vscode.Uri, invocation?: unknown): Promise<PreviewResult | undefined> => {
         if (isExecuting) {
           telemetry?.sendEvent(TelemetryEvent.ConcurrentRefused);
           await vscode.window.showInformationMessage('Preview is already in progress');
@@ -300,7 +313,11 @@ export function activate(context: vscode.ExtensionContext): void {
         // defensive `finally` must NOT tear it down.
         let retained = false;
         try {
-          const filePath = getActiveFilePath(uri);
+          // The URI slot is authoritative for a PROGRAMMATIC caller: no URI means
+          // "open the org home page" (AFV's preview-org row), a URI means that
+          // file. The active-editor fallback is for descriptor-less NATIVE menu
+          // surfaces only, so it must never substitute a focused file here.
+          const filePath = isProgrammatic(invocation) ? uri?.fsPath : getActiveFilePath(uri);
           // A fixed catalog ID (e.g. `salesforce.flow`) or, for a no-file
           // invocation, the home plugin the engine will select. Never derived
           // from the filename/path. `undefined` (unsupported file) is omitted.

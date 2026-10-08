@@ -3,9 +3,9 @@
 A curated set of eleven ready-to-run KQL queries for the Metadata Preview extension. Each one targets a different preview event slice and a different KQL technique, so use them as starting points and adjust the time window, the `by` dimension, or the chart type to fit the real question.
 
 Every query already applies the two required filters:
-`common.extname == 'salesforcedx-vscode-metadata-preview'` and a `commandName` match. See [../SKILL.md](../SKILL.md) for the schema and the four query rules; see [event-catalog.md](event-catalog.md) for every event's full property and measurement list. Most events' emit sites live in [extension.ts](../../../../packages/salesforcedx-vscode-metadata-preview/src/extension.ts); the two CORE events (`preview.setupStep`, `preview.deployScale`) are emitted from [previewOrchestrator.ts](../../../../packages/metadata-preview-core/src/runtime/orchestrator/previewOrchestrator.ts) but land in the same `customEvents` table.
+`extensionName == 'salesforcedx-vscode-metadata-preview'` and a `commandName` match. Scope on the `extensionName` custom dimension, NOT `common.extname`: Salesforce Core collapses `common.extname` to the pack name `salesforcedx-vscode` for this extension, so a `common.extname == 'salesforcedx-vscode-metadata-preview'` filter matches ZERO rows. See [../SKILL.md](../SKILL.md) for the schema, the full scoping note, and the four query rules; see [event-catalog.md](event-catalog.md) for every event's full property and measurement list. Most events' emit sites live in [extension.ts](../../../../packages/salesforcedx-vscode-metadata-preview/src/extension.ts); the two CORE events (`preview.setupStep`, `preview.deployScale`) are emitted from [previewOrchestrator.ts](../../../../packages/metadata-preview-core/src/runtime/orchestrator/previewOrchestrator.ts) but land in the same `customEvents` table.
 
-Reminder on the four rules these queries follow: scope by `common.extname`, match the event by `commandName` (not the top-level `name`), read custom fields with bracket notation only (`customDimensions['status']`), and cast before use (`tostring(...)` for strings, `toint`/`todouble(...)` for numeric measurements read from `customMeasurements`).
+Reminder on the four rules these queries follow: scope by `extensionName` (not `common.extname`), match the event by `commandName` (not the top-level `name`), read custom fields with bracket notation only (`customDimensions['status']`), and cast before use (`tostring(...)` for strings, `toint`/`todouble(...)` for numeric measurements read from `customMeasurements`).
 
 ---
 
@@ -16,7 +16,7 @@ Event: `preview.completed` (the primary event), property `status` (`ok` vs. `no-
 ```kql
 // What fraction of preview runs end in a working preview?
 customEvents
-| where customDimensions['common.extname'] == 'salesforcedx-vscode-metadata-preview'
+| where customDimensions['extensionName'] == 'salesforcedx-vscode-metadata-preview'
 | where customDimensions['commandName'] == "preview.completed"
 | where timestamp > ago(30d)
 | extend status = tostring(customDimensions['status'])
@@ -36,7 +36,7 @@ Event: `preview.requested`, property `pluginId`. Technique: group a low-cardinal
 ```kql
 // Which metadata types get previewed most?
 customEvents
-| where customDimensions['common.extname'] == 'salesforcedx-vscode-metadata-preview'
+| where customDimensions['extensionName'] == 'salesforcedx-vscode-metadata-preview'
 | where customDimensions['commandName'] == "preview.requested"
 | where timestamp > ago(30d)
 | extend pluginId = tostring(customDimensions['pluginId'])
@@ -57,7 +57,7 @@ Event: `preview.completed` filtered to `status == "failed"`, property `code` (ou
 ```kql
 // Break failed previews down by our local failure code.
 customEvents
-| where customDimensions['common.extname'] == 'salesforcedx-vscode-metadata-preview'
+| where customDimensions['extensionName'] == 'salesforcedx-vscode-metadata-preview'
 | where customDimensions['commandName'] == "preview.completed"
 | where timestamp > ago(30d)
 | extend status = tostring(customDimensions['status'])
@@ -79,7 +79,7 @@ Event: `preview.completed`, measurement `durationMs`. Technique: cast a `customM
 ```kql
 // How long do preview runs take, from click to terminal outcome?
 customEvents
-| where customDimensions['common.extname'] == 'salesforcedx-vscode-metadata-preview'
+| where customDimensions['extensionName'] == 'salesforcedx-vscode-metadata-preview'
 | where customDimensions['commandName'] == "preview.completed"
 | where timestamp > ago(30d)
 | extend durationMs = todouble(customMeasurements['durationMs'])
@@ -106,7 +106,7 @@ Event: `preview.fixWithVibesInvoked`, property `available` (did the Agentforce V
 ```kql
 // When users click "Fix with Vibes", is AFV actually available?
 customEvents
-| where customDimensions['common.extname'] == 'salesforcedx-vscode-metadata-preview'
+| where customDimensions['extensionName'] == 'salesforcedx-vscode-metadata-preview'
 | where customDimensions['commandName'] == "preview.fixWithVibesInvoked"
 | where timestamp > ago(30d)
 | extend available = tostring(customDimensions['available'])
@@ -118,7 +118,7 @@ That measures click volume. To measure per-user adoption instead, count distinct
 
 ```kql
 customEvents
-| where customDimensions['common.extname'] == 'salesforcedx-vscode-metadata-preview'
+| where customDimensions['extensionName'] == 'salesforcedx-vscode-metadata-preview'
 | where customDimensions['commandName'] == "preview.fixWithVibesInvoked"
 | where timestamp > ago(30d)
 | extend available = tostring(customDimensions['available'])
@@ -137,7 +137,7 @@ Cross-event: `preview.requested` (start), `preview.completed` (outcome by `statu
 // Funnel: invocations, outcomes, and the two abandonment signals.
 let scope =
     customEvents
-    | where customDimensions['common.extname'] == 'salesforcedx-vscode-metadata-preview'
+    | where customDimensions['extensionName'] == 'salesforcedx-vscode-metadata-preview'
     | where timestamp > ago(30d);
 scope
 | where customDimensions['commandName'] in (
@@ -167,7 +167,7 @@ Event: `preview.setupStep` (emitted by CORE, one per executed step), property `s
 ```kql
 // Where does a preview run spend its time, step by step?
 customEvents
-| where customDimensions['common.extname'] == 'salesforcedx-vscode-metadata-preview'
+| where customDimensions['extensionName'] == 'salesforcedx-vscode-metadata-preview'
 | where customDimensions['commandName'] == "preview.setupStep"
 | where timestamp > ago(30d)
 | extend step = tostring(customDimensions['step']),
@@ -187,7 +187,7 @@ Event: `preview.deployScale` (emitted by CORE), property `scaleBucket`. Techniqu
 ```kql
 // What size are the metadata deploys behind previews?
 customEvents
-| where customDimensions['common.extname'] == 'salesforcedx-vscode-metadata-preview'
+| where customDimensions['extensionName'] == 'salesforcedx-vscode-metadata-preview'
 | where customDimensions['commandName'] == "preview.deployScale"
 | where timestamp > ago(30d)
 | extend scaleBucket = tostring(customDimensions['scaleBucket'])
@@ -207,7 +207,7 @@ Event: `preview.orgInvalidated`, measurement `orgCount`. Technique: a daily time
 ```kql
 // How often do file deletes force a fresh org rebuild?
 customEvents
-| where customDimensions['common.extname'] == 'salesforcedx-vscode-metadata-preview'
+| where customDimensions['extensionName'] == 'salesforcedx-vscode-metadata-preview'
 | where customDimensions['commandName'] == "preview.orgInvalidated"
 | where timestamp > ago(30d)
 | extend orgCount = toint(customMeasurements['orgCount'])
@@ -227,7 +227,7 @@ Event: `preview.requested`, properties `source` and `trigger`. Technique: group 
 ```kql
 // Who starts previews, and from which surface?
 customEvents
-| where customDimensions['common.extname'] == 'salesforcedx-vscode-metadata-preview'
+| where customDimensions['extensionName'] == 'salesforcedx-vscode-metadata-preview'
 | where customDimensions['commandName'] == "preview.requested"
 | where timestamp > ago(30d)
 | extend source = tostring(customDimensions['source']),
@@ -249,7 +249,7 @@ Three non-personal dimensions ride on top of the per-event fields and are the co
 // Swap sourceOrgId->orgId to match on the minted preview org, or ->projectId for the workspace hash.
 let targetOrgId = "00Dxx0000000000AAA";   // the affected org id from the support report
 customEvents
-| where customDimensions['common.extname'] == 'salesforcedx-vscode-metadata-preview'
+| where customDimensions['extensionName'] == 'salesforcedx-vscode-metadata-preview'
 | where customDimensions['commandName'] == "preview.completed"
 | where timestamp > ago(30d)
 | where tostring(customDimensions['sourceOrgId']) == targetOrgId
