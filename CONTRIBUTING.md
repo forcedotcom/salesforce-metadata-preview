@@ -57,7 +57,7 @@ Issues labelled `good first contribution`.
   - Tests live in `test/` mirroring `src/`.
 - [x] Dependencies
   - Minimize number of dependencies.
-  - Prefer Apache 2.0, BSD3, MIT, ISC and MPL licenses.
+  - Prefer Apache 2.0, MIT, ISC and MPL licenses.
 - [x] Reviews
   - Changes must be approved via peer code review
 

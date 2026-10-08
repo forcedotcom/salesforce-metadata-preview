@@ -3,7 +3,7 @@
   "displayName": "Salesforce Metadata Preview Core",
   "version": "0.0.1",
   "description": "Host-agnostic SDK and runtime for Salesforce metadata preview workflows.",
-  "license": "BSD-3-Clause",
+  "license": "Apache-2.0",
   "author": "Salesforce",
   "private": true,
   "main": "./out/src/index.js",
@@ -17,7 +17,7 @@
   "files": [
     "out/src/**/*",
     "README.md",
-    "LICENSE"
+    "LICENSE.txt"
   ],
   "repository": {
     "type": "git",
