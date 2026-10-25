@@ -69,7 +69,17 @@ import { CoreExtensionService } from '../../src/services/coreExtensionService';
 const loadDependenciesMock = CoreExtensionService.loadDependencies as jest.Mock;
 const resetMock = CoreExtensionService.reset as jest.Mock;
 
-// --- Panel mock: capture showError args (onRetry, fixWithVibes) + close cb ---
+// --- Agentforce Vibes client mock: drive the hand-off outcome the events describe ---
+const handOffMock = jest.fn();
+jest.mock('../../src/agentforceVibes/vibesFixClient', () => ({
+  VibesFixClient: jest.fn(() => ({ handOff: handOffMock, resetConversation: jest.fn() })),
+  getAfvVersion: jest.fn(() => '4.40.0'),
+  getAfvAvailability: jest.fn(() => 'usable'),
+  TOO_OLD_MESSAGE: 'Update Agentforce Vibes.'
+}));
+const DELIVERED = { delivered: true, conversationId: 'conv-1', isContinuation: false, freshRetry: false, attempts: 1 };
+
+// --- Panel mock: capture showError args (onRetry, fixWithVibes, stop) + close cb ---
 const panelShowError = jest.fn();
 let userCloseHandler: (() => void) | undefined;
 const panelMock = {
@@ -77,6 +87,7 @@ const panelMock = {
   updateStage: jest.fn(),
   showError: panelShowError,
   showLoading: jest.fn(),
+  updateErrorView: jest.fn(),
   onDidUserClose: jest.fn((cb: () => void) => {
     userCloseHandler = cb;
   })
@@ -102,6 +113,8 @@ describe('extension telemetry emission', () => {
       return { dispose: jest.fn() };
     });
     findPluginMock.mockReturnValue({ metadata: { id: 'salesforce.flexipage' } });
+    handOffMock.mockReset();
+    handOffMock.mockResolvedValue(DELIVERED);
     previewMock.mockResolvedValue({ status: 'no-plugin' });
     (vscode.commands.executeCommand as jest.Mock).mockResolvedValue(undefined);
     (vscode.workspace.getConfiguration as jest.Mock).mockReturnValue({
@@ -374,48 +387,290 @@ describe('extension telemetry emission', () => {
     await inflight;
   });
 
-  it('emits fixWithVibesInvoked with only availability + a length count', async () => {
-    (vscode.workspace.getConfiguration as jest.Mock).mockReturnValue({ get: jest.fn(() => true) });
-    previewMock.mockResolvedValue({ status: 'failed', reason: 'boom', code: 'X', retryable: false, fixable: true });
-    activate(createContext());
-    await flush();
+  describe('Fix with Vibes events', () => {
+    const FIXABLE = {
+      status: 'failed',
+      reason: 'boom',
+      code: 'X',
+      retryable: false,
+      fixable: true,
+      sourceOrgId: '00D000000000001AAA',
+      detail: [
+        'SecretClass (ApexClass) - secret error text at /Users/me/proj/SecretClass.cls (3:1)',
+        'Other (ApexClass) - second'
+      ]
+    };
 
-    await previewHandler()({ fsPath: '/x/A.flexipage-meta.xml' });
-    const fixCb = panelShowError.mock.calls[0][2] as (text: string) => void;
-    expect(typeof fixCb).toBe('function');
-    fixCb('secret error text with /Users/me/x.cls');
-    await flush();
+    const FILE = { fsPath: '/x/A.flexipage-meta.xml' };
+    const OK = { status: 'ok', frontdoorUrl: 'https://x/secur/frontdoor.jsp' };
+    /** How the agent's previewOrg tool invokes the preview command. */
+    const AGENT_TOOL = { source: 'agentforce-vibes', trigger: 'agent-tool' };
 
-    expect(sendEventMock).toHaveBeenCalledWith(
-      'preview.fixWithVibesInvoked',
-      { available: 'true' },
-      { errorTextLength: 'secret error text with /Users/me/x.cls'.length }
-    );
-  });
+    /** Run a fixable failure and return the Fix with Vibes callback the panel was given. */
+    const startFixable = async (): Promise<{ onFix: () => void }> => {
+      (vscode.workspace.getConfiguration as jest.Mock).mockReturnValue({ get: jest.fn(() => true) });
+      previewMock.mockResolvedValue(FIXABLE);
+      activate(createContext());
+      await flush();
+      await previewHandler()(FILE);
+      const [, , onFix] = panelShowError.mock.calls[0];
+      return { onFix };
+    };
+    const completedEvents = (): unknown[][] => sendEventMock.mock.calls.filter(call => call[0] === 'preview.completed');
+    const fixEvents = (): unknown[][] =>
+      sendEventMock.mock.calls.filter(call => call[0] === 'preview.fixWithVibesInvoked');
 
-  it('emits fixWithVibesInvoked with available=false when the AFV hand-off rejects', async () => {
-    (vscode.workspace.getConfiguration as jest.Mock).mockReturnValue({ get: jest.fn(() => true) });
-    previewMock.mockResolvedValue({ status: 'failed', reason: 'boom', code: 'X', retryable: false, fixable: true });
-    // A missing / not-yet-ready AFV makes the command reject; the try/catch is the
-    // authoritative readiness check and reports available=false.
-    (vscode.commands.executeCommand as jest.Mock).mockImplementation(async (cmd: string) => {
-      if (cmd === 'agentforce.populateComposer') {
-        throw new Error('command agentforce.populateComposer not found');
+    it('emits a delivered hand-off with enums and counts only', async () => {
+      const { onFix } = await startFixable();
+      onFix();
+      await flush();
+
+      expect(fixEvents()).toHaveLength(1);
+      expect(fixEvents()[0]).toEqual([
+        'preview.fixWithVibesInvoked',
+        {
+          outcome: 'delivered',
+          isContinuation: 'false',
+          freshRetry: 'false',
+          afvVersion: '4.40.0'
+        },
+        {
+          failureCount: 2,
+          contextLength: expect.any(Number),
+          attempts: 1,
+          durationMs: expect.any(Number)
+        }
+      ]);
+    });
+
+    it('never puts error text, a file path, a component name, or the conversation id on the event', async () => {
+      const { onFix } = await startFixable();
+      onFix();
+      await flush();
+
+      const serialized = JSON.stringify(fixEvents());
+      for (const secret of ['secret error text', 'SecretClass', '/Users/me', 'conv-1']) {
+        expect(serialized).not.toContain(secret);
       }
     });
-    activate(createContext());
-    await flush();
 
-    await previewHandler()({ fsPath: '/x/A.flexipage-meta.xml' });
-    const fixCb = panelShowError.mock.calls[0][2] as (text: string) => void;
-    fixCb('some error text');
-    await flush();
+    it('emits the failure reason and, when present, the reject code and defer reason', async () => {
+      handOffMock.mockResolvedValue({
+        delivered: false,
+        reason: 'rejected',
+        userMessage: 'Agentforce Vibes could not run this request (UNKNOWN). private text',
+        rejectCode: 'UNKNOWN',
+        isContinuation: true,
+        freshRetry: true,
+        attempts: 2
+      });
+      const { onFix } = await startFixable();
+      onFix();
+      await flush();
 
-    expect(sendEventMock).toHaveBeenCalledWith(
-      'preview.fixWithVibesInvoked',
-      { available: 'false' },
-      { errorTextLength: 'some error text'.length }
-    );
+      expect(fixEvents()[0][1]).toEqual({
+        outcome: 'failed',
+        reason: 'rejected',
+        rejectCode: 'UNKNOWN',
+        isContinuation: 'true',
+        freshRetry: 'true',
+        afvVersion: '4.40.0'
+      });
+      expect(fixEvents()[0][2]).toMatchObject({ attempts: 2 });
+      // The user-facing message is shown in the panel, never sent as telemetry.
+      expect(JSON.stringify(fixEvents())).not.toContain('private text');
+    });
+
+    it('emits the defer reason when Agentforce Vibes kept answering BUSY', async () => {
+      handOffMock.mockResolvedValue({
+        delivered: false,
+        reason: 'busy',
+        userMessage: 'busy',
+        deferReason: 'BUSY',
+        isContinuation: false,
+        freshRetry: false,
+        attempts: 3
+      });
+      const { onFix } = await startFixable();
+      onFix();
+      await flush();
+
+      expect(fixEvents()[0][1]).toMatchObject({ outcome: 'failed', reason: 'busy', deferReason: 'BUSY' });
+    });
+
+    it('omits afvVersion when the installed version is not a plain version', async () => {
+      const { getAfvVersion } = jest.requireMock('../../src/agentforceVibes/vibesFixClient');
+      (getAfvVersion as jest.Mock).mockReturnValueOnce(undefined);
+      const { onFix } = await startFixable();
+      onFix();
+      await flush();
+
+      expect(fixEvents()[0][1]).not.toHaveProperty('afvVersion');
+    });
+
+    it('records pipelineError with phase=fix when the hand-off throws unexpectedly', async () => {
+      handOffMock.mockRejectedValue(new Error('client blew up'));
+      const { onFix } = await startFixable();
+      onFix();
+      await flush();
+
+      expect(sendExceptionMock).toHaveBeenCalledWith('preview.pipelineError', expect.any(Error), { phase: 'fix' });
+      expect(fixEvents()).toHaveLength(0);
+    });
+
+    it('marks the next run as following a Fix with Vibes hand-off, so its outcome can be measured', async () => {
+      const { onFix } = await startFixable();
+      onFix();
+      await flush();
+      sendEventMock.mockClear();
+      previewMock.mockResolvedValue(OK);
+
+      // The user previews the same file again once the agent's changes are in.
+      await previewHandler()(FILE);
+
+      expect(sendEventMock).toHaveBeenCalledWith(
+        'preview.completed',
+        expect.objectContaining({ status: 'ok', trigger: 'editor-button', afterFixWithVibes: 'true' }),
+        expect.any(Object)
+      );
+    });
+
+    it('does not mark runs that did not follow a delivered hand-off', async () => {
+      handOffMock.mockResolvedValue({
+        delivered: false,
+        reason: 'busy',
+        userMessage: 'busy',
+        isContinuation: false,
+        freshRetry: false,
+        attempts: 3
+      });
+      const { onFix } = await startFixable();
+      onFix();
+      await flush();
+      sendEventMock.mockClear();
+
+      await previewHandler()(FILE);
+
+      const completed = sendEventMock.mock.calls.find(call => call[0] === 'preview.completed')!;
+      expect(completed[1]).not.toHaveProperty('afterFixWithVibes');
+    });
+
+    it("marks the agent's own previewOrg run as following the hand-off too", async () => {
+      const { onFix } = await startFixable();
+      onFix();
+      await flush();
+      sendEventMock.mockClear();
+      previewMock.mockResolvedValue(OK);
+
+      await previewHandler()(FILE, AGENT_TOOL);
+
+      expect(sendEventMock).toHaveBeenCalledWith(
+        'preview.completed',
+        expect.objectContaining({
+          status: 'ok',
+          source: 'agentforce-vibes',
+          trigger: 'agent-tool',
+          afterFixWithVibes: 'true'
+        }),
+        expect.any(Object)
+      );
+    });
+
+    it('marks only the first run after a hand-off, not the ones after it', async () => {
+      const { onFix } = await startFixable();
+      onFix();
+      await flush();
+      previewMock.mockResolvedValue(OK);
+      await previewHandler()(FILE, AGENT_TOOL);
+      sendEventMock.mockClear();
+
+      await previewHandler()(FILE, AGENT_TOOL);
+
+      const completed = sendEventMock.mock.calls.find(call => call[0] === 'preview.completed')!;
+      expect(completed[1]).not.toHaveProperty('afterFixWithVibes');
+    });
+
+    it('does not mark an agent-tool run when no hand-off was delivered', async () => {
+      await startFixable();
+      sendEventMock.mockClear();
+      previewMock.mockResolvedValue(OK);
+
+      await previewHandler()(FILE, AGENT_TOOL);
+
+      const completed = sendEventMock.mock.calls.find(call => call[0] === 'preview.completed')!;
+      expect(completed[1]).not.toHaveProperty('afterFixWithVibes');
+    });
+
+    it.each([
+      ['another file', { fsPath: '/x/Other.flexipage-meta.xml' }],
+      ['the org home page', undefined]
+    ])("does not mark the agent's run of %s, which is not the preview that was fixed", async (_name, uri) => {
+      const { onFix } = await startFixable();
+      onFix();
+      await flush();
+      sendEventMock.mockClear();
+      previewMock.mockResolvedValue(OK);
+
+      await previewHandler()(uri, AGENT_TOOL);
+
+      expect(completedEvents()[0][1]).not.toHaveProperty('afterFixWithVibes');
+    });
+
+    it("does not mark the user's run of another file's preview, and keeps the mark for the fixed one", async () => {
+      const { onFix } = await startFixable();
+      onFix();
+      await flush();
+      sendEventMock.mockClear();
+      await previewHandler()({ fsPath: '/x/Other.flexipage-meta.xml' });
+      expect(completedEvents()[0][1]).not.toHaveProperty('afterFixWithVibes');
+
+      previewMock.mockResolvedValue(OK);
+      await previewHandler()(FILE);
+      expect(completedEvents()[1][1]).toMatchObject({ afterFixWithVibes: 'true' });
+    });
+
+    it('does not mark a run that was already under way when the hand-off landed', async () => {
+      let resolveHandOff!: (outcome: unknown) => void;
+      handOffMock.mockImplementation(() => new Promise(resolve => (resolveHandOff = resolve)));
+      const { onFix } = await startFixable();
+      onFix();
+      await flush();
+      let resolveRun!: (result: unknown) => void;
+      previewMock.mockImplementation(() => new Promise(resolve => (resolveRun = resolve)));
+      sendEventMock.mockClear();
+
+      // The user previews again while the hand-off is in flight, and AFV accepts it during that run.
+      const running = previewHandler()(FILE);
+      await flush();
+      resolveHandOff(DELIVERED);
+      await flush();
+      resolveRun(FIXABLE);
+      await running;
+      expect(completedEvents()[0][1]).not.toHaveProperty('afterFixWithVibes');
+
+      // The agent's run, which can only follow the delivery, is the one marked.
+      previewMock.mockReset();
+      previewMock.mockResolvedValue(OK);
+      await previewHandler()(FILE, AGENT_TOOL);
+      expect(completedEvents()[1][1]).toMatchObject({ trigger: 'agent-tool', afterFixWithVibes: 'true' });
+    });
+
+    it("still marks the agent's run when the tab was closed before the hand-off was delivered", async () => {
+      let resolveHandOff!: (outcome: unknown) => void;
+      handOffMock.mockImplementation(() => new Promise(resolve => (resolveHandOff = resolve)));
+      const { onFix } = await startFixable();
+      onFix();
+      await flush();
+
+      userCloseHandler?.();
+      resolveHandOff(DELIVERED);
+      await flush();
+      sendEventMock.mockClear();
+      previewMock.mockResolvedValue(OK);
+      await previewHandler()(FILE, AGENT_TOOL);
+
+      expect(completedEvents()[0][1]).toMatchObject({ afterFixWithVibes: 'true' });
+    });
   });
 
   it('records pipelineError (sanitized) and rethrows when the browser hand-off fails', async () => {

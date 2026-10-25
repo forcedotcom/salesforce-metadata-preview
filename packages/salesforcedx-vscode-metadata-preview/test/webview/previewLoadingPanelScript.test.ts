@@ -52,6 +52,16 @@ class FakeElement {
   private readonly listeners: Record<string, Array<() => void>> = {};
   private _textContent = '';
   private _innerHTML = '';
+  private readonly attributes = new Map<string, string>();
+  /** Mirrors HTMLButtonElement.disabled. The script must never set it: that drops focus. */
+  disabled = false;
+
+  setAttribute(name: string, value: string): void {
+    this.attributes.set(name, String(value));
+  }
+  getAttribute(name: string): string | null {
+    return this.attributes.get(name) ?? null;
+  }
 
   constructor(
     tagName: string,
@@ -231,6 +241,8 @@ describe('PreviewLoadingPanel inline error script (XSS regression)', () => {
     showRetry: boolean;
     detail?: string;
     showFixWithVibes?: boolean;
+    fixState?: 'idle' | 'sending' | 'handedOff' | 'unavailable';
+    notice?: string;
   }) => {
     const panelMock = {
       webview: { html: '', postMessage: jest.fn(), onDidReceiveMessage: jest.fn(() => ({ dispose: jest.fn() })) },
@@ -259,6 +271,8 @@ describe('PreviewLoadingPanel inline error script (XSS regression)', () => {
     const messageEl = new FakeElement('p', win);
     const retryEl = new FakeElement('button', win, 'retry hidden');
     const fixVibesEl = new FakeElement('button', win, 'retry hidden');
+    const fixVibesLabelEl = new FakeElement('span', win);
+    const noticeEl = new FakeElement('p', win, 'notice');
     const stacktraceEl = new FakeElement('details', win, 'stacktrace hidden');
     const detailEl = new FakeElement('pre', win);
 
@@ -267,6 +281,8 @@ describe('PreviewLoadingPanel inline error script (XSS regression)', () => {
       'error-message': messageEl,
       'error-retry': retryEl,
       'error-fix-vibes': fixVibesEl,
+      'error-fix-vibes-label': fixVibesLabelEl,
+      'error-notice': noticeEl,
       'error-stacktrace': stacktraceEl,
       'error-detail': detailEl
     };
@@ -291,9 +307,29 @@ describe('PreviewLoadingPanel inline error script (XSS regression)', () => {
     new Function('window', 'document', 'acquireVsCodeApi', scriptBody)(fakeWindow, fakeDocument, acquireVsCodeApi);
 
     const postedOnLoad = [...posted];
-    messageHandler?.({ data: { type: 'error', ...payload } });
+    const send = (next: typeof payload): void => messageHandler?.({ data: { type: 'error', ...next } });
+    send(payload);
 
-    return { win: fakeWindow, titleEl, messageEl, retryEl, fixVibesEl, stacktraceEl, detailEl, posted, postedOnLoad };
+    return {
+      win: fakeWindow,
+      titleEl,
+      messageEl,
+      retryEl,
+      fixVibesEl,
+      fixVibesLabelEl,
+      noticeEl,
+      stacktraceEl,
+      detailEl,
+      posted,
+      postedOnLoad,
+      send
+    };
+  };
+
+  /** The button is disabled through aria-disabled, never the native property (which drops focus). */
+  const isDisabled = (el: FakeElement): boolean => {
+    expect(el.disabled).toBe(false);
+    return el.getAttribute('aria-disabled') === 'true';
   };
 
   it('renders a hostile message AND hostile detail as inert TEXT and never executes their markup', () => {
@@ -385,16 +421,109 @@ describe('PreviewLoadingPanel inline error script (XSS regression)', () => {
     expect(fixVibesEl.classList.contains('hidden')).toBe(true);
   });
 
-  it('posts {type:"fix-with-vibes", text} with the detail text when the button is clicked', () => {
-    const detail = 'MyClass.cls: Unexpected token (42:0)';
+  it('posts {type:"fix-with-vibes"} with no text when the button is clicked, so no error text leaves the webview', () => {
     const { fixVibesEl, posted } = runErrorScript({
       title: 't',
       message: 'm',
       showRetry: false,
-      detail,
+      detail: 'MyClass.cls: Unexpected token (42:0)',
       showFixWithVibes: true
     });
     fixVibesEl.dispatch('click');
-    expect(posted).toContainEqual({ type: 'fix-with-vibes', text: detail });
+    expect(posted).toContainEqual({ type: 'fix-with-vibes' });
+    expect(posted.filter(msg => (msg as { type: string }).type === 'fix-with-vibes')).toEqual([
+      { type: 'fix-with-vibes' }
+    ]);
+  });
+
+  it('disables the button at once on click, so a second click posts nothing', () => {
+    const { fixVibesEl, posted } = runErrorScript({
+      title: 't',
+      message: 'm',
+      showRetry: false,
+      showFixWithVibes: true
+    });
+    expect(isDisabled(fixVibesEl)).toBe(false);
+
+    fixVibesEl.dispatch('click');
+    expect(isDisabled(fixVibesEl)).toBe(true);
+    fixVibesEl.dispatch('click');
+
+    expect(posted.filter(msg => (msg as { type: string }).type === 'fix-with-vibes')).toHaveLength(1);
+  });
+
+  describe('Fix with Vibes button state', () => {
+    const base = { title: 't', message: 'm', showRetry: true, showFixWithVibes: true };
+
+    it('is clickable and labeled "Fix with Vibes" when idle or when no state is given', () => {
+      for (const fixState of [undefined, 'idle'] as const) {
+        const { fixVibesEl, fixVibesLabelEl } = runErrorScript({ ...base, fixState });
+        expect(isDisabled(fixVibesEl)).toBe(false);
+        expect(fixVibesLabelEl.textContent).toBe('Fix with Vibes');
+      }
+    });
+
+    it('is disabled and says it is sending while the hand-off is in flight', () => {
+      const { fixVibesEl, fixVibesLabelEl } = runErrorScript({ ...base, fixState: 'sending' });
+      expect(isDisabled(fixVibesEl)).toBe(true);
+      expect(fixVibesLabelEl.textContent).toBe('Sending to Agentforce Vibes...');
+    });
+
+    it('is disabled and says it was sent once the hand-off is delivered', () => {
+      const { fixVibesEl, fixVibesLabelEl } = runErrorScript({ ...base, fixState: 'handedOff' });
+      expect(isDisabled(fixVibesEl)).toBe(true);
+      expect(fixVibesLabelEl.textContent).toBe('Sent to Agentforce Vibes');
+    });
+
+    it('is disabled but keeps its plain label when Agentforce Vibes is unavailable, and a click posts nothing', () => {
+      const { fixVibesEl, fixVibesLabelEl, posted } = runErrorScript({ ...base, fixState: 'unavailable' });
+      expect(fixVibesEl.classList.contains('hidden')).toBe(false);
+      expect(isDisabled(fixVibesEl)).toBe(true);
+      expect(fixVibesLabelEl.textContent).toBe('Fix with Vibes');
+
+      fixVibesEl.dispatch('click');
+      expect(posted.filter(msg => (msg as { type: string }).type === 'fix-with-vibes')).toHaveLength(0);
+    });
+
+    it('is re-enabled when a later payload returns it to idle (a failed or stopped hand-off)', () => {
+      const { fixVibesEl, fixVibesLabelEl, send } = runErrorScript({ ...base, fixState: 'sending' });
+      send({ ...base, fixState: 'idle' });
+      expect(isDisabled(fixVibesEl)).toBe(false);
+      expect(fixVibesLabelEl.textContent).toBe('Fix with Vibes');
+    });
+
+    it('ignores an unknown state rather than leaving the button stuck disabled', () => {
+      const { fixVibesEl, send } = runErrorScript({ ...base, fixState: 'sending' });
+      send({ ...base, fixState: 'bogus' as never });
+      expect(isDisabled(fixVibesEl)).toBe(false);
+    });
+  });
+
+  describe('status line', () => {
+    // The status line is a live region, so it is only ever emptied, never hidden:
+    // one that appears together with its text is often not announced.
+    it('shows the notice as inert text', () => {
+      const { win, noticeEl } = runErrorScript({ title: 't', message: 'm', showRetry: false, notice: HOSTILE });
+      expect(win.__pwned).toBeUndefined();
+      expect(noticeEl.textContent).toBe(HOSTILE);
+      expect(noticeEl.innerHTML).toBe('');
+      expect(noticeEl.classList.contains('hidden')).toBe(false);
+    });
+
+    it('stays empty, but not hidden, when there is no notice', () => {
+      const { noticeEl } = runErrorScript({ title: 't', message: 'm', showRetry: false });
+      expect(noticeEl.textContent).toBe('');
+      expect(noticeEl.classList.contains('hidden')).toBe(false);
+    });
+
+    it('clears when a later payload drops the notice, and announces the next one in place', () => {
+      const { noticeEl, send } = runErrorScript({ title: 't', message: 'm', showRetry: false, notice: 'Waiting' });
+      send({ title: 't', message: 'm', showRetry: false });
+      expect(noticeEl.textContent).toBe('');
+      expect(noticeEl.classList.contains('hidden')).toBe(false);
+
+      send({ title: 't', message: 'm', showRetry: false, notice: 'Sent' });
+      expect(noticeEl.textContent).toBe('Sent');
+    });
   });
 });

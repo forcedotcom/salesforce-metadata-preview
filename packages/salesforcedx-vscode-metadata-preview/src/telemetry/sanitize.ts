@@ -136,11 +136,19 @@ export const TelemetryEvent = {
   Requested: 'preview.requested',
   /** A second preview was refused while one was running. */
   ConcurrentRefused: 'preview.concurrentRefused',
-  /** Terminal outcome of a run: `status`, `source`, `trigger`, `pluginId`, `isRetry`, `sourceOrgId`/`orgId` (once provisioned) (+ failure classifiers); `durationMs`. */
+  /**
+   * Terminal outcome of a run: `status`, `source`, `trigger`, `pluginId`, `isRetry`, `sourceOrgId`/`orgId` (once provisioned) (+ failure classifiers); `durationMs`.
+   * The first run of the same preview that starts after a delivered Fix with Vibes hand-off (the user's or the agent's previewOrg tool) also carries `afterFixWithVibes`.
+   */
   Completed: 'preview.completed',
   /** "Try Again" clicked: `pluginId`. */
   RetryInvoked: 'preview.retryInvoked',
-  /** "Fix with Vibes" clicked: `available`; `errorTextLength`. */
+  /**
+   * One hand-off of a deploy failure to Agentforce Vibes. Enums, booleans and a published version only,
+   * never the prompt, the errors, a path or the conversation id: `outcome`
+   * (delivered | failed), `reason`/`rejectCode`/`deferReason` (failures only), `isContinuation`,
+   * `freshRetry`, `afvVersion`; measures `failureCount`, `contextLength`, `attempts`, `durationMs`.
+   */
   FixWithVibesInvoked: 'preview.fixWithVibesInvoked',
   /** User closed the panel mid-run. */
   PanelClosedByUser: 'preview.panelClosedByUser',
