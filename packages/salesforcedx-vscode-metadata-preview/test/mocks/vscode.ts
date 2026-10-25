@@ -62,12 +62,15 @@ export const workspace = {
   })),
   onDidChangeConfiguration: jest.fn((_handler: Handler<unknown>) => ({
     dispose: jest.fn()
-  }))
+  })),
+  // Default: echo the path back (as VS Code does for a file outside any workspace).
+  asRelativePath: jest.fn((pathOrUri: string) => pathOrUri)
 };
 
 export const commands = {
   registerCommand: jest.fn(() => ({ dispose: jest.fn() })),
-  executeCommand: jest.fn()
+  executeCommand: jest.fn(),
+  getCommands: jest.fn(async (_filterInternal?: boolean) => [] as string[])
 };
 
 // The Salesforce Core extension is brokered at runtime via `extensions
