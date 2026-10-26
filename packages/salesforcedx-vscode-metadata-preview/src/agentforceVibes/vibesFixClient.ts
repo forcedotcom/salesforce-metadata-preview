@@ -159,12 +159,13 @@ export const getAfvAvailability = (): AfvAvailability => {
 };
 
 /**
- * The AFV version string if it is a plain `x.y.z`, else undefined. Safe to put on
- * telemetry: it is a published version number, never user data.
+ * The leading `x.y.z` of the AFV version, else undefined. Only the three numbers are
+ * returned, so nothing that follows them (a suffix) can reach telemetry: it is a
+ * published version number, never user data.
  */
 export const getAfvVersion = (): string | undefined => {
   const version: unknown = vscode.extensions.getExtension(AFV_EXTENSION_ID)?.packageJSON?.version;
-  return parseVersion(version) ? (version as string) : undefined;
+  return parseVersion(version)?.join('.');
 };
 
 /**
@@ -183,8 +184,8 @@ export const getAfvVersion = (): string | undefined => {
  *  - `CONVERSATION_NOT_FOUND` / `CONVERSATION_EXPIRED` mean the remembered
  *    conversation is gone: it is dropped and the request is retried once, as a
  *    fresh conversation under a NEW key (the old key would replay the rejection).
- *  - Any other rejection, an unacknowledged (`undefined`) result, or an unknown
- *    shape is terminal.
+ *  - Any other rejection, an unacknowledged (`undefined`) result, an unknown
+ *    shape, or a `deferred` reason other than `BUSY` and `NOT_READY` is terminal.
  *  - A caller's `AbortSignal` stops the hand-off before the next attempt, after a
  *    backoff, and just before the submit itself. A submit already sent cannot be
  *    recalled: if AFV accepted it, the outcome is still `delivered`.
@@ -234,7 +235,9 @@ export class VibesFixClient {
 
   /**
    * Hand `payload` to AFV. Never throws. `sourceOrgId` scopes the remembered
-   * conversation: a different org drops it first, since AFV conversations are org bound.
+   * conversation: any change of org drops it first, since AFV conversations are org
+   * bound. That includes an org that becomes known or unknown, because the
+   * conversation can no longer be shown to belong to the same org.
    * `signal` cancels the hand-off if it has not reached AFV yet.
    */
   handOff(payload: HandOffPayload, sourceOrgId?: string, signal?: AbortSignal): Promise<HandOffOutcome> {
@@ -248,7 +251,7 @@ export class VibesFixClient {
     sourceOrgId: string | undefined,
     signal: AbortSignal | undefined
   ): Promise<HandOffOutcome> {
-    if (sourceOrgId && this.sourceOrgId && sourceOrgId !== this.sourceOrgId) {
+    if (sourceOrgId !== this.sourceOrgId) {
       this.conversationId = undefined;
     }
     const epoch = this.epoch;
@@ -257,7 +260,10 @@ export class VibesFixClient {
     const maxAttempts = this.retryBackoffMs.length + 1;
     let requestId = randomUUID();
     let freshRetry = false;
+    // The loop counter for the transient-retry budget. The one fresh retry is on top of
+    // it, so {@link submitted} is what to report.
     let attempts = 0;
+    const submitted = (): number => attempts + (freshRetry ? 1 : 0);
     let sawCommand = false;
     let last: TransientMiss | undefined;
 
@@ -278,23 +284,29 @@ export class VibesFixClient {
           return this.failed(
             'rejected',
             MESSAGES.rejected('CONVERSATION_NOT_FOUND'),
-            { isContinuation, freshRetry, attempts },
+            { isContinuation, freshRetry, attempts: submitted() },
             { rejectCode: 'CONVERSATION_NOT_FOUND' }
           );
         }
       }
 
       if (attempt.kind === 'cancelled') {
-        return this.failed('cancelled', MESSAGES.cancelled, { isContinuation, freshRetry, attempts });
+        return this.failed('cancelled', MESSAGES.cancelled, { isContinuation, freshRetry, attempts: submitted() });
       }
       if (attempt.kind === 'delivered') {
-        return { delivered: true, conversationId: attempt.conversationId, isContinuation, freshRetry, attempts };
+        return {
+          delivered: true,
+          conversationId: attempt.conversationId,
+          isContinuation,
+          freshRetry,
+          attempts: submitted()
+        };
       }
       if (attempt.kind === 'stop') {
         return this.failed(
           attempt.reason,
           attempt.userMessage,
-          { isContinuation, freshRetry, attempts },
+          { isContinuation, freshRetry, attempts: submitted() },
           { rejectCode: attempt.rejectCode }
         );
       }
@@ -308,11 +320,11 @@ export class VibesFixClient {
       }
     }
 
-    const base = { isContinuation, freshRetry, attempts };
+    const base = { isContinuation, freshRetry, attempts: submitted() };
     if (signal?.aborted) {
       return this.failed('cancelled', MESSAGES.cancelled, base);
     }
-    this.logger?.warn?.(`[VibesFix] gave up after ${attempts} attempt(s); last miss: ${last?.detail ?? 'deadline'}`);
+    this.logger?.warn?.(`[VibesFix] gave up after ${submitted()} attempt(s); last miss: ${last?.detail ?? 'deadline'}`);
     if (last?.reason === 'duplicate') {
       return this.failed('rejected', MESSAGES.duplicate, base, { rejectCode: 'DUPLICATE' });
     }
@@ -423,12 +435,16 @@ export class VibesFixClient {
     }
 
     if (result.status === 'deferred') {
-      const reason = result.reason === 'BUSY' ? 'busy' : result.reason === 'NOT_READY' ? 'not-ready' : undefined;
+      // A reason added after this contract was written: waiting will not change it, and
+      // the user cannot act on "could not be reached", so stop and say what to do.
+      if (result.reason !== 'BUSY' && result.reason !== 'NOT_READY') {
+        return { kind: 'stop', reason: 'unrecognized', userMessage: MESSAGES.unrecognized };
+      }
       return {
         kind: 'retry',
         registered: true,
-        detail: `deferred: ${String(result.reason)}`,
-        ...(reason ? { reason } : {})
+        detail: `deferred: ${result.reason}`,
+        reason: result.reason === 'BUSY' ? 'busy' : 'not-ready'
       };
     }
 
@@ -461,7 +477,7 @@ export class VibesFixClient {
   private remember(conversationId: string, epoch: number, sourceOrgId: string | undefined): void {
     if (this.epoch === epoch) {
       this.conversationId = conversationId;
-      this.sourceOrgId = sourceOrgId ?? this.sourceOrgId;
+      this.sourceOrgId = sourceOrgId;
     }
   }
 

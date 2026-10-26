@@ -241,12 +241,42 @@ describe('VibesFixClient', () => {
       expect(submits()[1]).not.toHaveProperty('conversationId');
     });
 
-    it('keeps the conversation when the org is the same or not known', async () => {
+    it('keeps the conversation while the org stays the same', async () => {
       const client = make();
       await client.handOff(PAYLOAD, '00DA');
       await client.handOff(PAYLOAD, '00DA');
+      await client.handOff(PAYLOAD, '00DA');
+      expect(submits()[1].conversationId).toBe('conv-1');
+      expect(submits()[2].conversationId).toBe('conv-1');
+    });
+
+    it('keeps the conversation while the org stays unknown', async () => {
+      const client = make();
+      await client.handOff(PAYLOAD);
       await client.handOff(PAYLOAD);
       expect(submits()[1].conversationId).toBe('conv-1');
+    });
+
+    it.each([
+      ['becomes unknown', '00DA', undefined],
+      ['becomes known', undefined, '00DA']
+    ])(
+      'drops the conversation when the org %s, since it can no longer be tied to the same org',
+      async (_name, first, next) => {
+        const client = make();
+        await client.handOff(PAYLOAD, first);
+        const second = await client.handOff(PAYLOAD, next);
+
+        expect(submits()[1]).not.toHaveProperty('conversationId');
+        expect(second).toMatchObject({ delivered: true, isContinuation: false });
+      }
+    );
+
+    it('remembers the new org after it changes, so the next hand-off continues the new conversation', async () => {
+      const client = make();
+      await client.handOff(PAYLOAD, '00DA');
+      await client.handOff(PAYLOAD, '00DB');
+      await client.handOff(PAYLOAD, '00DB');
       expect(submits()[2].conversationId).toBe('conv-1');
     });
 
@@ -422,7 +452,8 @@ describe('VibesFixClient', () => {
           delivered: true,
           conversationId: 'conv-2',
           isContinuation: true,
-          freshRetry: true
+          freshRetry: true,
+          attempts: 2
         });
         const [, stale, fresh] = submits();
         expect(stale.conversationId).toBe('conv-1');
@@ -439,9 +470,24 @@ describe('VibesFixClient', () => {
         delivered: false,
         reason: 'rejected',
         rejectCode: 'CONVERSATION_NOT_FOUND',
-        freshRetry: true
+        freshRetry: true,
+        attempts: 2
       });
       expect(submits()).toHaveLength(2);
+    });
+
+    it('counts the fresh retry as a submit, so attempts matches what was sent', async () => {
+      const client = make();
+      await client.handOff(PAYLOAD);
+      const before = submits().length;
+      respondWith(gone('CONVERSATION_NOT_FOUND'), { version: 1, status: 'deferred', reason: 'BUSY' });
+
+      const outcome = await client.handOff(PAYLOAD);
+
+      // One rejected submit, the fresh one, and the two transient retries that follow it.
+      expect(outcome).toMatchObject({ delivered: false, reason: 'busy', freshRetry: true });
+      expect(outcome.attempts).toBe(4);
+      expect(outcome.attempts).toBe(submits().length - before);
     });
   });
 
@@ -463,11 +509,14 @@ describe('VibesFixClient', () => {
       ['version 0', { version: 0, status: 'accepted', conversationId: 'x' }],
       ['a non-numeric version', { version: '1', status: 'accepted', conversationId: 'x' }],
       ['a NaN version', { version: Number.NaN, status: 'accepted', conversationId: 'x' }],
-      ['an unknown status', { version: 1, status: 'queued' }]
-    ])('fails as unrecognized on %s', async (_name, value) => {
+      ['an unknown status', { version: 1, status: 'queued' }],
+      ['a deferred reason it does not know', { version: 1, status: 'deferred', reason: 'RATE_LIMITED' }],
+      ['a deferred result with no reason', { version: 1, status: 'deferred' }]
+    ])('fails as unrecognized on %s, without retrying', async (_name, value) => {
       respondWith(value);
       const outcome = await make().handOff(PAYLOAD);
       expect(outcome).toMatchObject({ delivered: false, reason: 'unrecognized', attempts: 1 });
+      expect(submits()).toHaveLength(1);
     });
 
     it('accepts a later contract version, since AFV only adds fields when it bumps the version', async () => {
@@ -607,6 +656,16 @@ describe('getAfvVersion', () => {
   it('returns the version when it is a plain x.y.z', () => {
     (vscode.extensions.getExtension as jest.Mock).mockReturnValue({ packageJSON: { version: '4.40.0' } });
     expect(getAfvVersion()).toBe('4.40.0');
+  });
+
+  it.each([
+    ['4.40.0-beta.1', '4.40.0'],
+    ['4.40.0+build.7', '4.40.0'],
+    ['4.40.0-https://example.test/?q=secret', '4.40.0'],
+    ['4.40.0.9', '4.40.0']
+  ])('returns only the x.y.z of %s, so nothing after it can reach telemetry', (version, expected) => {
+    (vscode.extensions.getExtension as jest.Mock).mockReturnValue({ packageJSON: { version } });
+    expect(getAfvVersion()).toBe(expected);
   });
 
   it('returns undefined when not installed or when the version is not a plain version', () => {
