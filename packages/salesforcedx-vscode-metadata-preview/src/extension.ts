@@ -506,7 +506,12 @@ export function activate(context: vscode.ExtensionContext): void {
                 fixDelivered = { filePath, afterRun: runsStarted };
               }
               if (!outcome.delivered) {
-                panel.updateErrorView({ fixState: 'idle', notice: outcome.userMessage });
+                // Too old is permanent, so it reads as the disabled button the pre-click
+                // check shows; the other failures are worth trying again.
+                panel.updateErrorView({
+                  fixState: outcome.reason === 'too-old' ? 'unavailable' : 'idle',
+                  notice: outcome.userMessage
+                });
                 return;
               }
               panel.updateErrorView({ fixState: 'handedOff', notice: NOTICE_HANDED_OFF });
@@ -529,6 +534,8 @@ export function activate(context: vscode.ExtensionContext): void {
               return;
             }
             isExecuting = true;
+            // A hand-off still in flight must not repaint the screen this retry replaces.
+            cancelFix();
             telemetry?.sendEvent(TelemetryEvent.RetryInvoked, pluginId ? { pluginId } : undefined);
             // Swap the panel out of the error state and back to the loading
             // stepper BEFORE the (awaited) re-run begins. Otherwise the error

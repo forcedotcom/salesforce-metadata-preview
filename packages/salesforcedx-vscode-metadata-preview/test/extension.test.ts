@@ -406,17 +406,18 @@ describe('extension', () => {
 
     type Callbacks = {
       view: any;
+      onRetry: () => void;
       onFix: (() => void) | undefined;
     };
     const callbacksOf = (panelIndex: number): Callbacks => {
-      const [view, , onFix] = createdPanels[panelIndex].showError.mock.calls[0];
-      return { view, onFix };
+      const [view, onRetry, onFix] = createdPanels[panelIndex].showError.mock.calls[0];
+      return { view, onRetry, onFix };
     };
     const noticesOf = (panelIndex = 0): Array<{ fixState?: string; notice?: string }> =>
       createdPanels[panelIndex].updateErrorView.mock.calls.map(call => call[0]);
 
     /** Open a workspace, turn the flag on, run a preview that fails fixably, return the panel callbacks. */
-    const startWithFixableFailure = async (flagOn = true): Promise<Callbacks> => {
+    const startWithFixableFailure = async (flagOn = true, failure: object = FIXABLE): Promise<Callbacks> => {
       const channel = { appendLine: jest.fn(), show: jest.fn(), dispose: jest.fn() };
       (vscode.window.createOutputChannel as jest.Mock).mockReturnValue(channel);
       (vscode.workspace as any).workspaceFolders = [{ uri: { fsPath: '/workspace' } }];
@@ -427,7 +428,7 @@ describe('extension', () => {
       }
       const watcher = { onDidChange: jest.fn(), onDidCreate: jest.fn(), onDidDelete: jest.fn(), dispose: jest.fn() };
       (vscode.workspace.createFileSystemWatcher as jest.Mock).mockReturnValue(watcher);
-      previewMock.mockResolvedValue(FIXABLE);
+      previewMock.mockResolvedValue(failure);
 
       subscriptions = [];
       activate({ subscriptions } as any);
@@ -558,6 +559,21 @@ describe('extension', () => {
         expect(noticesOf()[1]).toEqual({ fixState: 'idle', notice: 'Agentforce Vibes is not installed.' });
       });
 
+      it('disables the button, as the pre-click check does, when Agentforce Vibes turns out to be too old at click time', async () => {
+        handOffMock.mockResolvedValue({
+          delivered: false,
+          reason: 'too-old',
+          userMessage: 'Agentforce Vibes needs to be updated.',
+          isContinuation: false,
+          freshRetry: false,
+          attempts: 1
+        });
+        const callbacks = await startWithFixableFailure();
+        await clickFix(callbacks);
+
+        expect(noticesOf()[1]).toEqual({ fixState: 'unavailable', notice: 'Agentforce Vibes needs to be updated.' });
+      });
+
       it('never leaves the button stuck: an unexpected throw goes back to idle with a generic notice', async () => {
         handOffMock.mockRejectedValue(new Error('client blew up'));
         const callbacks = await startWithFixableFailure();
@@ -661,6 +677,20 @@ describe('extension', () => {
       it('cancels it when the extension is disposed', async () => {
         const { signal } = await startPendingFix();
         subscriptions.forEach(subscription => subscription.dispose?.());
+        expect(signal.aborted).toBe(true);
+      });
+
+      it('cancels it when Try Again starts a new run, so a late result cannot repaint the error screen', async () => {
+        handOffMock.mockImplementation(() => new Promise(() => undefined));
+        // Core never makes a failure both retryable and fixable; this guards the day it does.
+        const callbacks = await startWithFixableFailure(true, { ...FIXABLE, retryable: true });
+        callbacks.onFix!();
+        await flush();
+        const signal = handOffMock.mock.calls[0][2] as AbortSignal;
+        previewMock.mockResolvedValue(OK);
+
+        callbacks.onRetry();
+
         expect(signal.aborted).toBe(true);
       });
 
