@@ -50,11 +50,12 @@ export class PreviewLoadingPanel {
   /** Host callback invoked when the webview posts `{type:'retry'}` (only in error mode). */
   private onRetry?: () => void;
   /**
-   * Host callback invoked when the webview posts `{type:'fix-with-vibes', text}`
-   * (only in error mode, and only for a `fixable` deploy failure). The panel owns
-   * no AFV knowledge; it hands the inert `detail` text to the host.
+   * Host callback invoked when the webview posts `{type:'fix-with-vibes'}` (only
+   * in error mode, only for a `fixable` deploy failure, and only while the button
+   * is idle). The click carries no text: the panel owns no AFV knowledge and the
+   * host builds the request from the failed result it already holds.
    */
-  private onFixWithVibes?: (text: string) => void;
+  private onFixWithVibes?: () => void;
   /**
    * Stages reported while the webview wasn't ready, kept in arrival order so the
    * `ready` handshake can flush all of them. A single slot would coalesce
@@ -87,17 +88,23 @@ export class PreviewLoadingPanel {
     //    (re)post the current error payload (error), so state survives a re-render.
     //  - `retry`: invoke the host-supplied callback, but ONLY in error mode and
     //    only when a callback is registered.
-    //  - `fix-with-vibes`: hand the inert error `text` to the host's AFV callback,
-    //    ONLY in error mode and only when a callback is registered.
+    //  - `fix-with-vibes`: tell the host the user asked for a fix, ONLY in error
+    //    mode, only when a callback is registered, and only while the button is
+    //    idle (a double click cannot start a second hand-off).
     // Any other `type` is ignored.
     this.disposables.push(
-      this.panel.webview.onDidReceiveMessage((msg: { type?: string; text?: string }) => {
+      this.panel.webview.onDidReceiveMessage((msg: { type?: string }) => {
         if (msg?.type === 'ready') {
           this.onWebviewReady();
         } else if (msg?.type === 'retry' && this.mode === 'error' && this.onRetry) {
           this.onRetry();
-        } else if (msg?.type === 'fix-with-vibes' && this.mode === 'error' && this.onFixWithVibes) {
-          this.onFixWithVibes(msg.text ?? '');
+        } else if (
+          msg?.type === 'fix-with-vibes' &&
+          this.mode === 'error' &&
+          this.onFixWithVibes &&
+          (this.errorView?.fixState ?? 'idle') === 'idle'
+        ) {
+          this.onFixWithVibes();
         }
       })
     );
@@ -183,15 +190,32 @@ export class PreviewLoadingPanel {
    * the message/detail/retry state survives the swap. The panel is intentionally
    * NOT disposed here (the host keeps it open for retry).
    *
-   * `onFixWithVibes` is optional (only wired for a `fixable` deploy failure); it
-   * receives the inert error text when the user clicks "Fix with Vibes".
+   * `onFixWithVibes` is optional (only wired for a `fixable` deploy failure) and
+   * fires when the user clicks "Fix with Vibes".
    */
-  showError(view: ErrorView, onRetry: () => void, onFixWithVibes?: (text: string) => void): void {
+  showError(view: ErrorView, onRetry: () => void, onFixWithVibes?: () => void): void {
     this.mode = 'error';
     this.errorView = view;
     this.onRetry = onRetry;
     this.onFixWithVibes = onFixWithVibes;
     this.render();
+  }
+
+  /**
+   * Change part of the error view in place (the Fix with Vibes button state and
+   * the status line) without reloading the document. A no-op unless
+   * the panel is currently showing an error, so a late update that lands after the
+   * panel went back to loading, or was closed, cannot resurrect a stale error.
+   */
+  updateErrorView(patch: Partial<ErrorView>): void {
+    if (this.mode !== 'error' || !this.errorView) {
+      return;
+    }
+    this.errorView = { ...this.errorView, ...patch };
+    // Before the `ready` handshake the merged view is posted by it; after, post now.
+    if (this.webviewReady) {
+      this.postError();
+    }
   }
 
   /**
@@ -285,7 +309,9 @@ export class PreviewLoadingPanel {
       message: this.errorView.message,
       showRetry: this.errorView.showRetry,
       detail: this.errorView.detail,
-      showFixWithVibes: this.errorView.showFixWithVibes
+      showFixWithVibes: this.errorView.showFixWithVibes,
+      fixState: this.errorView.fixState,
+      notice: this.errorView.notice
     });
   }
 
@@ -623,6 +649,36 @@ export class PreviewLoadingPanel {
           animation: none;
         }
       }
+      /* The gradient has no border for the default outline to sit on, so draw the
+         focus ring explicitly, in the theme's focus color. */
+      .fix-vibes:focus-visible {
+        outline: 1px solid var(--vscode-focusBorder);
+        outline-offset: 2px;
+      }
+      /* aria-disabled, not disabled: a disabled button drops focus and leaves the tab
+         order, so a keyboard or screen reader user who just clicked would be thrown
+         back to the top of the page and could not reach the notice that says why.
+         The hover and press effects are cancelled so it does not look clickable. */
+      .fix-vibes[aria-disabled='true'],
+      .fix-vibes[aria-disabled='true']:hover,
+      .fix-vibes[aria-disabled='true']:active {
+        cursor: default;
+        opacity: 0.7;
+        background-position: left center;
+        box-shadow: none;
+        transform: none;
+      }
+      /* One-line status under the buttons (hand-off progress, why it stopped). */
+      .notice {
+        margin: 14px 0 0;
+        max-width: 560px;
+        text-align: center;
+        color: var(--vscode-descriptionForeground);
+        word-break: break-word;
+      }
+      .notice:empty {
+        margin: 0;
+      }
       .stacktrace {
         margin-top: 20px;
         width: 100%;
@@ -659,13 +715,17 @@ export class PreviewLoadingPanel {
     <h1 class="title" id="error-title"></h1>
     <p class="message" id="error-message"></p>
     <button class="retry hidden" id="error-retry" type="button">Try Again</button>
-    <button class="fix-vibes hidden" id="error-fix-vibes" type="button">
+    <button class="fix-vibes hidden" id="error-fix-vibes" type="button" aria-describedby="error-notice">
       <svg class="sparkle" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false">
         <path d="M12 0l2.4 6.9L21 9.3l-6.6 2.4L12 18l-2.4-6.3L3 9.3l6.6-2.4z" />
         <path d="M19 14l1 2.8L23 18l-2.8 1L19 22l-1.2-3L15 18l2.8-1.2z" opacity="0.75" />
       </svg>
-      <span>Fix with Vibes</span>
+      <span id="error-fix-vibes-label">Fix with Vibes</span>
     </button>
+    <!-- role="status" (aria-live="polite") announces hand-off progress to a screen
+         reader as its textContent changes. It is never display:none, only empty: a
+         live region that appears together with its text is often not announced. -->
+    <p class="notice" id="error-notice" role="status" aria-live="polite"></p>
     <details class="stacktrace hidden" id="error-stacktrace">
       <summary>Stack Trace</summary>
       <pre id="error-detail"></pre>
@@ -676,6 +736,8 @@ export class PreviewLoadingPanel {
       const messageEl = document.getElementById('error-message');
       const retryEl = document.getElementById('error-retry');
       const fixVibesEl = document.getElementById('error-fix-vibes');
+      const fixVibesLabelEl = document.getElementById('error-fix-vibes-label');
+      const noticeEl = document.getElementById('error-notice');
       const stacktraceEl = document.getElementById('error-stacktrace');
       const detailEl = document.getElementById('error-detail');
 
@@ -685,12 +747,20 @@ export class PreviewLoadingPanel {
         vscode.postMessage({ type: 'retry' });
       });
 
-      // "Fix with Vibes" hands the inert stack-trace text (already set via
-      // textContent) to the host, which forwards it to Agentforce Vibes. Wired
-      // via addEventListener, never an inline on* attribute.
+      // "Fix with Vibes" only signals intent: the host already holds the failed
+      // result and builds the request itself, so no error text round-trips through
+      // the webview. The button disables at once so a double click cannot send
+      // twice; the host's next payload sets the real state. It is disabled with
+      // aria-disabled (it keeps focus; see the CSS), so the click handler is what
+      // enforces it. Wired via addEventListener, never an inline on* attribute.
+      const isFixDisabled = () => fixVibesEl.getAttribute('aria-disabled') === 'true';
+      const setFixDisabled = disabled => fixVibesEl.setAttribute('aria-disabled', disabled ? 'true' : 'false');
       fixVibesEl.addEventListener('click', () => {
-        const text = detailEl.textContent || '';
-        vscode.postMessage({ type: 'fix-with-vibes', text });
+        if (isFixDisabled()) {
+          return;
+        }
+        setFixDisabled(true);
+        vscode.postMessage({ type: 'fix-with-vibes' });
       });
 
       window.addEventListener('message', event => {
@@ -730,6 +800,26 @@ export class PreviewLoadingPanel {
         } else {
           fixVibesEl.classList.add('hidden');
         }
+
+        // Button state: idle is clickable; sending, handedOff and unavailable are
+        // not. The labels are fixed strings chosen here, never a host-supplied
+        // value. Unavailable keeps the plain label; the notice says why.
+        if (msg.fixState === 'unavailable') {
+          setFixDisabled(true);
+          fixVibesLabelEl.textContent = 'Fix with Vibes';
+        } else if (msg.fixState === 'sending') {
+          setFixDisabled(true);
+          fixVibesLabelEl.textContent = 'Sending to Agentforce Vibes...';
+        } else if (msg.fixState === 'handedOff') {
+          setFixDisabled(true);
+          fixVibesLabelEl.textContent = 'Sent to Agentforce Vibes';
+        } else {
+          setFixDisabled(false);
+          fixVibesLabelEl.textContent = 'Fix with Vibes';
+        }
+
+        // Status line: inert text. It stays rendered (see the markup) and collapses when empty.
+        noticeEl.textContent = msg.notice || '';
       });
 
       // Announce the listener is live so the host (re)posts the error payload —

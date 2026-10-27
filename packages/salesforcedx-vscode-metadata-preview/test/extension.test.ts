@@ -46,6 +46,22 @@ jest.mock('../src/adapters/vscodeUIService', () => ({
   }))
 }));
 
+// The Agentforce Vibes client is mocked at its module boundary: its own policy
+// (probe, retries, conversation reuse) is covered in agentforceVibes/*.test.ts,
+// and here we only need to drive and observe the hand-off from the extension.
+const handOffMock = jest.fn();
+const resetConversationMock = jest.fn();
+const getAfvAvailabilityMock = jest.fn((..._args: unknown[]) => 'usable');
+jest.mock('../src/agentforceVibes/vibesFixClient', () => ({
+  VibesFixClient: jest.fn().mockImplementation(() => ({
+    handOff: handOffMock,
+    resetConversation: resetConversationMock
+  })),
+  getAfvVersion: jest.fn(() => '4.40.0'),
+  getAfvAvailability: (...args: unknown[]) => getAfvAvailabilityMock(...args),
+  TOO_OLD_MESSAGE: 'Agentforce Vibes needs to be updated to use Fix with Vibes. Update it to version 4.39.1 or later.'
+}));
+
 // Mock the loading panel so activate() doesn't read the SVG / touch vscode
 // webview APIs; each create() yields a fresh disposable stub with the
 // error-render surface (`showError`) the failed path now drives.
@@ -54,6 +70,7 @@ type MockPanel = {
   updateStage: jest.Mock;
   showError: jest.Mock;
   showLoading: jest.Mock;
+  updateErrorView: jest.Mock;
   onDidUserClose: jest.Mock;
   // Fire the captured user-close callback, simulating the user closing the tab.
   fireUserClose: () => void;
@@ -66,6 +83,7 @@ const panelCreateMock = jest.fn(() => {
     updateStage: jest.fn(),
     showError: jest.fn(),
     showLoading: jest.fn(),
+    updateErrorView: jest.fn(),
     onDidUserClose: jest.fn((cb: () => void) => {
       closeHandler = cb;
     }),
@@ -78,6 +96,8 @@ jest.mock('../src/webview/previewLoadingPanel', () => ({
   PreviewLoadingPanel: { create: (...args: unknown[]) => panelCreateMock(...(args as [])) }
 }));
 
+const DELIVERED = { delivered: true, conversationId: 'conv-1', isContinuation: false, freshRetry: false, attempts: 1 };
+
 const createContext = () =>
   ({
     subscriptions: []
@@ -88,8 +108,8 @@ const createContext = () =>
 // handlers by command id so a test can drive each independently — capturing "the
 // last registered handler" would otherwise return the wrong probe for a test.
 const commandHandlers = new Map<string, (...args: any[]) => any>();
-const getPreviewHandler = (): ((uri?: vscode.Uri) => Promise<any>) =>
-  commandHandlers.get('sf.metadata.preview') as (uri?: vscode.Uri) => Promise<any>;
+const getPreviewHandler = (): ((uri?: vscode.Uri, invocation?: unknown) => Promise<any>) =>
+  commandHandlers.get('sf.metadata.preview') as (uri?: vscode.Uri, invocation?: unknown) => Promise<any>;
 const getIsSupportedHandler = (): ((filePath: string) => boolean) =>
   commandHandlers.get('sf.metadata.preview.isSupported') as (filePath: string) => boolean;
 const getHasValidOrgHandler = (): (() => Promise<{ hasValidOrg: boolean }>) =>
@@ -105,6 +125,10 @@ describe('extension', () => {
       return { dispose: jest.fn() };
     });
     findPluginMock.mockReturnValue(undefined);
+    handOffMock.mockReset();
+    handOffMock.mockResolvedValue(DELIVERED);
+    getAfvAvailabilityMock.mockReset();
+    getAfvAvailabilityMock.mockReturnValue('usable');
     previewMock.mockResolvedValue({ status: 'no-plugin' });
     markDirtyMock.mockResolvedValue(undefined);
     deleteAllMock.mockResolvedValue({ count: 0 });
@@ -365,107 +389,316 @@ describe('extension', () => {
     expect(vscode.commands.executeCommand).not.toHaveBeenCalledWith('simpleBrowser.show', expect.anything());
   });
 
-  describe('Fix with Vibes callback wired into the error panel', () => {
-    // Drive a failed preview so showError is called, then pull the onFixWithVibes
-    // callback (the 3rd showError arg) the panel would invoke on a button click.
-    // Returns the callback plus the output-channel mock so a test can assert the
-    // AFV-failure diagnostic is logged.
-    const runFailedAndGetFixCallback = async (): Promise<{
-      onFixWithVibes: (text: string) => void;
-      channel: { appendLine: jest.Mock };
-    }> => {
+  describe('Fix with Vibes', () => {
+    const FIXABLE = {
+      status: 'failed',
+      reason: 'Deployment failed. Preview will not be opened.',
+      detail: ['MyClass (ApexClass) - Unexpected token (42:7)'],
+      fixable: true,
+      sourceOrgId: '00D000000000001AAA'
+    };
+    const OK = { status: 'ok', frontdoorUrl: 'https://x/secur/frontdoor.jsp' };
+
+    let watcherHandlers: { change: () => void; create: () => void; delete: () => void };
+    let subscriptions: Array<{ dispose?: () => void }>;
+
+    const flush = (): Promise<void> => new Promise(resolve => setImmediate(resolve));
+
+    type Callbacks = {
+      view: any;
+      onRetry: () => void;
+      onFix: (() => void) | undefined;
+    };
+    const callbacksOf = (panelIndex: number): Callbacks => {
+      const [view, onRetry, onFix] = createdPanels[panelIndex].showError.mock.calls[0];
+      return { view, onRetry, onFix };
+    };
+    const noticesOf = (panelIndex = 0): Array<{ fixState?: string; notice?: string }> =>
+      createdPanels[panelIndex].updateErrorView.mock.calls.map(call => call[0]);
+
+    /** Open a workspace, turn the flag on, run a preview that fails fixably, return the panel callbacks. */
+    const startWithFixableFailure = async (flagOn = true, failure: object = FIXABLE): Promise<Callbacks> => {
       const channel = { appendLine: jest.fn(), show: jest.fn(), dispose: jest.fn() };
       (vscode.window.createOutputChannel as jest.Mock).mockReturnValue(channel);
-      (vscode.workspace as any).workspaceFolders = undefined;
+      (vscode.workspace as any).workspaceFolders = [{ uri: { fsPath: '/workspace' } }];
       (vscode.window as any).activeTextEditor = { document: { uri: { fsPath: '/workspace/x.cls' } } };
-      // Force the "Fix with Vibes" setting on: the callback is only wired (and the
-      // button only shown) when the flag is enabled. The suite default is off.
-      (vscode.workspace.getConfiguration as jest.Mock).mockReturnValue({ get: jest.fn(() => true) });
-      previewMock.mockResolvedValue({
-        status: 'failed',
-        reason: 'Deployment failed. Preview will not be opened.',
-        detail: ['MyClass.cls: Unexpected token (42:0)'],
-        fixable: true
-      });
-      activate(createContext());
+      (vscode.workspace.asRelativePath as jest.Mock).mockImplementation((p: string) => p.replace('/workspace/', ''));
+      if (flagOn) {
+        (vscode.workspace.getConfiguration as jest.Mock).mockReturnValue({ get: jest.fn(() => true) });
+      }
+      const watcher = { onDidChange: jest.fn(), onDidCreate: jest.fn(), onDidDelete: jest.fn(), dispose: jest.fn() };
+      (vscode.workspace.createFileSystemWatcher as jest.Mock).mockReturnValue(watcher);
+      previewMock.mockResolvedValue(failure);
+
+      subscriptions = [];
+      activate({ subscriptions } as any);
+      watcherHandlers = {
+        change: watcher.onDidChange.mock.calls[0][0],
+        create: watcher.onDidCreate.mock.calls[0][0],
+        delete: watcher.onDidDelete.mock.calls[0][0]
+      };
       await getPreviewHandler()();
-      return { onFixWithVibes: createdPanels[0].showError.mock.calls[0][2] as (text: string) => void, channel };
+      return callbacksOf(0);
     };
 
-    it('invokes agentforce.populateComposer with the error text', async () => {
-      const { onFixWithVibes } = await runFailedAndGetFixCallback();
-      (vscode.commands.executeCommand as jest.Mock).mockClear();
-      (vscode.commands.executeCommand as jest.Mock).mockResolvedValue(undefined);
+    /** Click Fix with Vibes and let the hand-off settle. */
+    const clickFix = async (callbacks: Callbacks): Promise<void> => {
+      callbacks.onFix!();
+      await flush();
+    };
 
-      onFixWithVibes('deploy error log');
-      await Promise.resolve();
+    describe('wiring', () => {
+      it('wires the fix callback for a fixable failure when the flag is on, with no retry button', async () => {
+        const { view, onFix } = await startWithFixableFailure();
 
-      expect(vscode.commands.executeCommand).toHaveBeenCalledWith('agentforce.populateComposer', {
-        text: 'deploy error log'
+        expect(typeof onFix).toBe('function');
+        expect(view).toMatchObject({ showFixWithVibes: true, showRetry: false });
+      });
+
+      it('omits the callback and hides the button when the feature flag is off (the default)', async () => {
+        const { view, onFix } = await startWithFixableFailure(false);
+
+        expect(onFix).toBeUndefined();
+        expect(view.showFixWithVibes).toBe(false);
+      });
+
+      it('removes the button when Agentforce Vibes is not installed', async () => {
+        getAfvAvailabilityMock.mockReturnValue('not-installed');
+        const { view, onFix } = await startWithFixableFailure();
+
+        expect(onFix).toBeUndefined();
+        expect(view.showFixWithVibes).toBe(false);
+        expect(view.fixState).toBeUndefined();
+        expect(view.notice).toBeUndefined();
+      });
+
+      it('shows the button disabled, with update instructions, when Agentforce Vibes is too old', async () => {
+        getAfvAvailabilityMock.mockReturnValue('too-old');
+        const { view } = await startWithFixableFailure();
+
+        expect(view).toMatchObject({ showFixWithVibes: true, fixState: 'unavailable' });
+        expect(view.notice).toContain('Update it to version 4.39.1 or later');
+      });
+
+      it('leaves the button clickable and without a notice when Agentforce Vibes is installed and recent', async () => {
+        const { view } = await startWithFixableFailure();
+
+        expect(view.showFixWithVibes).toBe(true);
+        expect(view.fixState).toBeUndefined();
+        expect(view.notice).toBeUndefined();
+      });
+
+      it('does not even look for Agentforce Vibes when the button is not offered', async () => {
+        await startWithFixableFailure(false);
+
+        expect(getAfvAvailabilityMock).not.toHaveBeenCalled();
+      });
+
+      it('omits the callback for a failure that is not fixable even with the flag on', async () => {
+        (vscode.workspace.getConfiguration as jest.Mock).mockReturnValue({ get: jest.fn(() => true) });
+        (vscode.workspace as any).workspaceFolders = undefined;
+        (vscode.window as any).activeTextEditor = { document: { uri: { fsPath: '/workspace/x.cls' } } };
+        previewMock.mockResolvedValue({
+          status: 'failed',
+          reason: 'expired',
+          code: 'PREVIEW_ORG_EXPIRED',
+          detail: ['d']
+        });
+
+        activate(createContext());
+        await getPreviewHandler()();
+
+        expect(callbacksOf(0).onFix).toBeUndefined();
       });
     });
 
-    it('logs the real error and shows an info toast, without throwing, when AFV rejects', async () => {
-      const { onFixWithVibes, channel } = await runFailedAndGetFixCallback();
-      (vscode.commands.executeCommand as jest.Mock).mockImplementation((cmd: string) =>
-        cmd === 'agentforce.populateComposer'
-          ? Promise.reject(new Error('AFV internal boom'))
-          : Promise.resolve(undefined)
-      );
-      (vscode.window.showInformationMessage as jest.Mock).mockClear();
-      channel.appendLine.mockClear();
+    describe('the hand-off', () => {
+      it('hands the constant prompt and a facts-only context to the client, scoped to the source org', async () => {
+        const callbacks = await startWithFixableFailure();
+        await clickFix(callbacks);
 
-      expect(() => onFixWithVibes('deploy error log')).not.toThrow();
-      // Let the async body settle (executeCommand rejection → catch → log + toast).
-      await Promise.resolve();
-      await Promise.resolve();
-
-      // The real error is logged (diagnosable), not swallowed by a bare catch.
-      expect(channel.appendLine).toHaveBeenCalledWith(expect.stringContaining('AFV internal boom'));
-      // The most-likely-cause toast is still shown, wording unchanged.
-      expect(vscode.window.showInformationMessage).toHaveBeenCalledWith(
-        'Agentforce Vibes is not available. Install and set it up to use "Fix with Vibes".'
-      );
-    });
-
-    it('truncates error text longer than 100k chars with a [Truncated] marker', async () => {
-      const { onFixWithVibes } = await runFailedAndGetFixCallback();
-      (vscode.commands.executeCommand as jest.Mock).mockClear();
-      (vscode.commands.executeCommand as jest.Mock).mockResolvedValue(undefined);
-
-      const huge = 'x'.repeat(100001);
-      onFixWithVibes(huge);
-      await Promise.resolve();
-
-      const [, arg] = (vscode.commands.executeCommand as jest.Mock).mock.calls.find(
-        c => c[0] === 'agentforce.populateComposer'
-      )!;
-      expect(arg.text.length).toBe(100000 + '\n\n[Truncated]'.length);
-      expect(arg.text.endsWith('\n\n[Truncated]')).toBe(true);
-    });
-
-    it('omits the callback and hides the button when the feature flag is off (the default)', async () => {
-      const channel = { appendLine: jest.fn(), show: jest.fn(), dispose: jest.fn() };
-      (vscode.window.createOutputChannel as jest.Mock).mockReturnValue(channel);
-      (vscode.workspace as any).workspaceFolders = undefined;
-      (vscode.window as any).activeTextEditor = { document: { uri: { fsPath: '/workspace/x.cls' } } };
-      // Same fixable deploy failure, but the setting stays at its default-off
-      // value (the beforeEach resets getConfiguration to return the caller default).
-      previewMock.mockResolvedValue({
-        status: 'failed',
-        reason: 'Deployment failed. Preview will not be opened.',
-        detail: ['MyClass.cls: Unexpected token (42:0)'],
-        fixable: true
+        expect(handOffMock).toHaveBeenCalledTimes(1);
+        const [request, sourceOrgId] = handOffMock.mock.calls[0];
+        expect(sourceOrgId).toBe('00D000000000001AAA');
+        expect(request.prompt).toContain('Metadata Preview');
+        // The agent is asked to re-run the preview itself, through AFV's own tool.
+        expect(request.prompt).toContain('previewOrg');
+        // The component errors, straight from the failure's `detail` lines.
+        expect(request.context).toContain('1. MyClass (ApexClass) - Unexpected token (42:7)');
+        expect(request.context).not.toContain('/workspace/');
+        // The previewed file, labeled as previewOrg's file_path.
+        expect(request.context).toContain('Previewed file (the file_path for previewOrg): x.cls');
+        // The specifics are NOT in the visible prompt.
+        expect(request.prompt).not.toContain('MyClass');
       });
 
-      activate(createContext());
-      await getPreviewHandler()();
+      it('shows "sending", then "handed off" once the hand-off is delivered', async () => {
+        const callbacks = await startWithFixableFailure();
+        await clickFix(callbacks);
 
-      const [view, , onFixWithVibes] = createdPanels[0].showError.mock.calls[0];
-      // No callback is wired, so a button click has nothing to invoke...
-      expect(onFixWithVibes).toBeUndefined();
-      // ...and the mapped view hides the button even though the failure is fixable.
-      expect(view.showFixWithVibes).toBe(false);
+        const updates = noticesOf();
+        expect(updates[0]).toEqual({ fixState: 'sending', notice: expect.stringContaining('Sending') });
+        expect(updates[1]).toEqual({
+          fixState: 'handedOff',
+          notice: expect.stringContaining('Sent to Agentforce Vibes')
+        });
+      });
+
+      it("goes back to idle with the client's message when the hand-off fails", async () => {
+        handOffMock.mockResolvedValue({
+          delivered: false,
+          reason: 'not-installed',
+          userMessage: 'Agentforce Vibes is not installed.',
+          isContinuation: false,
+          freshRetry: false,
+          attempts: 1
+        });
+        const callbacks = await startWithFixableFailure();
+        await clickFix(callbacks);
+
+        expect(noticesOf()[1]).toEqual({ fixState: 'idle', notice: 'Agentforce Vibes is not installed.' });
+      });
+
+      it('disables the button, as the pre-click check does, when Agentforce Vibes turns out to be too old at click time', async () => {
+        handOffMock.mockResolvedValue({
+          delivered: false,
+          reason: 'too-old',
+          userMessage: 'Agentforce Vibes needs to be updated.',
+          isContinuation: false,
+          freshRetry: false,
+          attempts: 1
+        });
+        const callbacks = await startWithFixableFailure();
+        await clickFix(callbacks);
+
+        expect(noticesOf()[1]).toEqual({ fixState: 'unavailable', notice: 'Agentforce Vibes needs to be updated.' });
+      });
+
+      it('never leaves the button stuck: an unexpected throw goes back to idle with a generic notice', async () => {
+        handOffMock.mockRejectedValue(new Error('client blew up'));
+        const callbacks = await startWithFixableFailure();
+        await clickFix(callbacks);
+
+        expect(noticesOf()[1]).toEqual({ fixState: 'idle', notice: expect.stringContaining('unexpected problem') });
+      });
+
+      it('does not re-run the preview by itself, however the files change afterwards', async () => {
+        const callbacks = await startWithFixableFailure();
+        await clickFix(callbacks);
+        previewMock.mockClear();
+
+        watcherHandlers.change();
+        watcherHandlers.create();
+        watcherHandlers.delete();
+        await flush();
+
+        expect(previewMock).not.toHaveBeenCalled();
+      });
+    });
+
+    describe('after the hand-off', () => {
+      it('the user previewing again replaces the panel; on success it opens the preview and forgets the conversation', async () => {
+        const callbacks = await startWithFixableFailure();
+        await clickFix(callbacks);
+        previewMock.mockClear();
+        previewMock.mockResolvedValue(OK);
+
+        await getPreviewHandler()();
+
+        expect(previewMock).toHaveBeenCalledWith({ filePath: '/workspace/x.cls' });
+        expect(createdPanels[0].dispose).toHaveBeenCalled();
+        expect(vscode.commands.executeCommand).toHaveBeenCalledWith('simpleBrowser.show', OK.frontdoorUrl);
+        expect(resetConversationMock).toHaveBeenCalledTimes(1);
+      });
+
+      it('previewing again and failing fixably shows a fresh error screen and does NOT hand off by itself', async () => {
+        const callbacks = await startWithFixableFailure();
+        await clickFix(callbacks);
+        handOffMock.mockClear();
+
+        await getPreviewHandler()();
+
+        expect(createdPanels).toHaveLength(2);
+        expect(handOffMock).not.toHaveBeenCalled();
+        // The conversation is kept, so the next click continues it.
+        expect(resetConversationMock).not.toHaveBeenCalled();
+
+        // The new screen's button is live.
+        await clickFix(callbacksOf(1));
+        expect(handOffMock).toHaveBeenCalledTimes(1);
+      });
+
+      it("the agent's previewOrg run (a new command invocation) replaces the panel and ends the loop on success", async () => {
+        const callbacks = await startWithFixableFailure();
+        await clickFix(callbacks);
+        previewMock.mockResolvedValue(OK);
+
+        await getPreviewHandler()(undefined, { source: 'agentforce-vibes', trigger: 'agent-tool' });
+
+        expect(createdPanels[0].dispose).toHaveBeenCalled();
+        expect(vscode.commands.executeCommand).toHaveBeenCalledWith('simpleBrowser.show', OK.frontdoorUrl);
+        expect(resetConversationMock).toHaveBeenCalledTimes(1);
+      });
+
+      it("the agent's previewOrg run failing fixably keeps the conversation for the next click", async () => {
+        const callbacks = await startWithFixableFailure();
+        await clickFix(callbacks);
+
+        await getPreviewHandler()(undefined, { source: 'agentforce-vibes', trigger: 'agent-tool' });
+
+        expect(resetConversationMock).not.toHaveBeenCalled();
+        expect(createdPanels).toHaveLength(2);
+        expect(callbacksOf(1).onFix).toBeDefined();
+      });
+    });
+
+    describe('cancelling a hand-off in flight', () => {
+      /** Click Fix with Vibes with a hand-off that stays in flight; return the signal it was given. */
+      const startPendingFix = async (): Promise<{ signal: AbortSignal }> => {
+        handOffMock.mockImplementation(() => new Promise(() => undefined));
+        const callbacks = await startWithFixableFailure();
+        callbacks.onFix!();
+        await flush();
+        return { signal: handOffMock.mock.calls[0][2] as AbortSignal };
+      };
+
+      it('hands the client a live signal', async () => {
+        const { signal } = await startPendingFix();
+        expect(signal).toBeInstanceOf(AbortSignal);
+        expect(signal.aborted).toBe(false);
+      });
+
+      it('cancels it when a new preview starts', async () => {
+        const { signal } = await startPendingFix();
+        await getPreviewHandler()();
+        expect(signal.aborted).toBe(true);
+      });
+
+      it('cancels it when the extension is disposed', async () => {
+        const { signal } = await startPendingFix();
+        subscriptions.forEach(subscription => subscription.dispose?.());
+        expect(signal.aborted).toBe(true);
+      });
+
+      it('cancels it when Try Again starts a new run, so a late result cannot repaint the error screen', async () => {
+        handOffMock.mockImplementation(() => new Promise(() => undefined));
+        // Core never makes a failure both retryable and fixable; this guards the day it does.
+        const callbacks = await startWithFixableFailure(true, { ...FIXABLE, retryable: true });
+        callbacks.onFix!();
+        await flush();
+        const signal = handOffMock.mock.calls[0][2] as AbortSignal;
+        previewMock.mockResolvedValue(OK);
+
+        callbacks.onRetry();
+
+        expect(signal.aborted).toBe(true);
+      });
+
+      it('lets it go through when the user only closes the tab: the result shows in the chat', async () => {
+        const { signal } = await startPendingFix();
+        createdPanels[0].fireUserClose();
+        expect(signal.aborted).toBe(false);
+      });
     });
   });
 
@@ -695,6 +928,7 @@ describe('extension', () => {
         updateStage: jest.fn(),
         showError: jest.fn(),
         showLoading: jest.fn(),
+        updateErrorView: jest.fn(),
         onDidUserClose: jest.fn(),
         fireUserClose: () => undefined
       };

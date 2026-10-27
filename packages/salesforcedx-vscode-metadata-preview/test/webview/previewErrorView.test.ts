@@ -65,6 +65,20 @@ describe('mapErrorView', () => {
     });
   });
 
+  describe('a fixable deploy failure (Fix with Vibes on)', () => {
+    it('offers no retry: running the same deploy again would fail the same way', () => {
+      const view = mapErrorView(failed({ fixable: true }), true);
+      expect(view.showRetry).toBe(false);
+      expect(view.showFixWithVibes).toBe(true);
+    });
+
+    it('does not set the hand-off state: the host fills fixState and notice in later', () => {
+      const view = mapErrorView(failed({ fixable: true }), true);
+      expect(view.fixState).toBeUndefined();
+      expect(view.notice).toBeUndefined();
+    });
+  });
+
   describe('detail passthrough', () => {
     it('joins the per-line detail chain into a newline-delimited string when present', () => {
       expect(mapErrorView(failed({ detail: ['Error: boom', '    at x'] }), false).detail).toBe('Error: boom\n    at x');

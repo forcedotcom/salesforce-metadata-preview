@@ -1,12 +1,22 @@
 import { PreviewResult } from '@salesforce/metadata-preview-core';
 
 /**
- * The view model the error panel renders. This is pure presentation data — a
+ * Where a "Fix with Vibes" hand-off stands, as the button shows it. `unavailable`
+ * is a visible but disabled button (Agentforce Vibes is installed but too old);
+ * the host pairs it with a `notice` saying what to do.
+ */
+export type FixWithVibesState = 'idle' | 'sending' | 'handedOff' | 'unavailable';
+
+/**
+ * The view model the error panel renders. This is pure presentation data: a
  * friendly `title` mapped from the failure `code`, the verbatim server `message`
  * (the engine's `reason`), a `showRetry` flag driven off `retryable`, the
  * optional diagnostic `detail` chain (shown in a collapsible section only when
  * present), and a `showFixWithVibes` flag driven off `fixable` (gates the "Fix
  * with Vibes" agent-remediation button).
+ *
+ * `fixState` and `notice` are filled in by the host after a hand-off starts: the
+ * button's state and a one-line status under the buttons.
  */
 export interface ErrorView {
   title: string;
@@ -14,6 +24,8 @@ export interface ErrorView {
   showRetry: boolean;
   detail?: string;
   showFixWithVibes?: boolean;
+  fixState?: FixWithVibesState;
+  notice?: string;
 }
 
 /**

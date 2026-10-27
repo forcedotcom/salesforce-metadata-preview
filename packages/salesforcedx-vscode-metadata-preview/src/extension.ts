@@ -5,6 +5,7 @@ import {
   PreviewEngine,
   getAllPlugins,
   type PreviewContext,
+  type PreviewFailure,
   type PreviewResult,
   type ITelemetry
 } from '@salesforce/metadata-preview-core';
@@ -13,7 +14,16 @@ import { VSCodeProjectFiles, getPackageDirectories } from './adapters/vscodeProj
 import { VSCodeLogger } from './adapters/vscodeLogger';
 import { VSCodeUIService } from './adapters/vscodeUIService';
 import { PreviewLoadingPanel } from './webview/previewLoadingPanel';
-import { mapErrorView } from './webview/previewErrorView';
+import { mapErrorView, type ErrorView } from './webview/previewErrorView';
+import { buildFixRequest } from './agentforceVibes/fixPrompt';
+import {
+  TOO_OLD_MESSAGE,
+  VibesFixClient,
+  getAfvAvailability,
+  getAfvVersion,
+  type HandOffOutcome
+} from './agentforceVibes/vibesFixClient';
+import { toWorkspacePath } from './agentforceVibes/workspacePath';
 import { CONFIG_SECTION, FIX_WITH_VIBES_SETTING } from './constants/constants';
 import { CoreExtensionService } from './services/coreExtensionService';
 import { VSCodeTelemetryProvider } from './telemetry/vscodeTelemetryProvider';
@@ -196,49 +206,48 @@ const resolveInvocation = (uri: vscode.Uri | undefined, invocation: unknown): { 
   return { source: 'vscode-ui', trigger: uri !== undefined ? 'editor-button' : 'command-palette' };
 };
 
-/** Agentforce Vibes caps the composer payload; truncate host-side to fit. */
-const AFV_COMPOSER_MAX_CHARS = 100000;
+/** What the panel says while a hand-off to Agentforce Vibes is in flight. */
+const NOTICE_SENDING = 'Sending the errors to Agentforce Vibes...';
+
+/** What the panel says once the hand-off is delivered. The agent may run the preview itself; if not, the user does. */
+const NOTICE_HANDED_OFF =
+  'Sent to Agentforce Vibes. Review and approve its changes in the chat, then preview again if the agent has not.';
+const NOTICE_UNEXPECTED = 'Fix with Vibes hit an unexpected problem. Try again.';
 
 /**
- * Hand a deploy error to Agentforce Vibes' chat composer. AFV reveals its
- * sidebar and pre-fills the composer; the user presses Send. The command is
- * only present once AFV is installed AND past its own setup — proving "ready"
- * up front is not possible (`getExtension` only proves installed), so the
- * try/catch is the authoritative readiness check: a missing / not-yet-ready AFV
- * degrades gracefully to an info toast rather than a thrown preview error.
+ * Fit the "Fix with Vibes" button to what is known about Agentforce Vibes before
+ * any click. Not installed: the button is removed, as when the setting is off.
+ * Installed but too old: the button is shown disabled with the update instructions
+ * beneath it. Anything else is left alone; readiness is only found out when the
+ * user clicks.
  */
-async function fixWithVibes(errorText: string): Promise<void> {
-  const truncated =
-    errorText.length > AFV_COMPOSER_MAX_CHARS
-      ? errorText.slice(0, AFV_COMPOSER_MAX_CHARS) + '\n\n[Truncated]'
-      : errorText;
-  // Whether the AFV command resolved (i.e. AFV was installed AND ready). The
-  // try/catch is the authoritative readiness check; we report only this
-  // boolean plus a length count — never the error text itself.
-  let available = true;
-  try {
-    await vscode.commands.executeCommand('agentforce.populateComposer', { text: truncated });
-  } catch (error) {
-    available = false;
-    // A missing / not-yet-ready AFV is the likely cause (the command isn't
-    // registered), but the command could also throw internally with AFV
-    // installed and ready. Log the real error so that case is diagnosable
-    // (rather than swallowed) before showing the most-likely-cause toast.
-    outputChannel?.appendLine(
-      `Fix with Vibes failed to invoke agentforce.populateComposer: ${error instanceof Error ? (error.stack ?? error.message) : String(error)}`
-    );
-    void vscode.window.showInformationMessage(
-      'Agentforce Vibes is not available. Install and set it up to use "Fix with Vibes".'
-    );
+const withAfvAvailability = (view: ErrorView): ErrorView => {
+  if (!view.showFixWithVibes) {
+    return view;
   }
-  telemetry?.sendEvent(
-    TelemetryEvent.FixWithVibesInvoked,
-    { available: String(available) },
-    // Raw error-text length, pre-truncation — the size of the failure payload,
-    // not the (possibly capped) string actually handed to AFV.
-    { errorTextLength: errorText.length }
-  );
-}
+  switch (getAfvAvailability()) {
+    case 'not-installed':
+      return { ...view, showFixWithVibes: false };
+    case 'too-old':
+      return { ...view, fixState: 'unavailable', notice: TOO_OLD_MESSAGE };
+    default:
+      return view;
+  }
+};
+
+/** Telemetry properties for one hand-off. Enums, booleans and a published version only; never text. */
+const handOffProperties = (outcome: HandOffOutcome): Record<string, string> => {
+  const afvVersion = getAfvVersion();
+  return {
+    outcome: outcome.delivered ? 'delivered' : 'failed',
+    ...(outcome.delivered ? {} : { reason: outcome.reason }),
+    ...(!outcome.delivered && outcome.rejectCode ? { rejectCode: outcome.rejectCode } : {}),
+    ...(!outcome.delivered && outcome.deferReason ? { deferReason: outcome.deferReason } : {}),
+    isContinuation: String(outcome.isContinuation),
+    freshRetry: String(outcome.freshRetry),
+    ...(afvVersion ? { afvVersion } : {})
+  };
+};
 
 export function activate(context: vscode.ExtensionContext): void {
   const activationStart = Date.now();
@@ -275,14 +284,36 @@ export function activate(context: vscode.ExtensionContext): void {
   // Kept in sync with `uiService.setPanel` (which the core uses for `reportStage`).
   let currentPanel: PreviewLoadingPanel | undefined;
 
+  // "Fix with Vibes" state. The client owns the one AFV conversation per fix loop
+  // (it outlives a single command invocation, so a later preview that fails again
+  // keeps talking to the same agent thread); it is reset when a preview succeeds.
+  const vibes = new VibesFixClient({ logger: new VSCodeLogger(outputChannel) });
+  // Numbers every preview run as it starts, so a hand-off can tell which runs began after it.
+  let runsStarted = 0;
+  // Set once a hand-off is delivered: which preview it was for, and how many runs
+  // had started by then. The next run of that same preview that starts afterwards
+  // (the user's, or the agent's previewOrg tool) is attributed to it in telemetry.
+  let fixDelivered: { filePath: string | undefined; afterRun: number } | undefined;
+  // Cancels the hand-off in flight, if it has not reached AFV yet.
+  let fixAbort: AbortController | undefined;
+
+  // The user started another preview or the extension is going away: stop the
+  // hand-off before it reaches AFV. Closing the tab does not (see `onDidUserClose`).
+  const cancelFix = (): void => {
+    fixAbort?.abort();
+  };
+
   // Tear down the live panel and clear both owning references. Idempotent and a
-  // no-op when nothing is live — safe to call from the command top, the terminal
+  // no-op when nothing is live; safe to call from the command top, the terminal
   // ok/no-plugin branches, and the defensive `finally`.
   const closePanel = (): void => {
     currentPanel?.dispose();
     currentPanel = undefined;
     uiService.setPanel(undefined);
+    cancelFix();
   };
+  // A hand-off still in flight must not reach AFV after the extension is gone.
+  context.subscriptions.push({ dispose: cancelFix });
 
   // Register the preview command. Engine.preview() handles plugin lookup,
   // org setup (or creation), deploy, permset assignment, and frontdoor URL
@@ -339,13 +370,24 @@ export function activate(context: vscode.ExtensionContext): void {
           // Emit the terminal outcome of a run. Carries only classifiers — never
           // `reason` / `detail` / `frontdoorUrl`. `durationMs` is high-signal
           // because org provisioning can take 15-30 min.
-          const emitCompleted = (result: PreviewResult, isRetry: boolean, startedAt: number): void => {
+          const emitCompleted = (result: PreviewResult, isRetry: boolean, startedAt: number, run: number): void => {
             const properties: Record<string, string> = {
               status: result.status,
               isRetry: String(isRetry),
               source,
               trigger
             };
+            // Present only on the first run of the same preview that started after a
+            // hand-off was delivered (the user's, or the agent's previewOrg tool), so
+            // Fix with Vibes can be measured by what happened next without a new event.
+            // A run of another file, or one already under way when the hand-off landed,
+            // is not its result. Any success also ends the loop.
+            if (fixDelivered && fixDelivered.filePath === filePath && run > fixDelivered.afterRun) {
+              properties.afterFixWithVibes = 'true';
+              fixDelivered = undefined;
+            } else if (result.status === 'ok') {
+              fixDelivered = undefined;
+            }
             if (pluginId) {
               properties.pluginId = pluginId;
             }
@@ -396,6 +438,8 @@ export function activate(context: vscode.ExtensionContext): void {
             if (currentPanel === panel) {
               currentPanel = undefined;
               uiService.setPanel(undefined);
+              // A hand-off the user asked for still goes through: its result shows
+              // in the Agentforce Vibes chat (the closed panel ignores updates).
               retained = true;
               telemetry?.sendEvent(TelemetryEvent.PanelClosedByUser);
             }
@@ -411,6 +455,9 @@ export function activate(context: vscode.ExtensionContext): void {
           const handleResult = async (result: Awaited<ReturnType<typeof engine.preview>>): Promise<void> => {
             if (result.status === 'ok') {
               closePanel();
+              // The preview works again, so the fix loop (if any) is over: the next
+              // failure starts a new agent conversation.
+              vibes.resetConversation();
               await vscode.commands.executeCommand('simpleBrowser.show', result.frontdoorUrl);
               return;
             }
@@ -419,19 +466,63 @@ export function activate(context: vscode.ExtensionContext): void {
               // "Fix with Vibes" is gated by a VS Code setting (default off). When
               // enabled, the button renders only for a fixable deploy failure
               // (mapErrorView keys `showFixWithVibes` off `fixable` AND the flag),
-              // so the wired callback is unreachable for non-deploy failures; when
-              // disabled, the callback is omitted entirely and the button never
+              // so the wired callbacks are unreachable for non-deploy failures; when
+              // disabled, the callbacks are omitted entirely and the button never
               // shows. Read per-failure so a settings toggle applies next preview.
-              const fixEnabled = isFixWithVibesEnabled();
-              panel.showError(
-                mapErrorView(result, fixEnabled),
-                onRetry,
-                fixEnabled ? text => void fixWithVibes(text) : undefined
-              );
+              // The button is then fitted to Agentforce Vibes itself: removed when it
+              // is not installed, disabled when it is too old.
+              const view = withAfvAvailability(mapErrorView(result, isFixWithVibesEnabled()));
+              const fixable = view.showFixWithVibes === true;
+              panel.showError(view, onRetry, fixable ? () => void runFix(result) : undefined);
               return;
             }
             // 'no-plugin' falls through: the engine already toasted; dispose.
             closePanel();
+          };
+
+          // Hand a fixable deploy failure to Agentforce Vibes. Never rejects: every
+          // outcome ends up in the panel notice, so the button can never stay stuck on
+          // "sending". The agent is asked to run the preview itself (previewOrg); if it
+          // cannot, the user previews again once the fixes are in. A panel that has
+          // closed in the meantime ignores the updates.
+          const runFix = async (failure: PreviewFailure): Promise<void> => {
+            const abort = new AbortController();
+            fixAbort = abort;
+            panel.updateErrorView({ fixState: 'sending', notice: NOTICE_SENDING });
+            const startedAt = Date.now();
+            try {
+              const request = buildFixRequest(failure, { toDisplayPath: toWorkspacePath, previewedFile: filePath });
+              const outcome = await vibes.handOff(request, failure.sourceOrgId, abort.signal);
+              // Counts and enums only: never the prompt, the context, or any path.
+              telemetry?.sendEvent(TelemetryEvent.FixWithVibesInvoked, handOffProperties(outcome), {
+                failureCount: request.failureCount,
+                contextLength: request.context.length,
+                attempts: outcome.attempts,
+                durationMs: Date.now() - startedAt
+              });
+              // Recorded even when the panel has closed: the agent is working on it
+              // regardless, and the next run of this preview is still its result.
+              if (outcome.delivered) {
+                fixDelivered = { filePath, afterRun: runsStarted };
+              }
+              if (!outcome.delivered) {
+                // Too old is permanent, so it reads as the disabled button the pre-click
+                // check shows; the other failures are worth trying again.
+                panel.updateErrorView({
+                  fixState: outcome.reason === 'too-old' ? 'unavailable' : 'idle',
+                  notice: outcome.userMessage
+                });
+                return;
+              }
+              panel.updateErrorView({ fixState: 'handedOff', notice: NOTICE_HANDED_OFF });
+            } catch (error) {
+              telemetry?.sendException(TelemetryEvent.PipelineError, error, { phase: 'fix' });
+              panel.updateErrorView({ fixState: 'idle', notice: NOTICE_UNEXPECTED });
+            } finally {
+              if (fixAbort === abort) {
+                fixAbort = undefined;
+              }
+            }
           };
 
           // Re-run the SAME preview end-to-end when the user clicks "Try Again".
@@ -443,6 +534,8 @@ export function activate(context: vscode.ExtensionContext): void {
               return;
             }
             isExecuting = true;
+            // A hand-off still in flight must not repaint the screen this retry replaces.
+            cancelFix();
             telemetry?.sendEvent(TelemetryEvent.RetryInvoked, pluginId ? { pluginId } : undefined);
             // Swap the panel out of the error state and back to the loading
             // stepper BEFORE the (awaited) re-run begins. Otherwise the error
@@ -453,13 +546,14 @@ export function activate(context: vscode.ExtensionContext): void {
             panel.showLoading();
             void (async () => {
               const startedAt = Date.now();
+              const run = ++runsStarted;
               try {
                 const retryResult = await engine.preview({ filePath });
                 // Record completion AFTER the handoff (see the command path): a
                 // rejecting ok-branch handoff must not leave a successful
                 // completion for a preview the user never reached.
                 await handleResult(retryResult);
-                emitCompleted(retryResult, true, startedAt);
+                emitCompleted(retryResult, true, startedAt, run);
               } catch (error) {
                 telemetry?.sendException(TelemetryEvent.PipelineError, error, { phase: 'retry' });
                 // This retry runs in a void-invoked IIFE, so — unlike the command
@@ -483,6 +577,7 @@ export function activate(context: vscode.ExtensionContext): void {
           };
 
           const startedAt = Date.now();
+          const run = ++runsStarted;
           const result = await engine.preview({ filePath });
           // Record the terminal outcome AFTER the browser handoff, not before:
           // the ok-branch's `simpleBrowser.show` can reject, and emitting first
@@ -491,7 +586,7 @@ export function activate(context: vscode.ExtensionContext): void {
           // `handleResult` throws to the catch below (which records the
           // pipelineError) and no `completed` event is emitted for the run.
           await handleResult(result);
-          emitCompleted(result, false, startedAt);
+          emitCompleted(result, false, startedAt, run);
           // Hand the first PreviewResult back to a programmatic caller (e.g. an
           // executeCommand<PreviewResult> consumer) alongside the UI side effects.
           // The returned promise carries the FIRST result only; a later onRetry

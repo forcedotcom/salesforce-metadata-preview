@@ -532,7 +532,7 @@ describe('PreviewLoadingPanel', () => {
       });
     });
 
-    it('invokes onFixWithVibes with the message text on a {type:"fix-with-vibes"} message, but NOT on an unknown message', () => {
+    it('invokes onFixWithVibes with no payload on a {type:"fix-with-vibes"} message, but NOT on an unknown message', () => {
       const panelMock = createPanelMock();
       (vscode.window.createWebviewPanel as jest.Mock).mockReturnValue(panelMock);
 
@@ -543,8 +543,200 @@ describe('PreviewLoadingPanel', () => {
       panelMock.fireMessage({ type: 'bogus', text: 'nope' });
       expect(onFixWithVibes).not.toHaveBeenCalled();
 
-      panelMock.fireMessage({ type: 'fix-with-vibes', text: 'deploy error log' });
-      expect(onFixWithVibes).toHaveBeenCalledWith('deploy error log');
+      // Intent only: any text the webview sends along is ignored, never forwarded.
+      panelMock.fireMessage({ type: 'fix-with-vibes', text: 'attacker supplied' });
+      expect(onFixWithVibes).toHaveBeenCalledTimes(1);
+      expect(onFixWithVibes).toHaveBeenCalledWith();
+    });
+
+    it.each(['sending', 'handedOff', 'unavailable'] as const)(
+      'ignores a {type:"fix-with-vibes"} message while the button is %s, so a double click cannot hand off twice',
+      fixState => {
+        const panelMock = createPanelMock();
+        (vscode.window.createWebviewPanel as jest.Mock).mockReturnValue(panelMock);
+
+        const onFixWithVibes = jest.fn();
+        const panel = PreviewLoadingPanel.create(createContext());
+        panel.showError(view({ showFixWithVibes: true }), jest.fn(), onFixWithVibes);
+        panel.updateErrorView({ fixState });
+
+        panelMock.fireMessage({ type: 'fix-with-vibes' });
+        expect(onFixWithVibes).not.toHaveBeenCalled();
+
+        panel.updateErrorView({ fixState: 'idle' });
+        panelMock.fireMessage({ type: 'fix-with-vibes' });
+        expect(onFixWithVibes).toHaveBeenCalledTimes(1);
+      }
+    );
+
+    describe('updateErrorView', () => {
+      it('merges the patch into the current view and posts it once the webview is ready', () => {
+        const panelMock = createPanelMock();
+        (vscode.window.createWebviewPanel as jest.Mock).mockReturnValue(panelMock);
+
+        const panel = PreviewLoadingPanel.create(createContext());
+        panel.showError(view({ showRetry: true, showFixWithVibes: true, detail: 'd' }), jest.fn(), jest.fn());
+        panelMock.fireReady();
+        (panelMock.webview.postMessage as jest.Mock).mockClear();
+
+        panel.updateErrorView({ fixState: 'handedOff', notice: 'Sent to Agentforce Vibes' });
+
+        expect(panelMock.webview.postMessage).toHaveBeenCalledTimes(1);
+        expect(panelMock.webview.postMessage).toHaveBeenCalledWith({
+          type: 'error',
+          title: 'Server Time-out! Failed to load Preview Org.',
+          message: 'Preview is temporarily unavailable',
+          showRetry: true,
+          detail: 'd',
+          showFixWithVibes: true,
+          fixState: 'handedOff',
+          notice: 'Sent to Agentforce Vibes'
+        });
+      });
+
+      it('does not reload the document: the HTML is left as showError rendered it', () => {
+        const panelMock = createPanelMock();
+        (vscode.window.createWebviewPanel as jest.Mock).mockReturnValue(panelMock);
+
+        const panel = PreviewLoadingPanel.create(createContext());
+        panel.showError(view(), jest.fn());
+        const html = panelMock.webview.html;
+        panelMock.fireReady();
+
+        panel.updateErrorView({ notice: 'x' });
+        expect(panelMock.webview.html).toBe(html);
+      });
+
+      it('posts nothing before the ready handshake, then the handshake carries the merged view', () => {
+        const panelMock = createPanelMock();
+        (vscode.window.createWebviewPanel as jest.Mock).mockReturnValue(panelMock);
+
+        const panel = PreviewLoadingPanel.create(createContext());
+        panel.showError(view(), jest.fn());
+        panel.updateErrorView({ fixState: 'sending', notice: 'Sending' });
+        expect(panelMock.webview.postMessage).not.toHaveBeenCalled();
+
+        panelMock.fireReady();
+        expect(panelMock.webview.postMessage).toHaveBeenCalledWith(
+          expect.objectContaining({ type: 'error', fixState: 'sending', notice: 'Sending' })
+        );
+      });
+
+      it('accumulates successive patches', () => {
+        const panelMock = createPanelMock();
+        (vscode.window.createWebviewPanel as jest.Mock).mockReturnValue(panelMock);
+
+        const panel = PreviewLoadingPanel.create(createContext());
+        panel.showError(view(), jest.fn());
+        panelMock.fireReady();
+        panel.updateErrorView({ fixState: 'sending' });
+        panel.updateErrorView({ notice: 'later' });
+
+        expect(panelMock.webview.postMessage).toHaveBeenLastCalledWith(
+          expect.objectContaining({ fixState: 'sending', notice: 'later' })
+        );
+      });
+
+      it('is a no-op in loading mode, so a late update cannot resurrect an error screen', () => {
+        const panelMock = createPanelMock();
+        (vscode.window.createWebviewPanel as jest.Mock).mockReturnValue(panelMock);
+
+        const panel = PreviewLoadingPanel.create(createContext());
+        panel.updateErrorView({ notice: 'late' });
+        panelMock.fireReady();
+
+        expect(panelMock.webview.postMessage).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'error' }));
+      });
+
+      it('is a no-op after the panel went back to loading', () => {
+        const panelMock = createPanelMock();
+        (vscode.window.createWebviewPanel as jest.Mock).mockReturnValue(panelMock);
+
+        const panel = PreviewLoadingPanel.create(createContext());
+        panel.showError(view(), jest.fn());
+        panelMock.fireReady();
+        panel.showLoading();
+        panelMock.fireReady();
+        (panelMock.webview.postMessage as jest.Mock).mockClear();
+
+        panel.updateErrorView({ notice: 'late' });
+        expect(panelMock.webview.postMessage).not.toHaveBeenCalled();
+      });
+
+      // A Fix with Vibes hand-off can finish after its panel is gone; the host relies on this.
+      it('is a no-op after the user closed the tab', () => {
+        const panelMock = createPanelMock();
+        (vscode.window.createWebviewPanel as jest.Mock).mockReturnValue(panelMock);
+
+        const panel = PreviewLoadingPanel.create(createContext());
+        panel.showError(view(), jest.fn());
+        panelMock.fireReady();
+        panelMock.fireUserClose();
+        (panelMock.webview.postMessage as jest.Mock).mockClear();
+
+        panel.updateErrorView({ fixState: 'handedOff', notice: 'late' });
+        expect(panelMock.webview.postMessage).not.toHaveBeenCalled();
+      });
+
+      it('is a no-op after the host disposed the panel', () => {
+        const panelMock = createPanelMock();
+        (vscode.window.createWebviewPanel as jest.Mock).mockReturnValue(panelMock);
+
+        const panel = PreviewLoadingPanel.create(createContext());
+        panel.showError(view(), jest.fn());
+        panelMock.fireReady();
+        panel.dispose();
+        (panelMock.webview.postMessage as jest.Mock).mockClear();
+
+        panel.updateErrorView({ fixState: 'handedOff', notice: 'late' });
+        expect(panelMock.webview.postMessage).not.toHaveBeenCalled();
+      });
+
+      it('survives a theme re-render: the merged view is re-posted on the re-announced ready', () => {
+        const panelMock = createPanelMock();
+        (vscode.window.createWebviewPanel as jest.Mock).mockReturnValue(panelMock);
+
+        const panel = PreviewLoadingPanel.create(createContext());
+        panel.showError(view(), jest.fn());
+        panelMock.fireReady();
+        panel.updateErrorView({ fixState: 'handedOff', notice: 'Waiting' });
+        (panelMock.webview.postMessage as jest.Mock).mockClear();
+
+        themeHandlers.forEach(h => h());
+        panelMock.fireReady();
+
+        expect(panelMock.webview.postMessage).toHaveBeenCalledWith(
+          expect.objectContaining({ type: 'error', fixState: 'handedOff', notice: 'Waiting' })
+        );
+      });
+    });
+
+    it('renders the status line in the DOM scaffold, empty but never display:none', () => {
+      const panelMock = createPanelMock();
+      (vscode.window.createWebviewPanel as jest.Mock).mockReturnValue(panelMock);
+
+      const panel = PreviewLoadingPanel.create(createContext());
+      panel.showError(view(), jest.fn());
+      const html = panelMock.webview.html as string;
+      // A live region must already be in the accessibility tree for its updates to be announced.
+      expect(html).toContain('<p class="notice" id="error-notice" role="status" aria-live="polite"></p>');
+      expect(html).not.toContain('stop-auto');
+      expect(html).toContain('id="error-fix-vibes-label"');
+    });
+
+    it('describes the Fix with Vibes button by the status line and gives it a visible focus ring', () => {
+      const panelMock = createPanelMock();
+      (vscode.window.createWebviewPanel as jest.Mock).mockReturnValue(panelMock);
+
+      const panel = PreviewLoadingPanel.create(createContext());
+      panel.showError(view(), jest.fn());
+      const html = panelMock.webview.html as string;
+      expect(html).toMatch(/<button class="fix-vibes hidden" id="error-fix-vibes"[^>]*aria-describedby="error-notice"/);
+      expect(html).toContain('.fix-vibes:focus-visible');
+      expect(html).toContain('var(--vscode-focusBorder)');
+      // Disabled through aria-disabled only, so the button keeps focus.
+      expect(html).toContain(".fix-vibes[aria-disabled='true']");
+      expect(html).not.toContain('.fix-vibes:disabled');
     });
 
     it('ignores a {type:"fix-with-vibes"} message while still in loading mode (whitelist guard)', () => {
@@ -554,7 +746,7 @@ describe('PreviewLoadingPanel', () => {
       const panel = PreviewLoadingPanel.create(createContext());
       panel.updateStage(1, 1, 'x');
       // No showError yet — mode is 'loading', so a stray fix-with-vibes is a no-op.
-      expect(() => panelMock.fireMessage({ type: 'fix-with-vibes', text: 'x' })).not.toThrow();
+      expect(() => panelMock.fireMessage({ type: 'fix-with-vibes' })).not.toThrow();
     });
 
     it('invokes the onRetry callback on a {type:"retry"} message but NOT on an unknown message', () => {
