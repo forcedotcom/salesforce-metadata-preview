@@ -72,3 +72,10 @@ export type SeedRecord = Record<string, unknown>;
 
 /** Records generated per seeded object. Fixed; not configurable. */
 export const RECORDS_PER_OBJECT = 6;
+
+/**
+ * Default cap on objects described and seeded in one run. Required parents
+ * pulled in from the org (describe only, required lookups only, never setup
+ * objects) count toward it.
+ */
+export const DEFAULT_MAX_OBJECTS = 200;
