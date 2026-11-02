@@ -582,6 +582,61 @@ describe('PreviewOrchestrator', () => {
       });
     });
 
+    it.each(['seeded', 'partial', 'failed', 'skipped'])(
+      'reports the seedData step outcome %s as the setupStep status; other steps stay success/failed',
+      async seedStatus => {
+        const { telemetry, events } = createRecordingTelemetry();
+        const orchestrator = new PreviewOrchestrator(
+          { storage: createStorage() } as unknown as OrgManager,
+          createProjectFiles(),
+          createUiService(),
+          logger,
+          telemetry
+        );
+        const registry = orchestrator.getStepRegistry();
+        registry.clear();
+
+        const org = createStep(StepName.GetOrCreateOrg);
+        org.executeMock.mockImplementation(async context => {
+          context.connection = {} as Connection;
+          context.record = { orgId: 'x' } as PreviewOrgRecord;
+          return { success: true, data: { status: 'partial' } };
+        });
+        const seed = createStep(StepName.SeedData);
+        seed.executeMock.mockResolvedValue({ success: true, data: { status: seedStatus } });
+        registry.register(org);
+        registry.register(seed);
+
+        await orchestrator.setupPreviewOrg();
+
+        const stepEvents = events.filter(e => e.name === CoreTelemetryEvent.SetupStep);
+        expect(stepEvents[0].properties).toEqual({ step: StepName.GetOrCreateOrg, status: 'success', orgId: 'x' });
+        expect(stepEvents[1].properties).toEqual({ step: StepName.SeedData, status: seedStatus, orgId: 'x' });
+      }
+    );
+
+    it('falls back to success/failed for seedData when it reports no valid status', async () => {
+      const { telemetry, events } = createRecordingTelemetry();
+      const orchestrator = new PreviewOrchestrator(
+        { storage: createStorage() } as unknown as OrgManager,
+        createProjectFiles(),
+        createUiService(),
+        logger,
+        telemetry
+      );
+      const registry = orchestrator.getStepRegistry();
+      registry.clear();
+
+      const seed = createStep(StepName.SeedData);
+      seed.executeMock.mockResolvedValue({ success: true, data: { status: 'bogus' } });
+      registry.register(seed);
+
+      await orchestrator.setupPreviewOrg();
+
+      const stepEvents = events.filter(e => e.name === CoreTelemetryEvent.SetupStep);
+      expect(stepEvents[0].properties).toMatchObject({ step: StepName.SeedData, status: 'success' });
+    });
+
     it('does NOT emit a setupStep event for a SKIPPED step', async () => {
       const { telemetry, events } = createRecordingTelemetry();
       const orchestrator = new PreviewOrchestrator(

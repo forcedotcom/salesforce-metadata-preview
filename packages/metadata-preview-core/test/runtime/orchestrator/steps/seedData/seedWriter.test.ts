@@ -211,4 +211,74 @@ describe('writeSeedRecords', () => {
     // c1: 0.5 < 0.7 so set (then 0 picks the parent); c2: 0.8 >= 0.7 so empty.
     expect(calls[1].records).toEqual([{ Name: 'c1', Alt__c: 'Parent-1' }, { Name: 'c2' }]);
   });
+  it('calls onObjectWritten per object that got rows in, in plan order, and survives a throwing callback', async () => {
+    const Parent = obj('Parent');
+    const Child = obj('Child', [{ field: 'Alt__c', target: 'Parent', required: false }]);
+    const seen: string[] = [];
+    const { results, logger } = await run(
+      [Parent, Child],
+      { Parent: rows('p1'), Child: rows('bad') },
+      {
+        ...options,
+        onObjectWritten: r => {
+          seen.push(r.object);
+          throw new Error('cb failed');
+        }
+      }
+    );
+    expect(seen).toEqual(['Parent']); // Child inserted nothing
+    expect(results).toHaveLength(2);
+    expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('cb failed'));
+  });
+
+  it('stops before the next object when aborted and returns the partial results', async () => {
+    const controller = new AbortController();
+    const objs = [obj('Parent'), obj('Child', [{ field: 'P__c', target: 'Parent', required: true }])];
+    const { calls, results } = await run(
+      objs,
+      { Parent: rows('p1'), Child: rows('c1') },
+      { ...options, signal: controller.signal, onObjectWritten: () => controller.abort() }
+    );
+    expect(results.map(r => r.object)).toEqual(['Parent']);
+    expect(calls.map(c => c.object)).toEqual(['Parent']);
+  });
+
+  it('stops before the next chunk when aborted', async () => {
+    const controller = new AbortController();
+    const many = Array.from({ length: 450 }, (_, i) => `n${i}`);
+    const plan = planSeedOrder([obj('Parent')]);
+    const { connection, calls } = makeConnection();
+    const sobject = connection.sobject.bind(connection);
+    connection.sobject = ((name: string) => {
+      const real = sobject(name);
+      return {
+        create: async (...a: unknown[]) => {
+          controller.abort();
+          return (real.create as (...x: unknown[]) => unknown)(...a);
+        }
+      };
+    }) as unknown as Connection['sobject'];
+    const results = await writeSeedRecords(
+      connection,
+      plan,
+      new Map([['Parent', obj('Parent')]]),
+      new Map([['Parent', rows(...many)]]),
+      { ...options, signal: controller.signal },
+      createStubLogger()
+    );
+    expect(calls).toHaveLength(1);
+    expect(results[0].inserted).toBe(200);
+  });
+
+  it('does nothing when already aborted', async () => {
+    const controller = new AbortController();
+    controller.abort();
+    const { calls, results } = await run(
+      [obj('Parent')],
+      { Parent: rows('p1') },
+      { ...options, signal: controller.signal }
+    );
+    expect(calls).toEqual([]);
+    expect(results).toEqual([]);
+  });
 });

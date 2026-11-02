@@ -35,6 +35,10 @@ export interface WriteOptions {
   userId?: string;
   /** Share of records that get an optional lookup set, 0..1. Default {@link OPTIONAL_LOOKUP_FILL_RATIO}. */
   optionalLookupFillRatio?: number;
+  /** Called right after each object's inserts finish (only when at least one row went in). */
+  onObjectWritten?: (result: SeedWriteResult) => void | Promise<void>;
+  /** Checked before each object and each chunk; on abort the writer stops and returns the partial results. */
+  signal?: AbortSignal;
   /** Injectable for tests. */
   random?: () => number;
 }
@@ -60,6 +64,9 @@ const messageOf = (error: unknown): string => (error instanceof Error ? error.me
  *
  * Returns, per object, the inserted ids and the records with the values sent.
  * Logs one line per object, and its first error as text.
+ *
+ * `options.signal` stops the run between objects and chunks; the partial
+ * results so far are returned (an in-flight insert call is not interrupted).
  */
 export async function writeSeedRecords(
   connection: Connection,
@@ -75,6 +82,7 @@ export async function writeSeedRecords(
   const results: SeedWriteResult[] = [];
 
   for (const name of plan.order) {
+    if (options.signal?.aborted) break;
     const object = objects.get(name);
     const generated = records.get(name) ?? [];
     if (!object || generated.length === 0) continue;
@@ -106,6 +114,7 @@ export async function writeSeedRecords(
     }
 
     for (let start = 0; start < rows.length; start += CHUNK_SIZE) {
+      if (options.signal?.aborted) break;
       const chunk = rows.slice(start, start + CHUNK_SIZE);
       try {
         const res = (await connection.sobject(name).create(chunk, { allOrNone: false })) as unknown;
@@ -124,6 +133,13 @@ export async function writeSeedRecords(
 
     ids.set(name, result.ids);
     results.push(result);
+    if (result.inserted > 0) {
+      try {
+        await options.onObjectWritten?.(result);
+      } catch (error) {
+        logger.warn(`Seed callback for ${name} failed: ${messageOf(error)}`);
+      }
+    }
     logger.info(`Seeded ${name}: ${result.inserted} inserted, ${result.failed} failed`);
     if (result.firstError) logger.warn(`Seed ${name} first error: ${result.firstError}`);
   }

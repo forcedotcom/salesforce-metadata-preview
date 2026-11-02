@@ -120,3 +120,29 @@ export async function writeSeedPlanFile(
     return false;
   }
 }
+
+/**
+ * Find the project root: the closest folder at or above the first source path
+ * that holds `sfdx-project.json`. Read-only, through `projectFiles.statPath`.
+ * Undefined when there is none (or the host has no `statPath`), in which case
+ * no plan files are written.
+ */
+export async function findProjectRoot(
+  projectFiles: IProjectFiles,
+  fsPaths: readonly string[]
+): Promise<string | undefined> {
+  const start = fsPaths[0];
+  if (!start || !projectFiles.statPath) return undefined;
+  let dir = path.resolve(start);
+  for (;;) {
+    try {
+      const stat = await projectFiles.statPath(path.join(dir, 'sfdx-project.json'));
+      if (stat?.isFile) return dir;
+    } catch {
+      // not here, keep climbing
+    }
+    const parent = path.dirname(dir);
+    if (parent === dir) return undefined;
+    dir = parent;
+  }
+}

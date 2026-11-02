@@ -188,6 +188,22 @@ describe('extension', () => {
     expect(vscode.commands.executeCommand).toHaveBeenCalledWith('setContext', 'sf.metadata.previewSupported', false);
   });
 
+  it('ignores watcher events under seed-plan/ but marks dirty for other files', () => {
+    const channel = { appendLine: jest.fn(), show: jest.fn(), dispose: jest.fn() };
+    const watcher = { onDidChange: jest.fn(), onDidCreate: jest.fn(), onDidDelete: jest.fn(), dispose: jest.fn() };
+    (vscode.window.createOutputChannel as jest.Mock).mockReturnValue(channel);
+    (vscode.workspace.createFileSystemWatcher as jest.Mock).mockReturnValue(watcher);
+    (vscode.workspace as any).workspaceFolders = [{ uri: { fsPath: '/workspace' } }];
+
+    activate(createContext());
+    markDirtyMock.mockClear();
+    const onChange = watcher.onDidChange.mock.calls[0][0];
+    onChange({ fsPath: '/workspace/seed-plan/Account.json' });
+    expect(markDirtyMock).not.toHaveBeenCalled();
+    onChange({ fsPath: '/workspace/force-app/main/default/classes/A.cls' });
+    expect(markDirtyMock).toHaveBeenCalledTimes(1);
+  });
+
   it('registers a workspace file watcher when a workspace folder is open', () => {
     const channel = { appendLine: jest.fn(), show: jest.fn(), dispose: jest.fn() };
     const watcher = { onDidChange: jest.fn(), onDidCreate: jest.fn(), onDidDelete: jest.fn(), dispose: jest.fn() };

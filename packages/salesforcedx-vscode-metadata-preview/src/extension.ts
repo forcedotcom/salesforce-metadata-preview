@@ -61,6 +61,9 @@ const isFixWithVibesEnabled = (): boolean =>
  * used to scope preview-org reuse to `(sourceOrgId, projectId)`. `undefined`
  * when no folder is open.
  */
+/** True for a file under a `seed-plan/` folder; the previewer writes these itself, so they must not mark the org dirty. */
+const isSeedPlanPath = (fsPath?: string): boolean => fsPath?.split(/[\\/]/).includes('seed-plan') === true;
+
 const computeProjectId = (): string | undefined => {
   const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
   return workspaceRoot ? createHash('sha256').update(workspaceRoot).digest('hex') : undefined;
@@ -689,13 +692,16 @@ export function activate(context: vscode.ExtensionContext): void {
       const glob = dir === '.' ? '**/*' : `${dir}/**/*`;
       const pattern = new vscode.RelativePattern(folder, glob);
       const watcher = vscode.workspace.createFileSystemWatcher(pattern);
-      watcher.onDidChange(() => {
+      watcher.onDidChange(uri => {
+        if (isSeedPlanPath(uri?.fsPath)) return;
         void engine.markDirty();
       });
-      watcher.onDidCreate(() => {
+      watcher.onDidCreate(uri => {
+        if (isSeedPlanPath(uri?.fsPath)) return;
         void engine.markDirty();
       });
-      watcher.onDidDelete(() => {
+      watcher.onDidDelete(uri => {
+        if (isSeedPlanPath(uri?.fsPath)) return;
         void (async () => {
           try {
             // A delete tears down the reusable preview org(s); record it only

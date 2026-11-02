@@ -14,6 +14,7 @@ import { GetOrCreateOrgStep } from './steps/getOrCreateOrg';
 import { DeployMetadataStep } from './steps/deployMetadata';
 import { AssignPermissionsStep } from './steps/assignPermissions';
 import { SeedDataStep } from './steps/seedData';
+import { isSeedStatus } from './steps/seedData/seedTypes';
 import { StagePlanner } from './stagePlanner';
 import { messageOf } from '../utils/utils';
 
@@ -230,6 +231,10 @@ export class PreviewOrchestrator {
         status: result.success ? 'success' : 'failed',
         ...orgIds
       };
+      // Seed data never fails the step, so report its real outcome instead.
+      if (step.name === StepName.SeedData && isSeedStatus(result.data?.status)) {
+        stepProperties.status = result.data.status;
+      }
       // Create-vs-reuse: the org step reports whether an existing warm org was
       // reused (near-instant) or a fresh one was created (the slow provisioning
       // path). A boolean string only — never an org id, url, or username.

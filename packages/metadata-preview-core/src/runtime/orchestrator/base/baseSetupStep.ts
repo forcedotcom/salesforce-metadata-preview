@@ -134,6 +134,7 @@ export abstract class BaseSetupStep implements SetupStepStrategy {
         this.doExecute(context),
         new Promise<SetupStepResult>((_, reject) => {
           timer = setTimeout(() => {
+            this.onTimeout(context);
             reject(new Error(`Timed out after ${formatTimeout(timeout)}`));
           }, timeout);
           timer.unref();
@@ -142,6 +143,11 @@ export abstract class BaseSetupStep implements SetupStepStrategy {
     } finally {
       if (timer) clearTimeout(timer);
     }
+  }
+
+  /** Hook called when the step timeout fires, so a step can stop its work. Default: nothing. */
+  protected onTimeout(_context: SetupContext): void {
+    // Default: do nothing
   }
 
   /**
