@@ -99,7 +99,12 @@ describe('PreviewOrchestrator', () => {
       .getStepRegistry()
       .getSteps()
       .map(step => step.name);
-    expect(names).toEqual([StepName.GetOrCreateOrg, StepName.DeployMetadata, StepName.AssignPermissions]);
+    expect(names).toEqual([
+      StepName.GetOrCreateOrg,
+      StepName.DeployMetadata,
+      StepName.AssignPermissions,
+      StepName.SeedData
+    ]);
   });
 
   it('executes registered steps in order and returns handle from context', async () => {

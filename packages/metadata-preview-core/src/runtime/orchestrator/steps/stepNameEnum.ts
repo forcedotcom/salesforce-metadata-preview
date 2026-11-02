@@ -8,5 +8,6 @@
 export enum StepName {
   GetOrCreateOrg = 'getOrCreateOrg',
   DeployMetadata = 'deployMetadata',
-  AssignPermissions = 'assignPermissions'
+  AssignPermissions = 'assignPermissions',
+  SeedData = 'seedData'
 }

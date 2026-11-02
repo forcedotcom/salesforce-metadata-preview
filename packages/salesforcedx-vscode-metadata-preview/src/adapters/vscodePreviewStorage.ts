@@ -53,6 +53,7 @@ export class VSCodePreviewStorage implements IPreviewStorage {
     if (record.isPermsetAssignmentDone !== undefined) {
       config.set('isPermsetAssignmentDone', record.isPermsetAssignmentDone);
     }
+    if (record.isSeedDone !== undefined) config.set('isSeedDone', record.isSeedDone);
     await config.write();
   }
 
@@ -88,7 +89,8 @@ export class VSCodePreviewStorage implements IPreviewStorage {
       createdAt: config.get('createdAt'),
       expiresAt: config.get('expiresAt'),
       isDeploymentDone: config.get('isDeploymentDone'),
-      isPermsetAssignmentDone: config.get('isPermsetAssignmentDone')
+      isPermsetAssignmentDone: config.get('isPermsetAssignmentDone'),
+      isSeedDone: config.get('isSeedDone')
     };
   }
 }

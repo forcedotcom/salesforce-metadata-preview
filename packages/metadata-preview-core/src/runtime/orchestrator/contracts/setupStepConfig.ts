@@ -56,6 +56,19 @@ export interface AssignPermissionsConfig extends BaseStepConfig {
   excludedPermsets?: string[];
 }
 
+/** Configuration for the seed-data step. */
+export interface SeedDataConfig extends BaseStepConfig {
+  /**
+   * Cap on objects described and seeded. Default 200. Required parents of a
+   * seeded object are pulled in and count toward the cap. That pull is the only
+   * org fetch for objects the project does not reference, and it is minimal:
+   * describe only, required lookups only (never optional ones), never setup
+   * objects (User, Group, ...), and parents of parents only while they stay
+   * required.
+   */
+  maxObjects?: number;
+}
+
 /** Configuration for the get-or-create-org step. */
 export interface GetOrCreateOrgConfig extends BaseStepConfig {}
 
@@ -66,5 +79,6 @@ export interface StepConfigMap {
   deployMetadata?: DeployMetadataConfig;
   assignPermissions?: AssignPermissionsConfig;
   getOrCreateOrg?: GetOrCreateOrgConfig;
+  seedData?: SeedDataConfig;
   [stepName: string]: BaseStepConfig | undefined;
 }

@@ -13,6 +13,7 @@ import { StepName } from './steps/stepNameEnum';
 import { GetOrCreateOrgStep } from './steps/getOrCreateOrg';
 import { DeployMetadataStep } from './steps/deployMetadata';
 import { AssignPermissionsStep } from './steps/assignPermissions';
+import { SeedDataStep } from './steps/seedData';
 import { StagePlanner } from './stagePlanner';
 
 /**
@@ -133,6 +134,7 @@ export class PreviewOrchestrator {
     this.stepRegistry.register(new GetOrCreateOrgStep(this.orgManager));
     this.stepRegistry.register(new DeployMetadataStep());
     this.stepRegistry.register(new AssignPermissionsStep());
+    this.stepRegistry.register(new SeedDataStep());
   }
 
   getStepRegistry(): SetupStepRegistry {
