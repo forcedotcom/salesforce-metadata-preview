@@ -1,5 +1,6 @@
 import { Faker, base, en } from '@faker-js/faker';
 import { ILogger } from '../../../../sdk/logger';
+import { sanitizeRecords } from './seedSanitizer';
 import { SeedField, SeedObject, SeedRecord } from './seedTypes';
 
 /** Reference "now" for seeded runs, so a seed gives the same dates whenever it runs. */
@@ -11,6 +12,8 @@ const MAX_FRACTION_DIGITS = 6;
 const DAY_MS = 24 * 60 * 60 * 1000;
 /** Integer digits a JS number holds exactly; more and distinct values collapse. */
 const SAFE_INTEGER_DIGITS = 15;
+/** Tries per record before giving up on one that keeps colliding on a unique field. */
+const MAX_ATTEMPTS = 5;
 /** Text fields this short or shorter get a short code, not a phrase. */
 const SHORT_TEXT_LENGTH = 5;
 
@@ -660,7 +663,9 @@ export interface GenerateOptions {
 /**
  * Sample records per object with faker, in-process: nothing to install, works
  * in any JS host. Scalar fields only; lookups are wired by the writer, which
- * sees every parent (generated now, or already in the org).
+ * sees every parent (generated now, or already in the org). Each record goes
+ * through the sanitizer; one that fails it (e.g. collides on a unique field)
+ * is retried a few times, then dropped, so an object can get fewer than asked.
  */
 export function generateSeedRecords(
   objects: SeedObject[],
@@ -670,12 +675,22 @@ export function generateSeedRecords(
 ): Map<string, SeedRecord[]> {
   const faker = createFaker(options.seed, options.locale);
   const records = new Map<string, SeedRecord[]>();
+
   for (const object of objects) {
     const count = counts.get(object.name) ?? 0;
-    records.set(
-      object.name,
-      Array.from({ length: count }, () => fakeRecord(faker, object))
-    );
+    const seenKeys = new Set<string>();
+    const out: SeedRecord[] = [];
+    for (let i = 0; i < count; i++) {
+      for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
+        const [clean] = sanitizeRecords(object, [fakeRecord(faker, object)], seenKeys);
+        if (clean) {
+          out.push(clean);
+          break;
+        }
+      }
+    }
+    if (out.length < count) logger.debug(`${object.name}: generated ${out.length}/${count}`);
+    records.set(object.name, out);
   }
   logger.info(`Generated sample data for ${records.size} object(s) (locale ${resolveFakerLocale(options.locale)})`);
   return records;

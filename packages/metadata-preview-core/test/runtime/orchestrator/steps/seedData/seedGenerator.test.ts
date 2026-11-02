@@ -197,6 +197,26 @@ describe('fakeValue', () => {
   });
 });
 
+describe('generateSeedRecords sanitizing', () => {
+  it('gives fewer records when a unique field keeps colliding', () => {
+    const tiny = obj('Tiny__c', [
+      field({ name: 'Name', kind: 'string', required: true }),
+      field({ name: 'Code__c', kind: 'picklist', required: true, unique: true, picklistValues: ['X', 'Y'] })
+    ]);
+    const records = generateSeedRecords([tiny], new Map([['Tiny__c', 5]]), createStubLogger(), { seed: 3 }).get(
+      'Tiny__c'
+    )!;
+    expect(records.length).toBeLessThanOrEqual(2);
+    expect(new Set(records.map(r => r.Code__c)).size).toBe(records.length);
+  });
+
+  it('trims text to the field length', () => {
+    const o = obj('T__c', [field({ name: 'Name', kind: 'string', required: true, length: 5 })]);
+    const records = generateSeedRecords([o], new Map([['T__c', 5]]), createStubLogger(), { seed: 4 }).get('T__c')!;
+    for (const r of records) expect(String(r.Name).length).toBeLessThanOrEqual(5);
+  });
+});
+
 describe('fakeValue branches', () => {
   const faker = createFaker(11);
   const persona = createPersona(faker);
@@ -609,8 +629,29 @@ describe('fakeValue branches', () => {
   });
 });
 
+describe('generateSeedRecords retries and logging', () => {
+  it('logs how many records an object got when some are dropped', () => {
+    const logger = createStubLogger();
+    const tiny = obj('Tiny__c', [
+      field({ name: 'Name', kind: 'string', required: true }),
+      field({ name: 'Code__c', kind: 'picklist', required: true, unique: true, picklistValues: ['X'] })
+    ]);
+    const records = generateSeedRecords([tiny], new Map([['Tiny__c', 4]]), logger, { seed: 9 }).get('Tiny__c')!;
+    expect(records).toHaveLength(1);
+    expect(logger.debug).toHaveBeenCalledWith('Tiny__c: generated 1/4');
+    expect(logger.info).toHaveBeenCalledWith(expect.stringContaining('locale en_US'));
+  });
 
-describe('createFaker', () => {
+  it('retries a record that fails sanitizing before giving up on it', () => {
+    const o = obj('R__c', [
+      field({ name: 'Name', kind: 'string', required: true }),
+      field({ name: 'Code__c', kind: 'picklist', required: true, unique: true, picklistValues: ['X', 'Y', 'Z'] })
+    ]);
+    const records = generateSeedRecords([o], new Map([['R__c', 3]]), createStubLogger(), { seed: 21 }).get('R__c')!;
+    expect(new Set(records.map(r => r.Code__c)).size).toBe(records.length);
+    expect(records.length).toBeGreaterThan(0);
+  });
+
   it('createFaker without a seed still returns a working faker', () => {
     expect(createFaker().person.firstName().length).toBeGreaterThan(0);
   });
