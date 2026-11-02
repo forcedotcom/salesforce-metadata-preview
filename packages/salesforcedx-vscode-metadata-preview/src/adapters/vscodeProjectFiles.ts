@@ -1,3 +1,4 @@
+import { randomBytes } from 'crypto';
 import * as path from 'path';
 import * as fs from 'fs';
 import * as vscode from 'vscode';
@@ -370,6 +371,19 @@ export class VSCodeProjectFiles implements IProjectFiles {
       otherLevel = fromObjects ? [...otherLevel, ...nextOthers] : nextOthers;
     }
     return out;
+  }
+
+  /** Atomic write (temp file + rename) that creates missing parent folders. */
+  async writeFile(filePath: string, content: string): Promise<void> {
+    const dir = path.dirname(filePath);
+    await fs.promises.mkdir(dir, { recursive: true });
+    const temp = path.join(dir, `.${path.basename(filePath)}.${randomBytes(6).toString('hex')}.tmp`);
+    try {
+      await fs.promises.writeFile(temp, content, { encoding: 'utf-8', flag: 'wx', mode: 0o644 });
+      await fs.promises.rename(temp, filePath);
+    } finally {
+      await fs.promises.rm(temp, { force: true });
+    }
   }
 
   /**

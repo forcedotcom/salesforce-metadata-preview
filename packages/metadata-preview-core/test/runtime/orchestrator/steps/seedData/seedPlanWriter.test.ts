@@ -1,0 +1,172 @@
+import * as fs from 'node:fs';
+import { tmpdir } from 'node:os';
+import * as path from 'node:path';
+import {
+  SEED_PLAN_TAG,
+  isValidObjectApiName,
+  writeSeedPlanFile
+} from '../../../../../src/runtime/orchestrator/steps/seedData/seedPlanWriter';
+import { IProjectFiles } from '../../../../../src/sdk/projectFiles';
+import { createNodeProjectFiles } from '../../../../helpers/nodeProjectFiles';
+import { createStubLogger } from '../../../../helpers/loggerTestUtils';
+
+const records = [
+  { id: '001A', values: { Name: 'Acme', Industry: 'Tech' } },
+  { id: '001B', values: { Name: 'Globex' } }
+];
+
+describe('writeSeedPlanFile', () => {
+  let root: string;
+  let outside: string;
+  const logger = createStubLogger();
+  const planDir = () => path.join(fs.realpathSync(root), 'seed-plan');
+  const read = (name: string) => JSON.parse(fs.readFileSync(path.join(planDir(), name), 'utf8'));
+  const projectFiles: IProjectFiles = createNodeProjectFiles();
+  const write = (object: string) => writeSeedPlanFile(projectFiles, root, '00Dxx', object, records, logger);
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    root = fs.mkdtempSync(path.join(tmpdir(), 'seed-plan-root-'));
+    outside = fs.mkdtempSync(path.join(tmpdir(), 'seed-plan-outside-'));
+  });
+  afterEach(() => {
+    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(outside, { recursive: true, force: true });
+  });
+
+  it('skips (no write) when the host lacks statPath or realPath', async () => {
+    for (const missing of ['statPath', 'realPath'] as const) {
+      const pf = createNodeProjectFiles({ [missing]: undefined });
+      expect(await writeSeedPlanFile(pf, root, '00Dxx', 'Account', records, logger)).toBe(false);
+    }
+    expect(fs.existsSync(path.join(root, 'seed-plan'))).toBe(false);
+  });
+
+  it('writes a tagged file with the org, object and inserted records', async () => {
+    expect(await write('Account')).toBe(true);
+    expect(read('Account.json')).toEqual({
+      [SEED_PLAN_TAG]: true,
+      orgId: '00Dxx',
+      object: 'Account',
+      records: [
+        { id: '001A', Name: 'Acme', Industry: 'Tech' },
+        { id: '001B', Name: 'Globex' }
+      ]
+    });
+    expect(fs.readdirSync(planDir())).toEqual(['Account.json']); // no temp files left
+  });
+
+  it('accepts custom and namespaced object names', async () => {
+    expect(await write('Car__c')).toBe(true);
+    expect(await write('ns__Car__c')).toBe(true);
+    expect(fs.readdirSync(planDir()).sort()).toEqual(['Car__c.json', 'ns__Car__c.json']);
+  });
+
+  it('overwrites a file it generated earlier', async () => {
+    write('Account');
+    expect(
+      await writeSeedPlanFile(projectFiles, root, '00Dyy', 'Account', [{ id: '001Z', values: { Name: 'New' } }], logger)
+    ).toBe(true);
+    expect(read('Account.json')).toMatchObject({ orgId: '00Dyy', records: [{ id: '001Z', Name: 'New' }] });
+  });
+
+  it.each([
+    '../x',
+    'a/b',
+    'a\\b',
+    '/etc/passwd',
+    '..',
+    '.',
+    '',
+    'Acc ount',
+    'Account.json',
+    'Acc\u0000',
+    '1Account',
+    'a__'
+  ])('rejects the object name %p and writes nothing', async name => {
+    expect(isValidObjectApiName(name)).toBe(false);
+    expect(await write(name)).toBe(false);
+    expect(fs.existsSync(path.join(root, 'seed-plan'))).toBe(false);
+    expect(fs.readdirSync(path.dirname(root)).includes('x')).toBe(false);
+  });
+
+  it('rejects an absolute path as an object name', async () => {
+    expect(await write(path.join(outside, 'evil'))).toBe(false);
+    expect(fs.readdirSync(outside)).toEqual([]);
+  });
+
+  it('refuses when seed-plan is a symlink to another folder', async () => {
+    fs.symlinkSync(outside, path.join(root, 'seed-plan'));
+    expect(await write('Account')).toBe(false);
+    expect(fs.readdirSync(outside)).toEqual([]);
+    expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('not a plain folder'));
+  });
+
+  it('refuses when seed-plan is a regular file', async () => {
+    fs.writeFileSync(path.join(root, 'seed-plan'), 'x');
+    expect(await write('Account')).toBe(false);
+    expect(fs.readFileSync(path.join(root, 'seed-plan'), 'utf8')).toBe('x');
+  });
+
+  it('refuses when the target file is a symlink, even to a tagged file', async () => {
+    fs.mkdirSync(path.join(root, 'seed-plan'));
+    const victim = path.join(outside, 'victim.json');
+    fs.writeFileSync(victim, JSON.stringify({ [SEED_PLAN_TAG]: true }));
+    fs.symlinkSync(victim, path.join(root, 'seed-plan', 'Account.json'));
+    expect(await write('Account')).toBe(false);
+    expect(JSON.parse(fs.readFileSync(victim, 'utf8'))).toEqual({ [SEED_PLAN_TAG]: true });
+  });
+
+  it('never overwrites an untagged or unparseable existing file', async () => {
+    fs.mkdirSync(path.join(root, 'seed-plan'));
+    const untagged = path.join(root, 'seed-plan', 'Account.json');
+    fs.writeFileSync(untagged, JSON.stringify({ mine: true }));
+    expect(await write('Account')).toBe(false);
+    expect(JSON.parse(fs.readFileSync(untagged, 'utf8'))).toEqual({ mine: true });
+
+    const falseTag = path.join(root, 'seed-plan', 'Lead.json');
+    fs.writeFileSync(falseTag, JSON.stringify({ [SEED_PLAN_TAG]: false }));
+    expect(await write('Lead')).toBe(false);
+
+    const garbage = path.join(root, 'seed-plan', 'Case.json');
+    fs.writeFileSync(garbage, 'not json');
+    expect(await write('Case')).toBe(false);
+    expect(fs.readFileSync(garbage, 'utf8')).toBe('not json');
+    expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('not generated by the previewer'));
+  });
+
+  it('refuses when the target is a directory', async () => {
+    fs.mkdirSync(path.join(root, 'seed-plan', 'Account.json'), { recursive: true });
+    expect(await write('Account')).toBe(false);
+  });
+
+  it('refuses when the project root does not exist, without creating it', async () => {
+    const missing = path.join(root, 'nope');
+    expect(await writeSeedPlanFile(projectFiles, missing, '00D', 'Account', records, logger)).toBe(false);
+    expect(fs.existsSync(missing)).toBe(false);
+  });
+
+  it('does not throw on a write failure and leaves no temp file', async () => {
+    fs.mkdirSync(path.join(root, 'seed-plan'));
+    fs.chmodSync(path.join(root, 'seed-plan'), 0o500);
+    try {
+      await expect(write('Account')).resolves.toBe(false);
+    } finally {
+      fs.chmodSync(path.join(root, 'seed-plan'), 0o700);
+    }
+    expect(fs.readdirSync(path.join(root, 'seed-plan'))).toEqual([]);
+  });
+
+  it('writes nothing when the host has no writeFile', async () => {
+    const { writeFile: _w, ...readOnly } = projectFiles;
+    expect(await writeSeedPlanFile(readOnly, root, '00Dxx', 'Account', records, logger)).toBe(false);
+    expect(fs.existsSync(path.join(root, 'seed-plan'))).toBe(false);
+  });
+
+  it('does not overwrite an existing file when the host cannot read', async () => {
+    write('Account');
+    await write('Account');
+    const { readFile: _r, ...noRead } = projectFiles;
+    expect(await writeSeedPlanFile(noRead, root, '00Dyy', 'Account', records, logger)).toBe(false);
+  });
+});

@@ -9,7 +9,17 @@ jest.mock('fs', () => ({
   readdirSync: jest.fn(),
   readFileSync: jest.fn(),
   realpathSync: jest.fn(),
-  promises: { readFile: jest.fn(), realpath: jest.fn(), readdir: jest.fn(), stat: jest.fn(), lstat: jest.fn() }
+  promises: {
+    readFile: jest.fn(),
+    writeFile: jest.fn(),
+    mkdir: jest.fn(),
+    rename: jest.fn(),
+    rm: jest.fn(),
+    realpath: jest.fn(),
+    readdir: jest.fn(),
+    stat: jest.fn(),
+    lstat: jest.fn()
+  }
 }));
 
 // Workspace root for every fixture. path.resolve makes it absolute on BOTH OSes ('/workspace'
@@ -954,6 +964,57 @@ describe('VSCodeProjectFiles', () => {
       const result = await new VSCodeProjectFiles().listFiles([root]);
       expect(result).toEqual([path.join(root, 'a.cls')]);
       expect(result.every(p => path.isAbsolute(p))).toBe(true);
+    });
+  });
+
+  describe('writeFile', () => {
+    it('creates the folder, writes a temp file, then renames it into place', async () => {
+      const target = path.join(WORKSPACE, 'seed-plan', 'Account.json');
+      await new VSCodeProjectFiles().writeFile(target, '{}');
+      expect(fs.promises.mkdir).toHaveBeenCalledWith(path.dirname(target), { recursive: true });
+      const temp = (fs.promises.writeFile as jest.Mock).mock.calls[0][0] as string;
+      expect(path.dirname(temp)).toBe(path.dirname(target));
+      expect(temp).toMatch(/\.tmp$/);
+      expect(fs.promises.rename).toHaveBeenCalledWith(temp, target);
+    });
+
+    it('propagates a write failure and cleans up the temp file', async () => {
+      (fs.promises.writeFile as jest.Mock).mockRejectedValueOnce(new Error('EACCES'));
+      await expect(new VSCodeProjectFiles().writeFile(path.join(WORKSPACE, 'x.json'), '{}')).rejects.toThrow('EACCES');
+      expect(fs.promises.rm).toHaveBeenCalled();
+    });
+  });
+
+  describe('statPath', () => {
+    const stats = (o: { file?: boolean; dir?: boolean; link?: boolean }) => ({
+      isFile: () => !!o.file,
+      isDirectory: () => !!o.dir,
+      isSymbolicLink: () => !!o.link,
+      size: 7
+    });
+
+    it('maps lstat results without following symlinks', async () => {
+      (fs.promises.lstat as jest.Mock).mockResolvedValueOnce(stats({ link: true }));
+      expect(await new VSCodeProjectFiles().statPath('/x')).toEqual({
+        isFile: false,
+        isDirectory: false,
+        isSymbolicLink: true,
+        size: 7
+      });
+    });
+
+    it('returns undefined for ENOENT and rethrows other errors', async () => {
+      (fs.promises.lstat as jest.Mock).mockRejectedValueOnce(Object.assign(new Error('x'), { code: 'ENOENT' }));
+      expect(await new VSCodeProjectFiles().statPath('/x')).toBeUndefined();
+      (fs.promises.lstat as jest.Mock).mockRejectedValueOnce(Object.assign(new Error('x'), { code: 'EACCES' }));
+      await expect(new VSCodeProjectFiles().statPath('/x')).rejects.toThrow('x');
+    });
+  });
+
+  describe('realPath', () => {
+    it('resolves through fs.promises.realpath', async () => {
+      (fs.promises.realpath as jest.Mock).mockResolvedValueOnce('/real');
+      expect(await new VSCodeProjectFiles().realPath('/x')).toBe('/real');
     });
   });
 });
