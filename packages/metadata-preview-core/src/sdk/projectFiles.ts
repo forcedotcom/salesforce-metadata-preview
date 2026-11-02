@@ -5,6 +5,15 @@
  * hosts streaming metadata from a blob store) can implement it without faking
  * a full filesystem.
  */
+/** Result of {@link IProjectFiles.statPath}. Describes the entry itself (symlinks are not followed). */
+export interface ProjectFileStat {
+  isFile: boolean;
+  isDirectory: boolean;
+  isSymbolicLink: boolean;
+  /** Size in bytes. */
+  size: number;
+}
+
 export interface IProjectFiles {
   /**
    * Source paths for `ComponentSet.fromSource()`. Always an `{ fsPaths: string[] }`
@@ -29,4 +38,22 @@ export interface IProjectFiles {
    * missing/unreadable file (consistent with `getSourcePaths`).
    */
   readFile?(path: string): Promise<string>;
+  /**
+   * Write one project text file (UTF-8), creating missing parent folders. Hosts
+   * should make the write atomic (temp file + rename). Used for the seed-plan
+   * files. Optional: when absent, the SDK skips the write. Rejects on failure.
+   */
+  writeFile?(path: string, content: string): Promise<void>;
+  /**
+   * Stat one path WITHOUT following a final symlink (lstat semantics). Resolves
+   * `undefined` when the path does not exist; rejects on any other failure.
+   * Optional: used by the seed-plan guards. When absent, the SDK skips writing
+   * seed-plan files.
+   */
+  statPath?(path: string): Promise<ProjectFileStat | undefined>;
+  /**
+   * Resolve a path to its canonical real path (symlinks resolved). Rejects when
+   * it cannot be resolved. Optional, same use and fallback as `statPath`.
+   */
+  realPath?(path: string): Promise<string>;
 }
