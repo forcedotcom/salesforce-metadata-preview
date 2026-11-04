@@ -148,12 +148,13 @@ describe('writeSeedPlanFile', () => {
 
   it('does not throw on a write failure and leaves no temp file', async () => {
     fs.mkdirSync(path.join(root, 'seed-plan'));
-    fs.chmodSync(path.join(root, 'seed-plan'), 0o500);
-    try {
-      await expect(write('Account')).resolves.toBe(false);
-    } finally {
-      fs.chmodSync(path.join(root, 'seed-plan'), 0o700);
-    }
+    const failing = createNodeProjectFiles({
+      writeFile: async () => {
+        throw new Error('EACCES: permission denied');
+      }
+    });
+    await expect(writeSeedPlanFile(failing, root, '00Dxx', 'Account', records, logger)).resolves.toBe(false);
+    expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('Could not write seed plan file'));
     expect(fs.readdirSync(path.join(root, 'seed-plan'))).toEqual([]);
   });
 
