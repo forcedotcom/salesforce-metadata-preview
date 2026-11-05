@@ -24,7 +24,6 @@ const plan = (extra: Partial<StoredSeedPlan> = {}): StoredSeedPlan => ({
   object: 'A__c',
   orgId: 'ORG1',
   fingerprint: 'fp',
-  schemaSource: 'org',
   records: recs(6),
   ...extra
 });

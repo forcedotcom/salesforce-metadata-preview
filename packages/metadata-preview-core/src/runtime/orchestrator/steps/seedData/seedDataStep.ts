@@ -6,11 +6,13 @@ import { messageOf, scrubSecrets } from '../../../utils/utils';
 import { computeSeedFingerprint } from './seedFingerprint';
 import { createFaker, generateSeedRecords, regeneratePicklists } from './seedGenerator';
 import { planSeedOrder } from './seedPlanner';
-import { writeSeedPlanFile } from './seedPlanWriter';
+import { StoredSeedPlan, readSeedPlanFile, writeSeedPlanFile } from './seedPlanWriter';
+import { buildWriteInputs, decideReseed, finalPlanRecords, isFullySeeded } from './seedReseed';
 import { buildSeedObjects } from './seedSchema';
-import { DEFAULT_MAX_OBJECTS, RECORDS_PER_OBJECT } from './seedTypes';
+import { findSharedFailure } from './seedSharedFailure';
+import { DEFAULT_MAX_OBJECTS, RECORDS_PER_OBJECT, SkippedObject } from './seedTypes';
 import { scanProjectUsage } from './seedUsage';
-import { writeSeedRecords } from './seedWriter';
+import { SeedWriteResult, writeSeedRecords } from './seedWriter';
 
 type SeedSettings = Required<Omit<SeedDataConfig, keyof BaseStepConfig>>;
 
@@ -52,7 +54,10 @@ const defaultLocaleProvider: SeedLocaleProvider = () => 'en_US';
  *   -> .seed-plan/<Object>.json per inserted object
  *
  * Runs last, so the project's permission sets are already assigned. Best-effort:
- * it never fails the preview.
+ * it never fails the preview. Whether to seed is decided per object from the
+ * stored `.seed-plan` files (re-seed cases 1 to 4b, see `seedReseed.ts`); the
+ * run is reported `skipped` only when every object is already fully seeded in
+ * this org. Nothing is ever deleted from the org.
  *
  * Cancellation: the base class passes a per-attempt `signal` to `doExecute`
  * and aborts it when the step times out (5 minutes). The timeout alone only
@@ -117,6 +122,25 @@ export class SeedDataStep extends BaseSetupStep {
       );
     }
 
+    let projectRoot: string | undefined;
+    try {
+      projectRoot = await context.projectFiles.getProjectRoot?.();
+    } catch {
+      projectRoot = undefined;
+    }
+    if (!projectRoot) log.warn('The host gave no project root; not writing seed plan files');
+    if (abort.aborted) return this.stopped(log, 0, 0);
+
+    // Stored plans, read once per object (read-only, same guards as the writer).
+    const storedPlans = new Map<string, StoredSeedPlan | undefined>();
+    const readPlan = async (name: string): Promise<StoredSeedPlan | undefined> => {
+      if (!projectRoot) return undefined;
+      if (!storedPlans.has(name))
+        storedPlans.set(name, await readSeedPlanFile(context.projectFiles, projectRoot, name, log));
+      return storedPlans.get(name);
+    };
+
+    const skipped: SkippedObject[] = [];
     // Counts describe calls so a run where every describe failed is reported as failed, not skipped.
     let describes = 0;
     let describeFailures = 0;
@@ -135,7 +159,9 @@ export class SeedDataStep extends BaseSetupStep {
           : Reflect.get(target, key, receiver)
     });
     const skippedTypes: string[] = [];
-    const objects = await buildSeedObjects(counting, usage, config.maxObjects, log, abort, skippedTypes);
+    const objects = await buildSeedObjects(counting, usage, config.maxObjects, log, abort, skippedTypes, {
+      onDescribeUnavailable: name => skipped.push({ object: name, reason: 'describe-unavailable' })
+    });
     skips.push(...skippedTypes.map(name => `${name}: every record type was dropped`));
     for (const name of skippedTypes) log.info(`Not seeding ${name}: every record type was dropped`);
     if (abort.aborted) return this.stopped(log, 0, 0);
@@ -144,11 +170,7 @@ export class SeedDataStep extends BaseSetupStep {
       return this.createBestEffortResult(
         allFailed ? 'failed' : 'skipped',
         allFailed ? 'Every describe failed' : 'No seedable objects',
-        {
-          inserted: 0,
-          succeeded: 0,
-          failed: 0
-        }
+        { inserted: 0, succeeded: 0, failed: 0, ...countsOf([], skipped) }
       );
     }
 
@@ -157,28 +179,52 @@ export class SeedDataStep extends BaseSetupStep {
       log.warn(
         `Not seeding ${plan.dropped.length} object(s) with a required lookup cycle or unseedable parent: ${plan.dropped.join(', ')}`
       );
-    // Only planned objects get records; dropped ones are counted once, below.
-    const counts = new Map(plan.order.map(name => [name, RECORDS_PER_OBJECT]));
-    log.info(`Seeding ${plan.order.length} object(s), ${RECORDS_PER_OBJECT} record(s) each: ${plan.order.join(', ')}`);
-
-    let projectRoot: string | undefined;
-    try {
-      projectRoot = await context.projectFiles.getProjectRoot?.();
-    } catch {
-      projectRoot = undefined;
-    }
-    if (!projectRoot) log.warn('The host gave no project root; not writing seed plan files');
-    if (abort.aborted) return this.stopped(log, 0, 0);
 
     const locale = await this.localeProvider(context);
     if (abort.aborted) return this.stopped(log, 0, 0);
+    const byName = new Map(objects.map(o => [o.name, o]));
+    // Only planned objects are seeded; dropped ones are counted once, below.
+    const seedable = objects.filter(o => plan.order.includes(o.name));
+    const fingerprints = new Map(
+      seedable.map(o => [
+        o.name,
+        computeSeedFingerprint(o, { locale, validationRules: usage.validationRules.get(o.name) })
+      ])
+    );
+    const plans = new Map<string, StoredSeedPlan | undefined>();
+    for (const o of seedable) plans.set(o.name, await readPlan(o.name));
+    if (abort.aborted) return this.stopped(log, 0, 0);
+    const decisions = decideReseed({ objects: seedable, plans, fingerprints, orgId: record.orgId });
+    const decisionOf = new Map(decisions.map(d => [d.object, d]));
+
+    if (isFullySeeded(decisions) && plan.dropped.length === 0) {
+      log.info('Skipping data seeding - every object is already seeded in this org');
+      return this.createBestEffortResult(
+        'skipped',
+        'Already seeded',
+        { inserted: 0, succeeded: 0, failed: 0, ...countsOf([], skipped) },
+        caveatsOf(skips)
+      );
+    }
+    log.info(
+      `Seeding ${plan.order.length} object(s), up to ${RECORDS_PER_OBJECT} record(s) each: ${plan.order
+        .map(n => `${n} (case ${decisionOf.get(n)?.case})`)
+        .join(', ')}`
+    );
+
+    // Rows to generate per object: only what each decision needs.
+    const counts = new Map(
+      plan.order
+        .filter(n => (decisionOf.get(n)?.generateCount ?? 0) > 0)
+        .map(n => [n, decisionOf.get(n)!.generateCount])
+    );
     const retryFaker = createFaker(undefined, locale);
     let shortfall = 0;
     const seenKeysByObject = new Map<string, Set<string>>();
-    const byName = new Map(objects.map(o => [o.name, o]));
+    const skipMap = new Map<string, string>();
     const results = await context.uiService.withProgress('Adding sample data...', async () => {
       const generated = generateSeedRecords(
-        objects.filter(o => counts.has(o.name)),
+        seedable.filter(o => counts.has(o.name)),
         counts,
         log,
         {
@@ -189,30 +235,51 @@ export class SeedDataStep extends BaseSetupStep {
           }
         }
       );
+      const inputs = buildWriteInputs(decisions, byName, generated);
       return writeSeedRecords(
         connection,
         plan,
         byName,
-        generated,
+        inputs.rows,
         {
           userId: record.userId,
           signal: abort,
+          knownIds: inputs.knownIds,
+          updateIds: inputs.updateIds,
+          skip: skipMap,
           regenerate: (object, row, fields) =>
             regeneratePicklists(retryFaker, object, row, fields, seenKeysByObject.get(object.name)),
+          onObjectFailed: (failedResult, pending) => {
+            const shared = findSharedFailure({
+              object: failedResult.object,
+              failures: failedResult.failures,
+              pending,
+              components: usage.components,
+              flowLabels: usage.flowLabels
+            });
+            if (!shared) return;
+            for (const s of shared.skipped) {
+              if (skipMap.has(s.object)) continue;
+              skipMap.set(s.object, s.reason);
+              skipped.push(s);
+            }
+            log.warn(
+              `Skipping ${shared.skipped.map(s => s.object).join(', ')}: ${shared.components.map(c => `${c.kind} ${c.name}`).join(', ')} failed on ${failedResult.object}`
+            );
+          },
           onObjectWritten: async written => {
             const seeded = byName.get(written.object);
-            if (projectRoot && seeded)
+            const decision = decisionOf.get(written.object);
+            const records = decision && finalPlanRecords(decision, written);
+            if (projectRoot && seeded && records)
               await writeSeedPlanFile(
                 context.projectFiles,
                 projectRoot,
                 {
                   orgId: record.orgId,
                   object: written.object,
-                  fingerprint: computeSeedFingerprint(seeded, {
-                    locale,
-                    validationRules: usage.validationRules.get(written.object)
-                  }),
-                  records: written.records,
+                  fingerprint: fingerprints.get(written.object)!,
+                  records,
                   deferredReferences: plan.deferred.filter(d => d.object === written.object)
                 },
                 log
@@ -224,21 +291,27 @@ export class SeedDataStep extends BaseSetupStep {
     });
 
     const inserted = results.reduce((n, r) => n + r.inserted, 0);
+    const updated = results.reduce((n, r) => n + r.updated, 0);
     // Records lost to sanitizing, plus whole objects dropped for a required lookup cycle.
     const failed = results.reduce((n, r) => n + r.failed, 0) + shortfall + plan.dropped.length * RECORDS_PER_OBJECT;
     const linked = results.reduce((n, r) => n + (r.linked ?? 0), 0);
     const linkFailed = results.reduce((n, r) => n + (r.linkFailed ?? 0), 0);
+    const objectCounts = countsOf(results, skipped);
+    if (skipped.length > 0)
+      log.info(`Skipped ${skipped.length} object(s): ${skipped.map(s => `${s.object} (${s.reason})`).join('; ')}`);
     if (linked > 0 || linkFailed > 0)
       log.info(`Deferred lookups: ${linked} row update(s) succeeded, ${linkFailed} failed`);
-    if (abort.aborted) return this.stopped(log, inserted, failed);
+    if (abort.aborted) return this.stopped(log, inserted + updated, failed);
     const linkNote = linked > 0 || linkFailed > 0 ? `, ${linked} link update(s) applied, ${linkFailed} failed` : '';
     return this.createBestEffortResult(
-      statusOf(inserted, failed),
-      `Seeded ${inserted} record(s), ${failed} failed${linkNote}`,
+      statusOf(inserted + updated, failed),
+      `Seeded ${inserted + updated} record(s), ${failed} failed${linkNote}`,
       {
         inserted,
-        succeeded: inserted,
+        updated,
+        succeeded: inserted + updated,
         failed,
+        ...objectCounts,
         ...(linkNote && { linked, linkFailed })
       },
       caveatsOf(skips)
@@ -266,6 +339,14 @@ export class SeedDataStep extends BaseSetupStep {
 /** One caveat per object that was left out on purpose; none when nothing was. */
 const caveatsOf = (skips: string[]): string[] | undefined =>
   skips.length > 0 ? skips.map(skip => `Not seeding ${skip}`) : undefined;
+
+/** Object counts for the step result: objects written clean, objects with failed rows, objects left out. */
+const countsOf = (results: readonly SeedWriteResult[], skipped: readonly SkippedObject[]) => ({
+  seeded: results.filter(r => r.inserted + r.updated > 0 && r.failed === 0).length,
+  failedObjects: results.filter(r => r.failed > 0).length,
+  skipped: skipped.length,
+  skippedObjects: skipped
+});
 
 /** Zero inserted and zero failed (objects planned, nothing written) counts as skipped. */
 const statusOf = (inserted: number, failed: number): BestEffortOutcome => {

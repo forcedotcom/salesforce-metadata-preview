@@ -931,9 +931,9 @@ describe('scanProjectUsage components', () => {
         `<?xml version="1.0"?><ApexClass ${NS}><apiVersion>62.0</apiVersion><status>Active</status></ApexClass>`
       );
       const usage = await scanProjectUsage([join(root, 'force-app')], createNodeProjectFiles());
-      expect(usage.components.get('cartrigger')).toEqual(new Set(['Car__c']));
-      expect(usage.components.get('upd')).toEqual(new Set(['Lead']));
-      expect(usage.components.get('svc')).toEqual(new Set(['Account']));
+      expect(usage.components.get('cartrigger')).toEqual(new Set(['car__c']));
+      expect(usage.components.get('upd')).toEqual(new Set(['lead']));
+      expect(usage.components.get('svc')).toEqual(new Set(['account']));
       expect(usage.flowLabels.get('upd lead flow')).toEqual(new Set(['upd']));
       expect(usage.flowLabels.get('upd process')).toEqual(new Set(['upd']));
     } finally {

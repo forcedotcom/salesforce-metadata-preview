@@ -4,6 +4,8 @@ import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import { Connection } from '@salesforce/core';
 import { SetupContext } from '../../../../../src/runtime/orchestrator/contracts/setupContext';
+import { computeSeedFingerprint } from '../../../../../src/runtime/orchestrator/steps/seedData/seedFingerprint';
+import { SEED_PLAN_TAG } from '../../../../../src/runtime/orchestrator/steps/seedData/seedPlanWriter';
 import {
   generateSeedRecords,
   regeneratePicklists
@@ -113,6 +115,10 @@ describe('SeedDataStep', () => {
     fs.mkdirSync(path.join(root, 'force-app'));
     query = jest.fn();
     mockScan.mockResolvedValue(usage());
+    mockGenerate.mockImplementation(
+      (objs, counts) =>
+        new Map(objs.map(o => [o.name, Array.from({ length: counts.get(o.name) ?? 0 }, (_, i) => ({ Name: `g${i}` }))]))
+    );
     mockBuild.mockResolvedValue([seedObject('Car__c')]);
     mockWrite.mockImplementation(async (_c, _p, _o, _r, options: WriteOptions) => {
       const r = written('Car__c', 'a01xx0000000001AAA');
@@ -166,6 +172,7 @@ describe('SeedDataStep', () => {
         200,
         expect.anything(),
         expect.anything(),
+        expect.anything(),
         expect.anything()
       );
       await new SeedDataStep().execute(
@@ -175,6 +182,7 @@ describe('SeedDataStep', () => {
         expect.anything(),
         expect.anything(),
         7,
+        expect.anything(),
         expect.anything(),
         expect.anything(),
         expect.anything()
@@ -651,5 +659,375 @@ describe('SeedDataStep', () => {
     const logged = JSON.stringify((context.logger.warn as jest.Mock).mock.calls);
     expect(logged).toContain('REDACTED');
     expect(logged).not.toContain('abc123secret');
+  });
+
+  describe('re-seed cases', () => {
+    const fpOf = (name: string) => computeSeedFingerprint(seedObject(name), { locale: 'en_US' });
+    // Plan ids must be valid 15 character ids and org ids valid, or the reader drops them.
+    const oldId = (i: number) => `001xx000000old${i}`;
+    const newId = (name: string, i: number) =>
+      `001new${name.replace(/_/g, '').slice(0, 5).padEnd(5, 'x')}${String(i).padStart(4, '0')}`;
+    const OLD_ORG = '00Dxx0000000002AAA';
+    const planFile = (name: string) => path.join(root, '.seed-plan', `${name.toLowerCase()}.json`);
+    const storePlan = (name: string, extra: Record<string, unknown> = {}, n = 6) => {
+      fs.mkdirSync(path.join(root, '.seed-plan'), { recursive: true });
+      fs.writeFileSync(
+        planFile(name),
+        JSON.stringify({
+          [SEED_PLAN_TAG]: true,
+          version: 1,
+          object: name,
+          orgId: '00Dxx0000000001AAA',
+          fingerprint: fpOf(name),
+          records: Array.from({ length: n }, (_, i) => ({
+            id: oldId(i),
+            values: { Name: `saved${i}`, Parent__c: 'OLDP' }
+          })),
+          ...extra
+        })
+      );
+    };
+    const readPlan = (name: string) => JSON.parse(fs.readFileSync(planFile(name), 'utf8'));
+    const result = (object: string, ids: string[]): SeedWriteResult => ({
+      object,
+      inserted: ids.length,
+      updated: 0,
+      failed: 0,
+      ids,
+      records: ids.map(id => ({ id, values: { Name: id } })),
+      failures: []
+    });
+    const echoWrite = () =>
+      mockWrite.mockImplementation(async (_c, plan, _o, rows, options: WriteOptions) => {
+        const out: SeedWriteResult[] = [];
+        for (const name of plan.order) {
+          const n = rows.get(name)?.length ?? 0;
+          if (n === 0) continue;
+          const r = result(
+            name,
+            Array.from({ length: n }, (_, i) => newId(name, i))
+          );
+          await options.onObjectWritten?.(r);
+          out.push(r);
+        }
+        return out;
+      });
+    const run = () => new SeedDataStep().execute(createContext());
+    const rowsFor = (name: string) => mockWrite.mock.calls[0][3].get(name);
+
+    beforeEach(() => echoWrite());
+
+    it('case 1: same org and fingerprint with 6 rows skips the whole run and leaves the plan alone', async () => {
+      storePlan('Car__c');
+      const before = fs.readFileSync(planFile('Car__c'), 'utf8');
+      const result = await run();
+      expect(mockWrite).not.toHaveBeenCalled();
+      expect(result.success).toBe(true);
+      expect(result.data).toMatchObject({ outcome: 'skipped', inserted: 0, seeded: 0, failedObjects: 0, skipped: 0 });
+      expect(fs.readFileSync(planFile('Car__c'), 'utf8')).toBe(before);
+    });
+
+    it('case 1 top-up: inserts only the missing rows and keeps the stored ids as lookup targets', async () => {
+      storePlan('Car__c', {}, 4);
+      await run();
+      expect(rowsFor('Car__c')).toHaveLength(2);
+      expect(mockWrite.mock.calls[0][4].knownIds?.get('Car__c')).toEqual([0, 1, 2, 3].map(oldId));
+      expect(readPlan('Car__c').records.map((r: { id: string }) => r.id)).toEqual([
+        ...[0, 1, 2, 3].map(oldId),
+        newId('Car__c', 0),
+        newId('Car__c', 1)
+      ]);
+    });
+
+    it('case 2: other org, same fingerprint inserts the saved values and writes new ids and orgId', async () => {
+      storePlan('Car__c', { orgId: OLD_ORG });
+      await run();
+      expect(rowsFor('Car__c')).toEqual(
+        Array.from({ length: 6 }, (_, i) => ({ Name: `saved${i}`, Parent__c: 'OLDP' }))
+      );
+      const stored = readPlan('Car__c');
+      expect(stored.orgId).toBe('00Dxx0000000001AAA');
+      expect(stored.records[0].id).toBe(newId('Car__c', 0));
+    });
+
+    it('case 3: no plan generates and inserts a full set and writes the plan', async () => {
+      await run();
+      expect(rowsFor('Car__c')).toHaveLength(6);
+      expect(readPlan('Car__c')).toMatchObject({ fingerprint: fpOf('Car__c') });
+    });
+
+    it('case 3: a plan without a fingerprint is regenerated', async () => {
+      storePlan('Car__c', { fingerprint: undefined });
+      await run();
+      expect(rowsFor('Car__c')).toHaveLength(6);
+      expect(mockWrite.mock.calls[0][4].updateIds?.size).toBe(0);
+    });
+
+    it('case 4: same org, new fingerprint regenerates and updates the stored ids', async () => {
+      storePlan('Car__c', { fingerprint: 'stale' }, 4);
+      await run();
+      expect(rowsFor('Car__c')).toHaveLength(6);
+      expect(mockWrite.mock.calls[0][4].updateIds?.get('Car__c')).toEqual([0, 1, 2, 3].map(oldId));
+    });
+
+    it('case 4b: other org and new fingerprint inserts everything, no updates', async () => {
+      storePlan('Car__c', { fingerprint: 'stale', orgId: OLD_ORG });
+      await run();
+      expect(rowsFor('Car__c')).toHaveLength(6);
+      expect(mockWrite.mock.calls[0][4].updateIds?.size).toBe(0);
+    });
+
+    it('case 5: a plan without orgId is treated as another org', async () => {
+      storePlan('Car__c', { orgId: undefined });
+      await run();
+      expect(rowsFor('Car__c')).toEqual(
+        Array.from({ length: 6 }, (_, i) => ({ Name: `saved${i}`, Parent__c: 'OLDP' }))
+      );
+    });
+
+    it('combo: a full object is skipped while a new one seeds; plans stay per object', async () => {
+      mockBuild.mockResolvedValue([seedObject('Car__c'), seedObject('Boat__c')]);
+      storePlan('Car__c');
+      const before = fs.readFileSync(planFile('Car__c'), 'utf8');
+      const out = await run();
+      expect(rowsFor('Car__c')).toBeUndefined();
+      expect(rowsFor('Boat__c')).toHaveLength(6);
+      expect(fs.readFileSync(planFile('Car__c'), 'utf8')).toBe(before);
+      expect(readPlan('Boat__c').records).toHaveLength(6);
+      expect(out.data).toMatchObject({ outcome: 'succeeded', seeded: 1 });
+    });
+
+    it('a parent fingerprint change does not touch its child', async () => {
+      mockBuild.mockResolvedValue([seedObject('Car__c'), seedObject('Boat__c')]);
+      storePlan('Car__c', { fingerprint: 'stale' });
+      storePlan('Boat__c');
+      await run();
+      expect(rowsFor('Car__c')).toHaveLength(6);
+      expect(rowsFor('Boat__c')).toBeUndefined();
+    });
+
+    it('never writes a plan for an object with zero successes and leaves a failed object plan alone', async () => {
+      storePlan('Car__c', { fingerprint: 'stale' });
+      const before = fs.readFileSync(planFile('Car__c'), 'utf8');
+      mockWrite.mockResolvedValue([
+        { object: 'Car__c', inserted: 0, updated: 0, failed: 6, ids: [], records: [], failures: [] }
+      ]);
+      const out = await run();
+      expect(out.success).toBe(true);
+      expect(out.data).toMatchObject({ outcome: 'failed', failedObjects: 1, seeded: 0 });
+      expect(fs.readFileSync(planFile('Car__c'), 'utf8')).toBe(before);
+    });
+
+    it('describe-unavailable: counts the skipped object and leaves its plan alone', async () => {
+      storePlan('Car__c');
+      mockBuild.mockImplementation(async (_c, _u, _m, _l, _s, _t, options) => {
+        options?.onDescribeUnavailable?.('Car__c');
+        return [seedObject('Boat__c')];
+      });
+      const before = fs.readFileSync(planFile('Car__c'), 'utf8');
+      const out = await run();
+      expect(out.data).toMatchObject({
+        skipped: 1,
+        skippedObjects: [{ object: 'Car__c', reason: 'describe-unavailable' }]
+      });
+      expect(fs.readFileSync(planFile('Car__c'), 'utf8')).toBe(before);
+    });
+
+    it('shared failure: skips later objects that run the same failing trigger and reports them', async () => {
+      mockBuild.mockResolvedValue([seedObject('Car__c'), seedObject('Boat__c')]);
+      mockScan.mockResolvedValue({
+        ...usage(['Car__c', 'Boat__c']),
+        components: new Map([['cartrigger', new Set(['Car__c', 'Boat__c'])]])
+      });
+      let skip: ReadonlyMap<string, string> | undefined;
+      mockWrite.mockImplementation(async (_c, _p, _o, _r, options: WriteOptions) => {
+        skip = options.skip;
+        const failed: SeedWriteResult = {
+          object: 'Car__c',
+          inserted: 0,
+          updated: 0,
+          failed: 6,
+          ids: [],
+          records: [],
+          failures: [
+            {
+              index: 0,
+              op: 'insert',
+              code: 'CANNOT_INSERT_UPDATE_ACTIVATE_ENTITY',
+              message: 'Apex trigger CarTrigger caused an unexpected exception'
+            }
+          ]
+        };
+        options.onObjectFailed?.(failed, ['Boat__c']);
+        return [failed];
+      });
+      const out = await run();
+      expect(skip?.get('Boat__c')).toBe('shared-failure with trigger CarTrigger');
+      expect(out.success).toBe(true);
+      expect(out.data).toMatchObject({
+        outcome: 'failed',
+        failed: 6,
+        failedObjects: 1,
+        skipped: 1,
+        skippedObjects: [{ object: 'Boat__c', reason: 'shared-failure with trigger CarTrigger' }]
+      });
+    });
+
+    it('shared failure with an unknown component skips nothing', async () => {
+      mockWrite.mockImplementation(async (_c, _p, _o, _r, options: WriteOptions) => {
+        const failed: SeedWriteResult = {
+          object: 'Car__c',
+          inserted: 0,
+          updated: 0,
+          failed: 1,
+          ids: [],
+          records: [],
+          failures: [{ index: 0, op: 'insert', message: 'Apex trigger Mystery caused an unexpected exception' }]
+        };
+        options.onObjectFailed?.(failed, ['Boat__c']);
+        return [failed];
+      });
+      const out = await run();
+      expect(out.data).toMatchObject({ skipped: 0 });
+    });
+
+    it('reports seeded, failedObjects and skipped object counts', async () => {
+      mockBuild.mockResolvedValue([seedObject('Car__c'), seedObject('Boat__c')]);
+      mockWrite.mockResolvedValue([
+        result('Car__c', ['a']),
+        { object: 'Boat__c', inserted: 1, updated: 0, failed: 2, ids: ['b'], records: [], failures: [] }
+      ]);
+      const out = await run();
+      expect(out.data).toMatchObject({ outcome: 'partial', seeded: 1, failedObjects: 1, skipped: 0 });
+    });
+
+    it('reports every skipped object, with no cap', async () => {
+      mockBuild.mockImplementation(async (_c, _u, _m, _l, _s, _t, options) => {
+        for (let i = 0; i < 25; i++) options?.onDescribeUnavailable?.(`Skip${i}__c`);
+        return [seedObject('Car__c')];
+      });
+      const out = await run();
+      const data = out.data as { skipped: number; skippedObjects: unknown[] };
+      expect(data.skipped).toBe(25);
+      expect(data.skippedObjects).toHaveLength(25);
+    });
+
+    describe('per-object org check', () => {
+      const names = ['A__c', 'B__c', 'C__c', 'D__c'];
+      const rowsOf = (name: string) => mockWrite.mock.calls[0][3].get(name);
+
+      it('mixed plans: each object is decided on its own plan orgId', async () => {
+        mockBuild.mockResolvedValue(names.map(seedObject));
+        storePlan('A__c'); // live org, same fingerprint: case 1
+        storePlan('B__c', { orgId: OLD_ORG, fingerprint: 'stale' }); // old org, other fingerprint: 4b
+        storePlan('C__c', { orgId: undefined }); // no orgId: case 5 (another org)
+        // D__c: no plan: case 3
+        const beforeA = fs.readFileSync(planFile('A__c'), 'utf8');
+        const out = await run();
+        expect(mockWrite).toHaveBeenCalledTimes(1);
+        expect(rowsOf('A__c')).toBeUndefined();
+        expect(rowsOf('B__c')).toEqual(Array.from({ length: 6 }, (_, i) => ({ Name: `g${i}` })));
+        expect(rowsOf('C__c')).toEqual(Array.from({ length: 6 }, (_, i) => ({ Name: `saved${i}`, Parent__c: 'OLDP' })));
+        expect(rowsOf('D__c')).toEqual(Array.from({ length: 6 }, (_, i) => ({ Name: `g${i}` })));
+        const opts = mockWrite.mock.calls[0][4];
+        expect(opts.knownIds?.get('A__c')).toHaveLength(6);
+        expect(opts.updateIds?.size).toBe(0);
+        expect(fs.readFileSync(planFile('A__c'), 'utf8')).toBe(beforeA);
+        for (const n of ['B__c', 'C__c', 'D__c']) {
+          expect(readPlan(n).orgId).toBe('00Dxx0000000001AAA');
+          expect(readPlan(n).records[0].id).toBe(newId(n, 0));
+        }
+        expect(readPlan('B__c').fingerprint).toBe(fpOf('B__c'));
+        expect(out.data).toMatchObject({ outcome: 'succeeded', seeded: 3, skipped: 0 });
+      });
+
+      it('the whole run is skipped only when every object is case 1 with 6 rows', async () => {
+        mockBuild.mockResolvedValue([seedObject('A__c'), seedObject('B__c')]);
+        storePlan('A__c');
+        storePlan('B__c');
+        expect((await run()).data).toMatchObject({ outcome: 'skipped' });
+        expect(mockWrite).not.toHaveBeenCalled();
+        storePlan('B__c', {}, 5);
+        await run();
+        expect(mockWrite).toHaveBeenCalledTimes(1);
+        expect(rowsOf('A__c')).toBeUndefined();
+        expect(rowsOf('B__c')).toHaveLength(1);
+      });
+
+      it('one old-org plan stops the whole-run skip even when the others are current', async () => {
+        mockBuild.mockResolvedValue([seedObject('A__c'), seedObject('B__c')]);
+        storePlan('A__c');
+        storePlan('B__c', { orgId: OLD_ORG });
+        await run();
+        expect(mockWrite).toHaveBeenCalledTimes(1);
+        expect(rowsOf('A__c')).toBeUndefined();
+        expect(rowsOf('B__c')).toHaveLength(6);
+      });
+
+      it('objects skipped in an earlier run are evaluated again, and counted only if skipped again', async () => {
+        storePlan('Car__c', { orgId: OLD_ORG });
+        mockBuild.mockImplementation(async (_c, _u, _m, _l, _s, _t, options) => {
+          options?.onDescribeUnavailable?.('Car__c');
+          return [seedObject('Boat__c')];
+        });
+        const step = new SeedDataStep();
+        const first = await step.execute(createContext());
+        expect(first.data).toMatchObject({ skipped: 1 });
+        expect(readPlan('Car__c').orgId).toBe(OLD_ORG);
+
+        // Next run: describe works. Car__c is decided from its plan (old org: not current).
+        mockWrite.mockClear();
+        mockBuild.mockResolvedValue([seedObject('Car__c'), seedObject('Boat__c')]);
+        const second = await step.execute(createContext());
+        expect(second.data).toMatchObject({ skipped: 0, skippedObjects: [] });
+        expect(rowsOf('Car__c')).toHaveLength(6);
+        expect(readPlan('Car__c').orgId).toBe('00Dxx0000000001AAA');
+
+        // Third run: skipped again, counted again.
+        mockWrite.mockClear();
+        mockBuild.mockImplementation(async (_c, _u, _m, _l, _s, _t, options) => {
+          options?.onDescribeUnavailable?.('Car__c');
+          return [seedObject('Boat__c')];
+        });
+        const third = await step.execute(createContext());
+        expect(third.data).toMatchObject({ skipped: 1, skippedObjects: [{ object: 'Car__c' }] });
+      });
+
+      it('shared-failure skips are not remembered for the next run', async () => {
+        mockBuild.mockResolvedValue([seedObject('Car__c'), seedObject('Boat__c')]);
+        mockScan.mockResolvedValue({
+          ...usage(['Car__c', 'Boat__c']),
+          components: new Map([['cartrigger', new Set(['Car__c', 'Boat__c'])]])
+        });
+        mockWrite.mockImplementationOnce(async (_c, _p, _o, _r, options: WriteOptions) => {
+          const failed: SeedWriteResult = {
+            object: 'Car__c',
+            inserted: 0,
+            updated: 0,
+            failed: 6,
+            ids: [],
+            records: [],
+            failures: [
+              {
+                index: 0,
+                op: 'insert',
+                code: 'CANNOT_INSERT_UPDATE_ACTIVATE_ENTITY',
+                message: 'Apex trigger CarTrigger caused an unexpected exception'
+              }
+            ]
+          };
+          options.onObjectFailed?.(failed, ['Boat__c']);
+          return [failed];
+        });
+        const step = new SeedDataStep();
+        expect((await step.execute(createContext())).data).toMatchObject({ skipped: 1 });
+        mockWrite.mockClear();
+        echoWrite();
+        const next = await step.execute(createContext());
+        expect(next.data).toMatchObject({ skipped: 0, skippedObjects: [] });
+        expect(rowsOf('Boat__c')).toHaveLength(6);
+        expect(rowsOf('Car__c')).toHaveLength(6);
+      });
+    });
   });
 });
