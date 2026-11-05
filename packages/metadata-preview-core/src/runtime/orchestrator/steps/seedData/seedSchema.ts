@@ -318,6 +318,34 @@ function requiredParents(describe: DescribeSObjectLike, present: ReadonlySet<str
   return out;
 }
 
+/** Wait before the single describe retry. */
+export const DESCRIBE_RETRY_DELAY_MS = 1000;
+
+export interface BuildSeedObjectsOptions {
+  /** Injectable for tests. */
+  sleep?: (ms: number) => Promise<void>;
+  /** Wait before the one retry of a failed describe. Default {@link DESCRIBE_RETRY_DELAY_MS}. */
+  retryDelayMs?: number;
+  /** Called for an object whose describe failed twice: it is left out of this run. */
+  onDescribeUnavailable?: (name: string) => void;
+}
+
+const defaultSleep = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms));
+
+/** Describe once; on failure wait and try once more. Throws the second error. */
+async function describeWithRetry(
+  connection: Connection,
+  name: string,
+  options: BuildSeedObjectsOptions
+): Promise<DescribeSObjectLike> {
+  try {
+    return (await connection.describe(name)) as unknown as DescribeSObjectLike;
+  } catch {
+    await (options.sleep ?? defaultSleep)(options.retryDelayMs ?? DESCRIBE_RETRY_DELAY_MS);
+    return (await connection.describe(name)) as unknown as DescribeSObjectLike;
+  }
+}
+
 /**
  * Describe the objects on the preview org and return them as
  * {@link SeedObject}s, in waves of parallel describes.
@@ -326,7 +354,7 @@ function requiredParents(describe: DescribeSObjectLike, present: ReadonlySet<str
  * referenced standard objects) plus the required parents of whatever was
  * described (see {@link requiredParents} for the minimal pull: describe only,
  * required lookups only, no setup objects; exempt from the cap, counted in the describe budget). Never
- * enumerates org objects. An object describe cannot find is skipped: there is no local
+ * enumerates org objects. A failed describe is retried once after a short wait; an object describe still cannot find is skipped: there is no local
  * fallback schema.
  * Objects the project defines keep every field; everything else keeps only the
  * fields the project references plus required and identity fields. Capped at
@@ -350,7 +378,8 @@ export async function buildSeedObjects(
   logger: ILogger,
   signal?: AbortSignal,
   /** Receives the names of objects left out because every record type was dropped. */
-  skippedForRecordTypes?: string[]
+  skippedForRecordTypes?: string[],
+  options: BuildSeedObjectsOptions = {}
 ): Promise<SeedObject[]> {
   // Nothing may be seeded: no describes, and no cap warning for a deliberate zero.
   if (maxObjects <= 0) return [];
@@ -398,15 +427,14 @@ export async function buildSeedObjects(
       if (wave.length === 0) break;
       queue = queue.filter(n => !wave.includes(n) && !tried.has(n));
       wave.forEach(n => tried.add(n));
-      const results = await Promise.allSettled(
-        wave.map(name => connection.describe(name) as unknown as Promise<DescribeSObjectLike>)
-      );
+      const results = await Promise.allSettled(wave.map(name => describeWithRetry(connection, name, options)));
       results.forEach((result, i) => {
         const name = wave[i];
         if (result.status === 'rejected') {
           // No local fallback schema: seeding runs after a successful deploy, so describe is the source of
           // truth, and a describe failure means the writes would fail too.
           logger.warn(`Skipping ${name}: describe failed: ${messageOf(result.reason)}`);
+          options.onDescribeUnavailable?.(name);
           return;
         }
         if (!result.value.createable) {

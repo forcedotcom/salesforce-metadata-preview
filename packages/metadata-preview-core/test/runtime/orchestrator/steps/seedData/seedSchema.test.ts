@@ -92,7 +92,6 @@ describe('toSeedObject', () => {
     expect(o.fields[2].required).toBe(false); // defaulted on create
     expect(o.references).toEqual([{ field: 'Parent__c', target: 'parent__c', required: true }]);
   });
-
   it('with fieldsInUse, keeps only used, required, and identity fields', () => {
     const o = toSeedObject(describe_, new Set(['child__c', 'parent__c']), new Set(['active__c']));
     expect(o.fields.map(f => f.name)).toEqual(['Name', 'Active__c']);
@@ -519,7 +518,10 @@ describe('buildSeedObjects', () => {
       { describe } as unknown as Connection,
       usage(['ghost__c', 'car__c'], ['contact'], ['ghost__c']),
       200,
-      logger
+      logger,
+      undefined,
+      undefined,
+      { sleep }
     );
     expect(objects.map(o => o.name)).not.toContain('ghost__c');
     expect(logger.warn).toHaveBeenCalledWith('Skipping ghost__c: describe failed: NOT_FOUND');
@@ -553,8 +555,72 @@ describe('buildSeedObjects', () => {
     const describe = jest.fn(async () => {
       throw new Error('no access');
     });
-    await buildSeedObjects({ describe } as unknown as Connection, usage([], ['contact']), 200, logger);
+    await buildSeedObjects(
+      { describe } as unknown as Connection,
+      usage([], ['contact']),
+      200,
+      logger,
+      undefined,
+      undefined,
+      {
+        sleep
+      }
+    );
     expect(logger.warn).toHaveBeenCalledWith('Skipping contact: describe failed: no access');
+  });
+});
+
+const sleep = jest.fn(async (_ms: number): Promise<void> => undefined);
+
+describe('buildSeedObjects describe retry', () => {
+  const conn = (fn: (name: string, n: number) => unknown) => {
+    const counts: Record<string, number> = {};
+    const describe = jest.fn(async (name: string) => {
+      counts[name] = (counts[name] ?? 0) + 1;
+      const out = fn(name, counts[name]);
+      if (out instanceof Error) throw out;
+      return out;
+    });
+    return { connection: { describe } as unknown as Connection, describe };
+  };
+  const ok = (name: string) => ({ name, label: name, createable: true, fields: [] });
+  const use = (names: string[]) => ({
+    customObjects: names,
+    standardObjects: [],
+    definedObjects: names,
+    fieldsInUse: new Map<string, Set<string>>()
+  });
+  beforeEach(() => sleep.mockClear());
+
+  it('retries once after a wait and keeps the object when the retry works', async () => {
+    const { connection, describe } = conn((name, n) => (n === 1 ? new Error('blip') : ok(name)));
+    const out = await buildSeedObjects(connection, use(['a__c']), 200, createStubLogger(), undefined, undefined, {
+      sleep,
+      retryDelayMs: 7
+    });
+    expect(describe).toHaveBeenCalledTimes(2);
+    expect(sleep).toHaveBeenCalledWith(7);
+    expect(out.map(o => o.name)).toEqual(['a__c']);
+  });
+
+  it('retries only once, then skips the object and reports it', async () => {
+    const { connection, describe } = conn((name, _n) => (name === 'b__c' ? ok(name) : new Error('down')));
+    const skipped: string[] = [];
+    const out = await buildSeedObjects(
+      connection,
+      use(['a__c', 'b__c']),
+      200,
+      createStubLogger(),
+      undefined,
+      undefined,
+      {
+        sleep,
+        onDescribeUnavailable: n => skipped.push(n)
+      }
+    );
+    expect(describe.mock.calls.filter(c => c[0] === 'a__c')).toHaveLength(2);
+    expect(out.map(o => o.name)).toEqual(['b__c']);
+    expect(skipped).toEqual(['a__c']);
   });
 });
 
