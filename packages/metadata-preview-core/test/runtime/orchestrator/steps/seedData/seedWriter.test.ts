@@ -877,6 +877,41 @@ describe('restricted picklist retries', () => {
       expect(calls[0].records).toEqual([{ Name: 'c1', Main__c: 'P-known' }]);
     });
   });
+
+  describe('skip and failure hooks', () => {
+    it('skips objects in the skip map, including ones added by onObjectFailed', async () => {
+      const A = obj('A');
+      const B = obj('B', [{ field: 'A__c', target: 'A', required: false }]);
+      const C = obj('C', [{ field: 'B__c', target: 'B', required: false }]);
+      const skip = new Map<string, string>();
+      const { calls, results } = await run(
+        [A, B, C],
+        { A: rows('bad'), B: rows('b'), C: rows('c') },
+        {
+          ...options,
+          skip,
+          onObjectFailed: (r, pending) => {
+            if (r.object === 'A') for (const p of pending) skip.set(p, 'shared-failure');
+          }
+        }
+      );
+      expect(calls.map(c => c.object)).toEqual(['A']);
+      expect(results.map(r => r.object)).toEqual(['A']);
+    });
+
+    it('does not call onObjectFailed for a clean object and survives a throwing hook', async () => {
+      const hook = jest.fn(() => {
+        throw new Error('boom');
+      });
+      const { logger, results } = await run([obj('A')], { A: rows('bad') }, { ...options, onObjectFailed: hook });
+      expect(hook).toHaveBeenCalledWith(expect.objectContaining({ object: 'A' }), []);
+      expect(results[0].failed).toBe(1);
+      expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('failure hook for A failed: boom'));
+      const hook2 = jest.fn();
+      await run([obj('A')], { A: rows('ok') }, { ...options, onObjectFailed: hook2 });
+      expect(hook2).not.toHaveBeenCalled();
+    });
+  });
 });
 
 describe('short result arrays, timeout and org limits', () => {

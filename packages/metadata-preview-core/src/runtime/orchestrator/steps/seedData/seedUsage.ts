@@ -3,7 +3,18 @@ import { ComponentSet, SourceComponent, VirtualTreeContainer } from '@salesforce
 import { ILogger } from '../../../../sdk/logger';
 import { IProjectFiles } from '../../../../sdk/projectFiles';
 import { isApiName } from './seedNames';
-import { EXTRACTORS, LocalValidationRule, Need, ReadText, Use, XmlNode } from './seedUsageExtractors';
+import {
+  EXTRACTORS,
+  LocalValidationRule,
+  Need,
+  ReadText,
+  Use,
+  XmlNode,
+  flowLabels,
+  flowStartObject,
+  normalizeFlowLabel,
+  triggerObject
+} from './seedUsageExtractors';
 
 /**
  * Setup and system objects that are never worth seeding, even when the project
@@ -145,6 +156,14 @@ export interface ProjectUsage {
   unseedable?: Array<{ name: string; reason: string }>;
   /** Per object, the validation rules found in local `.validationRule-meta.xml` files. */
   validationRules: Map<string, LocalValidationRule[]>;
+  /**
+   * Customer code found in source, by lowercased component name (trigger, Apex class
+   * or flow API name): the objects it runs on. Trigger: its object. Flow: its start
+   * object. Class: the objects its source references.
+   */
+  components: Map<string, Set<string>>;
+  /** Flow labels (the text error messages carry): normalized label -> lowercased flow API names. */
+  flowLabels: Map<string, Set<string>>;
 }
 
 /** How the seeder treats an sObject API name. */
@@ -452,7 +471,9 @@ const emptyUsage = (): ProjectUsage => ({
   definedObjects: [],
   fieldsInUse: new Map(),
   objectUseCounts: new Map(),
-  validationRules: new Map()
+  validationRules: new Map(),
+  flowLabels: new Map(),
+  components: new Map()
 });
 
 /**
@@ -513,6 +534,13 @@ export async function scanProjectUsage(
     }
   };
   const rules = new Map<string, LocalValidationRule[]>();
+  const componentObjects = new Map<string, Set<string>>();
+  const runsOn = (component: string, object: string | undefined): void => {
+    if (!object || !isApiName(object)) return;
+    const key = component.toLowerCase();
+    componentObjects.set(key, (componentObjects.get(key) ?? new Set()).add(object.toLowerCase()));
+  };
+  const labelIndex = new Map<string, Set<string>>();
   const use: Use = {
     object: n => void addObject(n),
     field: (o, f) => addField(o, f),
@@ -590,12 +618,39 @@ export async function scanProjectUsage(
         validationRule: (o, rule) => void events.push(() => target.validationRule?.(o, rule))
       });
       const read: ReadText = p => (p ? (texts.get(p) ?? '') : '');
+      const type = component.type.name;
+      // Customer code: remember which objects it runs on (for shared-failure detection).
+      const code = record(use);
+      const codeSink: Use =
+        type === 'ApexClass'
+          ? {
+              ...code,
+              object: n => {
+                code.object(n);
+                events.push(() => runsOn(component.fullName, n));
+              }
+            }
+          : code;
       try {
+        if (type === 'ApexTrigger') {
+          const object = triggerObject(read(component.content));
+          events.push(() => runsOn(component.fullName, object));
+        }
+        if (type === 'Flow') {
+          const xml = read(component.xml);
+          const start = flowStartObject(xml, logger, component.xml);
+          const keys = flowLabels(xml, logger, component.xml).map(normalizeFlowLabel).filter(Boolean);
+          events.push(() => {
+            runsOn(component.fullName, start);
+            for (const key of keys)
+              labelIndex.set(key, (labelIndex.get(key) ?? new Set()).add(component.fullName.toLowerCase()));
+          });
+        }
         extractor({
           component,
           fullName: component.fullName,
           metadata: record(use),
-          code: record(use),
+          code: codeSink,
           security: record(securityUse),
           read,
           logger,
@@ -653,6 +708,8 @@ export async function scanProjectUsage(
       const reason = UNSEEDABLE_STANDARD_OBJECTS.get(name);
       return reason ? [{ name, reason }] : [];
     }),
-    validationRules: rules
+    validationRules: rules,
+    flowLabels: labelIndex,
+    components: componentObjects
   };
 }

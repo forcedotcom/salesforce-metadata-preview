@@ -107,6 +107,14 @@ export interface WriteOptions {
   baseDelayMs?: number;
   /** Injectable for tests. */
   sleep?: (ms: number) => Promise<void>;
+  /**
+   * Objects to leave out of this run, object -> reason. Read before each object, so
+   * entries added while the run is going (by `onObjectFailed`) take effect for the
+   * objects still to come. Objects already written are never affected.
+   */
+  skip?: ReadonlyMap<string, string>;
+  /** Called after an object that had failed rows; `pending` are the objects still to come, in order. */
+  onObjectFailed?: (result: SeedWriteResult, pending: readonly string[]) => void;
   /** Called right after each object's writes finish (only when at least one row went in). */
   onObjectWritten?: (result: SeedWriteResult) => void | Promise<void>;
   /** Checked before each object and each chunk; on abort the writer stops and returns the partial results. */
@@ -387,6 +395,10 @@ export async function writeSeedRecords(
   for (const name of plan.order) {
     if (options.signal?.aborted) break;
     const object = objects.get(name);
+    if (options.skip?.has(name)) {
+      logger.info(`Skipping ${name}: ${options.skip.get(name)}`);
+      continue;
+    }
     const generated = records.get(name) ?? [];
     if (!object || generated.length === 0) continue;
 
@@ -486,6 +498,13 @@ export async function writeSeedRecords(
         await options.onObjectWritten?.(result);
       } catch (error) {
         logger.warn(`Seed callback for ${name} failed: ${messageOf(error)}`);
+      }
+    }
+    if (result.failed > 0) {
+      try {
+        options.onObjectFailed?.(result, plan.order.slice(plan.order.indexOf(name) + 1));
+      } catch (error) {
+        logger.warn(`Seed failure hook for ${name} failed: ${messageOf(error)}`);
       }
     }
     logger.info(

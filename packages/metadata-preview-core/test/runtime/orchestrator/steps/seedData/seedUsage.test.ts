@@ -904,3 +904,40 @@ describe('scanProjectUsage memory, abort and caps', () => {
     });
   }
 });
+
+describe('scanProjectUsage components', () => {
+  it('maps triggers, flows and classes to the objects they run on', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'seed-usage-comp-'));
+    try {
+      const base = join(root, 'force-app/main/default');
+      mkdirSync(join(base, 'triggers'), { recursive: true });
+      mkdirSync(join(base, 'flows'), { recursive: true });
+      mkdirSync(join(base, 'classes'), { recursive: true });
+      writeFileSync(join(base, 'triggers/CarTrigger.trigger'), 'trigger CarTrigger on Car__c (before insert) {}');
+      writeFileSync(
+        join(base, 'triggers/CarTrigger.trigger-meta.xml'),
+        `<?xml version="1.0"?><ApexTrigger ${NS}><apiVersion>62.0</apiVersion><status>Active</status></ApexTrigger>`
+      );
+      writeFileSync(
+        join(base, 'flows/Upd.flow-meta.xml'),
+        `<?xml version="1.0"?><Flow ${NS}><label>Upd  Lead Flow</label><processLabel>Upd Process</processLabel><start><object>Lead</object><triggerType>RecordAfterSave</triggerType></start></Flow>`
+      );
+      writeFileSync(
+        join(base, 'classes/Svc.cls'),
+        'public class Svc { List<Account> a = [SELECT Name FROM Account]; }'
+      );
+      writeFileSync(
+        join(base, 'classes/Svc.cls-meta.xml'),
+        `<?xml version="1.0"?><ApexClass ${NS}><apiVersion>62.0</apiVersion><status>Active</status></ApexClass>`
+      );
+      const usage = await scanProjectUsage([join(root, 'force-app')], createNodeProjectFiles());
+      expect(usage.components.get('cartrigger')).toEqual(new Set(['Car__c']));
+      expect(usage.components.get('upd')).toEqual(new Set(['Lead']));
+      expect(usage.components.get('svc')).toEqual(new Set(['Account']));
+      expect(usage.flowLabels.get('upd lead flow')).toEqual(new Set(['upd']));
+      expect(usage.flowLabels.get('upd process')).toEqual(new Set(['upd']));
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});

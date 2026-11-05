@@ -59,7 +59,9 @@ describe('SeedDataStep', () => {
     definedObjects: customObjects,
     fieldsInUse: new Map(),
     objectUseCounts: new Map(),
-    validationRules: new Map()
+    validationRules: new Map(),
+    components: new Map(),
+    flowLabels: new Map()
   });
 
   const seedObject = (name: string): SeedObject => ({
