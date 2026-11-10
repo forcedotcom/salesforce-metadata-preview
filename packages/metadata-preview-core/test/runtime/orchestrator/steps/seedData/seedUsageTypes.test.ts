@@ -66,14 +66,13 @@ describe('scanProjectUsage metadata types', () => {
     const defs = (await scan()).localFields.get('car__c')!;
     expect(defs.get('txt__c')).toEqual({ kind: 'string', length: 40 });
     expect(defs.get('area__c')).toEqual({ kind: 'string', length: 32768 });
-    expect(defs.get('mail__c')).toEqual({ kind: 'string', length: 255 });
     expect(defs.get('qty__c')).toEqual({ kind: 'int', precision: 5 });
     expect(defs.get('price__c')).toEqual({ kind: 'currency', precision: 10, scale: 2 });
     expect(defs.get('pct__c')).toEqual({ kind: 'percent', precision: 5, scale: 1 });
     expect(defs.get('dec__c')).toEqual({ kind: 'double', precision: 8, scale: 3 });
     expect(defs.get('day__c')).toEqual({ kind: 'date' });
     expect(defs.get('when__c')).toEqual({ kind: 'datetime' });
-    for (const k of ['pick__c', 'flag__c', 'auto__c', 'calc__c']) expect(defs.has(k)).toBe(false);
+    for (const k of ['mail__c', 'pick__c', 'flag__c', 'auto__c', 'calc__c']) expect(defs.has(k)).toBe(false);
   });
 
   it('reports objects defined in the project separately from referenced ones', async () => {

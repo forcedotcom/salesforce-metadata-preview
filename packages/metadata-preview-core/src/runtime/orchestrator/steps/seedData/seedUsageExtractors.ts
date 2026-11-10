@@ -338,7 +338,8 @@ const pairInBlocks = (
 
 const COMPONENT_PROPERTIES = new Set(['objectApiName', 'entityName', 'parentFieldApiName']);
 
-const STRING_TYPES = new Set(['Text', 'TextArea', 'LongTextArea', 'Email', 'Phone', 'Url']);
+/** Text types only. Email and Url are left out: the org validates their format, so generic text would fail. */
+const STRING_TYPES = new Set(['Text', 'TextArea', 'LongTextArea', 'Phone']);
 const LOCAL_TEXT_LENGTH = 255;
 
 const toInt = (text: string | undefined): number | undefined => {
@@ -346,7 +347,7 @@ const toInt = (text: string | undefined): number | undefined => {
   return Number.isInteger(n) && n >= 0 ? n : undefined;
 };
 
-/** Typed definition of a CustomField; undefined for kinds the fallback does not model. */
+/** Typed definition of a CustomField; undefined for kinds the fallback does not model (such fields are dropped from the fallback schema). */
 export function localFieldDef(xml: XmlNode): LocalFieldDef | undefined {
   // Formula and roll-up fields are not writable.
   if (firstTag(xml, 'formula') !== undefined || firstTag(xml, 'summaryForeignKey') !== undefined) return undefined;
@@ -592,12 +593,18 @@ const XML_SPECS: Record<string, XmlSpec> = {
 const PLAIN_FIELD_RE = /^\w+$/;
 
 /**
- * A static SOQL query in brackets: `[SELECT ... FROM Obj ...]`.
- * Known limit: `[` or `]` inside the query (e.g. `WHERE Id IN :ids[0]`) ends the match early, so that query records nothing.
+ * Start of a static SOQL query in brackets: `[SELECT ...`. The closing `]` is found by
+ * {@link matchBracket}, which skips string literals and balances inner brackets (`:ids[0]`).
  */
-const APEX_SOQL_RE = /\[\s*SELECT\b([^[\]]*)\]/gi;
+const APEX_SOQL_START_RE = /\[\s*SELECT\b/gi;
+/** Start of a static SOSL search: `[FIND ...`. */
+const APEX_SOSL_START_RE = /\[\s*FIND\b/gi;
 const SOQL_SELECT_RE = /^\s*(\S[\s\S]*?)\s+FROM\s+(\w+)/i;
 const SUBQUERY_START_RE = /\(\s*SELECT\b/iy;
+/** A query longer than this is not matched; also bounds the work per `[`. */
+const MAX_QUERY_CHARS = 50_000;
+/** Total characters one Apex file may spend on bracket matching, so unterminated `[SELECT` runs stay linear. */
+const MAX_BRACKET_SCAN_FACTOR = 20;
 
 /** Index just past the single-quoted literal starting at `start` (handles `\'`). Unterminated: end of input. */
 function skipLiteral(text: string, start: number): number {
@@ -605,6 +612,161 @@ function skipLiteral(text: string, start: number): number {
   while (k < text.length && text[k] !== "'") k += text[k] === '\\' ? 2 : 1;
   return k + 1;
 }
+
+/**
+ * Index of the `]` that closes the `[` at `open`, or -1. Single-quoted literals (with `\\'` escapes) are
+ * skipped and inner `[ ]` pairs balanced. Linear; gives up after {@link MAX_QUERY_CHARS}.
+ */
+function matchBracket(text: string, open: number): number {
+  const limit = Math.min(text.length, open + MAX_QUERY_CHARS);
+  let depth = 0;
+  for (let j = open; j < limit; j++) {
+    const ch = text[j];
+    if (ch === "'") j = skipLiteral(text, j) - 1;
+    else if (ch === '[') depth++;
+    else if (ch === ']' && --depth === 0) return j;
+  }
+  return -1;
+}
+
+/** Bodies of `[ ... ]` blocks that start with `startRe`, in order. Total work is bounded per file. */
+function bracketBodies(source: string, startRe: RegExp): string[] {
+  const out: string[] = [];
+  let budget = Math.max(source.length, 1) * MAX_BRACKET_SCAN_FACTOR;
+  for (const m of source.matchAll(startRe)) {
+    if (budget <= 0) break;
+    const end = matchBracket(source, m.index);
+    budget -= (end < 0 ? Math.min(source.length - m.index, MAX_QUERY_CHARS) : end - m.index) + 1;
+    if (end >= 0) out.push(source.slice(m.index + m[0].length, end));
+  }
+  return out;
+}
+
+/** Index of the `)` closing the `(` at `open` (literals skipped), or -1. */
+function matchParen(text: string, open: number): number {
+  let depth = 0;
+  for (let j = open; j < text.length; j++) {
+    if (text[j] === "'") j = skipLiteral(text, j) - 1;
+    else if (text[j] === '(') depth++;
+    else if (text[j] === ')' && --depth === 0) return j;
+  }
+  return -1;
+}
+
+const SOSL_CLAUSE_RE = /^(\w+)(?:\s+(?:WHERE|ORDER|LIMIT|OFFSET|USING)\b.*)?$/is;
+
+/**
+ * Objects and fields of a SOSL `RETURNING Obj(Field, ...), Obj2` clause. Stops at the first token that is not
+ * another returning item (`WITH`, `LIMIT`, ...).
+ */
+function soslReturning(body: string, use: Use): void {
+  const m = /\bRETURNING\b/i.exec(body);
+  if (!m) return;
+  let i = m.index + m[0].length;
+  for (;;) {
+    const name = /\s*(\w+)/y;
+    name.lastIndex = i;
+    const n = name.exec(body);
+    if (!n) return;
+    use.object(n[1]);
+    i = name.lastIndex;
+    const paren = /\s*\(/y;
+    paren.lastIndex = i;
+    if (paren.exec(body)) {
+      const open = paren.lastIndex - 1;
+      const close = matchParen(body, open);
+      if (close < 0) return;
+      for (const token of body.slice(open + 1, close).split(',')) {
+        const f = SOSL_CLAUSE_RE.exec(token.trim());
+        if (f && f[1].toLowerCase() !== 'id') use.field(n[1], f[1]);
+      }
+      i = close + 1;
+    }
+    const comma = /\s*,/y;
+    comma.lastIndex = i;
+    if (!comma.exec(body)) return;
+    i = comma.lastIndex;
+  }
+}
+
+/** Apex test class: `@IsTest` (class or method level, any case, with or without arguments) or the old `testMethod` keyword. */
+const APEX_TEST_RE = /@isTest\b|\btestMethod\b/i;
+/** True when the source is an Apex test class. Test data factories say nothing about what the app uses. */
+export const isApexTest = (source: string): boolean => APEX_TEST_RE.test(source);
+
+/** Calls whose string argument is dynamic SOQL/SOSL. Matched against the text just before a literal. */
+const APEX_DYNAMIC_CALL_TAIL_RE =
+  /(?:\bDatabase\s*\.\s*(?:query|queryWithBinds|countQuery|countQueryWithBinds|getQueryLocator|getQueryLocatorWithBinds)|\bSearch\s*\.\s*query)\s*\(\s*$/i;
+const APEX_QUERY_TEXT_RE = /^\s*(SELECT|FIND)\b/i;
+/** How far back from a literal the call name is looked for. */
+const DYNAMIC_CALL_LOOKBEHIND = 80;
+
+interface MaskedApex {
+  /** Same length and offsets as the input; comments and non-query literal contents are blanked. */
+  text: string;
+  /** Contents of kept literals that hold dynamic SOQL/SOSL. */
+  queries: string[];
+}
+
+/**
+ * One linear pass: blank `//` and block comments and the content of string literals (quotes and newlines kept),
+ * except dynamic SOQL/SOSL literals. Literals end at a newline (Apex has no multi-line literals), so a stray
+ * quote cannot swallow the file.
+ */
+export function maskApex(source: string): MaskedApex {
+  const n = source.length;
+  const out: string[] = [];
+  const queries: string[] = [];
+  const blank = (from: number, to: number): void => {
+    for (let k = from; k < to; k++) out.push(source[k] === '\n' || source[k] === '\r' ? source[k] : ' ');
+  };
+  let i = 0;
+  while (i < n) {
+    const ch = source[i];
+    const next = source[i + 1];
+    if (ch === '/' && next === '/') {
+      let e = i;
+      while (e < n && source[e] !== '\n') e++;
+      blank(i, e);
+      i = e;
+    } else if (ch === '/' && next === '*') {
+      const close = source.indexOf('*/', i + 2);
+      const e = close < 0 ? n : close + 2;
+      blank(i, e);
+      i = e;
+    } else if (ch === "'") {
+      let k = i + 1;
+      while (k < n && source[k] !== "'" && source[k] !== '\n')
+        k += source[k] === '\\' && source[k + 1] !== '\n' ? 2 : 1;
+      const end = Math.min(k, n);
+      const closed = end < n && source[end] === "'";
+      const content = source.slice(i + 1, end);
+      const tail = source.slice(Math.max(0, i - DYNAMIC_CALL_LOOKBEHIND), i);
+      const keep = APEX_QUERY_TEXT_RE.test(content.slice(0, 200)) || APEX_DYNAMIC_CALL_TAIL_RE.test(tail);
+      out.push("'");
+      if (keep) {
+        out.push(content);
+        if (APEX_QUERY_TEXT_RE.test(content.slice(0, 200))) queries.push(content);
+      } else blank(i + 1, end);
+      if (closed) out.push("'");
+      i = closed ? end + 1 : end;
+    } else {
+      out.push(ch);
+      i++;
+    }
+  }
+  return { text: out.join(''), queries };
+}
+
+function soqlUse(body: string, use: Use): void {
+  // Drop subqueries so the outer FROM is the one matched.
+  // Whitespace is collapsed first so the regex cannot backtrack quadratically on long runs.
+  const select = stripSubqueries(body).replace(/\s+/g, ' ').match(SOQL_SELECT_RE);
+  if (!select) return;
+  use.object(select[2]);
+  for (const field of splitSelect(select[1])) if (field.toLowerCase() !== 'id') use.field(select[2], field);
+}
+
 const APEX_TRIGGER_RE = /\btrigger\s+\w+\s+on\s+(\w+)/i;
 /** `new Obj(Field = ...)`; name=value constructor args only exist for sObjects. */
 const APEX_NEW_SOBJECT_RE = /\bnew\s+(\w+)\s*\(((?:[^()]|\([^()]*\))*)\)/g;
@@ -678,18 +840,19 @@ export function splitSelect(select: string): string[] {
   return fields;
 }
 
-/** Apex heuristic (dynamic `Database.query('...')` strings are not scanned, by design): static SOQL select lists, triggers, sObject constructors, type tokens. Plain fields only. */
-export function scanApex(source: string, use: Use): void {
+/** Apex heuristic: comments and ordinary string contents are masked first. Static and dynamic SOQL/SOSL select lists, triggers, sObject constructors, type tokens. Plain fields only. */
+export function scanApex(raw: string, use: Use): void {
+  const { text: source, queries } = maskApex(raw);
+  if (isApexTest(source)) return;
   const trigger = source.match(APEX_TRIGGER_RE);
   if (trigger) use.object(trigger[1]);
-  for (const [, body] of source.matchAll(APEX_SOQL_RE)) {
-    // Drop subqueries so the outer FROM is the one matched.
-    // Whitespace is collapsed first so the regex cannot backtrack quadratically on long runs.
-    const select = stripSubqueries(body).replace(/\s+/g, ' ').match(SOQL_SELECT_RE);
-    if (!select) continue;
-    use.object(select[2]);
-    for (const field of splitSelect(select[1])) if (field.toLowerCase() !== 'id') use.field(select[2], field);
+  for (const body of bracketBodies(source, APEX_SOQL_START_RE)) soqlUse(body, use);
+  for (const q of queries) {
+    const m = APEX_QUERY_TEXT_RE.exec(q);
+    if (m?.[1].toUpperCase() === 'FIND') soslReturning(q, use);
+    else soqlUse(q, use);
   }
+  for (const body of bracketBodies(source, APEX_SOSL_START_RE)) soslReturning(body, use);
   for (const [, object, args] of source.matchAll(APEX_NEW_SOBJECT_RE)) {
     for (const [, field] of args.matchAll(APEX_ASSIGN_RE)) use.field(object, field);
   }

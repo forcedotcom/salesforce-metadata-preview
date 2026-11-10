@@ -48,7 +48,19 @@ Describe, insert and SOQL accept any case. Field names written to records keep d
 
 - A required lookup pulls its target into the seed set (describe + include), even past `maxObjects`, transitively and cycle-safe. If it cannot (target not createable, describe failed, setup object such as User/Group, cycle), the object is dropped, dependents cascade, and all are listed in `plan.dropped`. Dropped objects must be reported as failed by the writer.
 - Polymorphic lookups use one rule (`lookupTarget`): first target already in the set, else first seedable target, else `referenceTo[0]`.
-- Describes are budgeted at `DESCRIBE_BUDGET_FACTOR` (3) x `maxObjects`. Every attempted describe counts, including failed and non-createable ones. At the limit describing stops with one warning. Pulled required parents count toward the budget, not the cap.
+- Describes are budgeted at `DESCRIBE_BUDGET_FACTOR` (3) x `maxObjects`. Every attempted describe counts, including failed and non-createable ones. At the limit describing stops with one warning. Pulled required parents count toward the budget, not the `maxObjects` cap (they are exempt from it).
+- After the describe loop, a required polymorphic lookup whose chosen target was never described is retried once against its other `referenceTo` candidates, so the child is not dropped needlessly.
+- `buildSeedObjects` and `scanProjectUsage` take an optional `AbortSignal`. The scan stops before reading, and describing stops between waves; what is done so far is returned. A scan looks at most `MAX_SCAN_FILES` (50,000) files and components, with a logged warning.
+- Scan memory: each component is read, extracted and dropped. Only paths used by several components (a CustomObject file and its fields) stay cached. Results are applied in component order, so they do not depend on read timing.
+- Source-built fallback schema (`localSeedObject`): writes only text (Text, TextArea, LongTextArea, Phone), date, datetime and number types. Fields of any other or unknown type (checkbox, picklist, lookup, master-detail, email, url, formula, roll-up) are dropped, not defaulted to text. `Name` is always kept.
+- Apex test classes (`@IsTest` at class or method level, any case, or `testMethod`) add no objects or fields to usage.
+- Apex scan masks first: `//` and block comments are blanked, and so is the content of string literals, except dynamic SOQL/SOSL (arguments of `Database.query` and friends, or text starting with `SELECT`/`FIND`), which is read like static queries. `@IsTest` detection runs on the masked text.
+- Apex scan: the closing `]` of a static SOQL query skips quoted strings and balances inner brackets (`:ids[0]`). SOSL `[FIND ... RETURNING Obj(Field), Obj2]` adds the objects and fields. Bracket matching is capped for adversarial input.
+
+### Seed safety rules
+
+- `BLOCKED_STANDARD_OBJECTS` covers setup and system objects: email senders (OrgWideEmailAddress, EmailTemplate, CollaborationGroup, ...), code and metadata (ApexClass, ...), access (Profile, PermissionSet\*, UserRole, ...), territories and sites, folders and content libraries, and platform-owned jobs and logs. Names with `__` that do not end in `__c` (`__mdt`, `__e`, `__b`, `__x`, `__Share`, `__History`, `__Feed`, `__ChangeEvent`, `__Tag`) are always excluded.
+- Custom settings are never seeded. Describe sets `customSetting: true`; `buildSeedObjects` skips them (info log). A custom setting that is a required parent counts as absent, so the planner drops its dependents.
 
 ### Extractor loading
 

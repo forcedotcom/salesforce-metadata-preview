@@ -41,31 +41,73 @@ describe('seedObjectKind', () => {
     expect(seedObjectKind(name)).toBe('excluded');
   });
 
-  it('excludes every one of the 17 blocklisted setup/system objects', async () => {
+  it('excludes the setup, email, code, access and system objects, case-insensitively', () => {
     const blocked = [
-      'Attachment',
-      'BusinessHours',
-      'ContentDocument',
-      'ContentDocumentLink',
-      'ContentVersion',
+      'OrgWideEmailAddress',
+      'EmailTemplate',
+      'EmailMessage',
+      'Folder',
+      'CollaborationGroup',
+      'CollaborationGroupMember',
       'Document',
-      'Group',
+      'ContentVersion',
+      'ContentDocument',
+      'ContentWorkspace',
+      'BrandTemplate',
+      'Letterhead',
+      'EmailServicesFunction',
+      'ApexClass',
+      'ApexTrigger',
+      'ApexPage',
+      'ApexComponent',
+      'CustomObject',
+      'Scontrol',
       'GroupMember',
-      'Organization',
-      'PermissionSet',
-      'PermissionSetAssignment',
+      'QueueSobject',
+      'UserRole',
+      'UserLicense',
+      'PermissionSetGroup',
+      'PermissionSetLicense',
       'Profile',
+      'Organization',
+      'Network',
+      'Site',
+      'Territory2',
+      'Territory2Model',
+      'AsyncApexJob',
+      'CronTrigger',
+      'ProcessInstance',
+      'LoginHistory',
+      'FeedItem',
+      'Topic',
+      'EntitySubscription',
+      'User',
+      'Group',
       'Queue',
       'RecordType',
-      'StaticResource',
-      'User',
-      'UserRole'
+      'StaticResource'
     ];
-    expect(blocked).toHaveLength(17);
-    expect([...BLOCKED_STANDARD_OBJECTS].sort()).toEqual(blocked.map(n => n.toLowerCase()).sort());
-    for (const name of blocked) expect(seedObjectKind(name)).toBe('excluded');
+    for (const name of blocked) {
+      expect(BLOCKED_STANDARD_OBJECTS.has(name.toLowerCase())).toBe(true);
+      expect(seedObjectKind(name)).toBe('excluded');
+    }
+    for (const name of [...BLOCKED_STANDARD_OBJECTS]) expect(name).toBe(name.toLowerCase());
     expect(seedObjectKind('ACCOUNT')).toBe('standard');
     expect(seedObjectKind('CAR__C')).toBe('custom');
+  });
+
+  it.each([
+    'Car__history',
+    'Car__SHARE',
+    'Car__feed',
+    'Car__ChangeEvent',
+    'Car__Tag',
+    'Evt__e',
+    'Big__b',
+    'Ext__x',
+    'Cfg__mdt'
+  ])('suffix %s is excluded', name => {
+    expect(seedObjectKind(name)).toBe('excluded');
   });
 });
 
@@ -278,4 +320,71 @@ describe('scanProjectUsage loading', () => {
     expect(usage.standardObjects).toEqual([]);
     expect(l.warn).toHaveBeenCalledWith(expect.stringContaining('boom'));
   });
+});
+
+describe('scanProjectUsage memory, abort and caps', () => {
+  const NS = 'xmlns="http://soap.sforce.com/2006/04/metadata"';
+  {
+    let root: string;
+    const write = (rel: string, body: string): void => {
+      const path = join(root, rel);
+      mkdirSync(dirname(path), { recursive: true });
+      writeFileSync(path, body);
+    };
+    beforeEach(() => {
+      root = mkdtempSync(join(tmpdir(), 'seed-usage-mem-'));
+    });
+    afterEach(() => rmSync(root, { recursive: true, force: true }));
+    it('returns the same usage whatever order reads finish in', async () => {
+      for (let i = 0; i < 12; i++) {
+        write(`force-app/classes/C${i}.cls`, `public class C${i} { void f(){ x = [SELECT Name FROM Obj${i}__c]; } }`);
+        write(`force-app/classes/C${i}.cls-meta.xml`, `<ApexClass ${NS}><apiVersion>62.0</apiVersion></ApexClass>`);
+      }
+      const base = createNodeProjectFiles();
+      const slow = createNodeProjectFiles({
+        readFile: async p => {
+          await new Promise(r => setTimeout(r, Math.random() * 5));
+          return base.readFile!(p);
+        }
+      });
+      const a = await scanProjectUsage([join(root, 'force-app')], base);
+      const b = await scanProjectUsage([join(root, 'force-app')], slow);
+      expect(b.customObjects).toEqual(a.customObjects);
+      expect(a.customObjects).toHaveLength(12);
+    });
+
+    it('returns nothing when already aborted', async () => {
+      write('force-app/classes/C.cls', 'public class C { void f(){ x = [SELECT Name FROM Obj__c]; } }');
+      write('force-app/classes/C.cls-meta.xml', `<ApexClass ${NS}><apiVersion>62.0</apiVersion></ApexClass>`);
+      const ac = new AbortController();
+      ac.abort();
+      const usage = await scanProjectUsage([join(root, 'force-app')], createNodeProjectFiles(), undefined, ac.signal);
+      expect(usage.customObjects).toEqual([]);
+    });
+
+    it('stops reading after an abort mid-scan', async () => {
+      for (let i = 0; i < 60; i++) {
+        write(`force-app/classes/C${i}.cls`, 'public class C {}');
+        write(`force-app/classes/C${i}.cls-meta.xml`, `<ApexClass ${NS}><apiVersion>62.0</apiVersion></ApexClass>`);
+      }
+      const ac = new AbortController();
+      let reads = 0;
+      const readFile = async (): Promise<string> => {
+        if (++reads === 5) ac.abort();
+        await new Promise(r => setTimeout(r, 2));
+        return '';
+      };
+      await scanProjectUsage([join(root, 'force-app')], createNodeProjectFiles({ readFile }), undefined, ac.signal);
+      expect(reads).toBeLessThan(60);
+    });
+
+    it('counts @IsTest classes as no usage', async () => {
+      write('force-app/classes/T.cls', '@IsTest public class T { void f(){ insert new Ghost__c(Foo__c = 1); } }');
+      write('force-app/classes/T.cls-meta.xml', `<ApexClass ${NS}><apiVersion>62.0</apiVersion></ApexClass>`);
+      write('force-app/classes/C.cls', 'public class C { void f(){ x = [SELECT Name FROM Real__c]; } }');
+      write('force-app/classes/C.cls-meta.xml', `<ApexClass ${NS}><apiVersion>62.0</apiVersion></ApexClass>`);
+      const usage = await scanProjectUsage([join(root, 'force-app')], createNodeProjectFiles());
+      expect(usage.customObjects).toEqual(['real__c']);
+    });
+  }
 });

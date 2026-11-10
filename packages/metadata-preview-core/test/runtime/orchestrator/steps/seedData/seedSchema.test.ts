@@ -145,6 +145,13 @@ describe('buildSeedObjects', () => {
       fields: [{ ...text('Name'), nillable: false }, text('Fax')]
     },
     Lot__c: { name: 'Lot__c', label: 'Lot', createable: true, fields: [text('Name')] },
+    Flags__c: { name: 'Flags__c', label: 'Flags', createable: true, customSetting: true, fields: [text('Name')] },
+    Gated__c: {
+      name: 'Gated__c',
+      label: 'Gated',
+      createable: true,
+      fields: [text('Name'), ref('Flags__c', 'Flags__c', true)]
+    },
     Contact: {
       name: 'Contact',
       label: 'Contact',
@@ -168,6 +175,61 @@ describe('buildSeedObjects', () => {
     fieldsInUse: new Map(Object.entries(fields).map(([k, v]) => [k, new Set(v)]))
   });
 
+  it('stops before the first wave when already aborted, and between waves', async () => {
+    const names = Array.from({ length: 12 }, (_, i) => `o${i}__c`);
+    const ac = new AbortController();
+    const describe = jest.fn(async (name: string) => {
+      ac.abort();
+      return { name, label: name, createable: true, fields: [] };
+    });
+    const out = await buildSeedObjects(
+      { describe } as unknown as Connection,
+      usage(names),
+      200,
+      createStubLogger(),
+      ac.signal
+    );
+    expect(describe).toHaveBeenCalledTimes(5); // one wave, then stop
+    expect(out).toHaveLength(5);
+
+    const pre = new AbortController();
+    pre.abort();
+    const none = jest.fn();
+    await buildSeedObjects(
+      { describe: none } as unknown as Connection,
+      usage(names),
+      200,
+      createStubLogger(),
+      pre.signal
+    );
+    expect(none).not.toHaveBeenCalled();
+  });
+
+  it('re-tries other polymorphic candidates when the chosen required target was never described', async () => {
+    const child = {
+      name: 'Child__c',
+      label: 'Child',
+      createable: true,
+      fields: [text('Name'), { ...ref('Poly__c', 'Blocked__c', true), referenceTo: ['Blocked__c', 'Real__c'] }]
+    };
+    const describe = jest.fn(async (name: string) => {
+      if (name === 'child__c') return child;
+      if (name === 'blocked__c') return { name: 'Blocked__c', label: 'B', createable: false, fields: [] };
+      if (name === 'real__c') return { name: 'Real__c', label: 'R', createable: true, fields: [text('Name')] };
+      throw new Error('NOT_FOUND');
+    });
+    const objects = await buildSeedObjects(
+      { describe } as unknown as Connection,
+      usage(['child__c']),
+      200,
+      createStubLogger()
+    );
+    expect(objects.map(o => o.name).sort()).toEqual(['child__c', 'real__c']);
+    expect(objects.find(o => o.name === 'child__c')!.references).toEqual([
+      { field: 'Poly__c', target: 'real__c', required: true }
+    ]);
+  });
+
   it('describes referenced objects and required parents, skips setup objects, trims objects the project does not define', async () => {
     const describe = jest.fn(async (name: string) => lookup(name));
     const objects = await buildSeedObjects(
@@ -185,6 +247,33 @@ describe('buildSeedObjects', () => {
     expect(byName.get('contact')!.fields.map(f => f.name)).toEqual(['LastName', 'Email', 'Title']);
     // Lot__c is a required parent, not defined in the project: identity field Name only.
     expect(byName.get('lot__c')!.fields.map(f => f.name)).toEqual(['Name']);
+  });
+
+  it('skips a custom setting referenced by Apex and logs it', async () => {
+    const describe = jest.fn(async (name: string) => lookup(name));
+    const logger = createStubLogger();
+    const objects = await buildSeedObjects(
+      { describe } as unknown as Connection,
+      usage(['flags__c', 'lot__c'], [], ['lot__c']),
+      200,
+      logger
+    );
+    expect(objects.map(o => o.name)).toEqual(['lot__c']);
+    expect(logger.info).toHaveBeenCalledWith('Skipping flags__c: custom setting');
+  });
+
+  it('treats a required parent that is a custom setting as absent so the planner drops dependents', async () => {
+    const describe = jest.fn(async (name: string) => lookup(name));
+    const objects = await buildSeedObjects(
+      { describe } as unknown as Connection,
+      usage(['gated__c'], [], ['gated__c']),
+      200,
+      createStubLogger()
+    );
+    expect(objects.map(o => o.name)).toEqual(['gated__c']);
+    const plan = planSeedOrder(objects);
+    expect(plan.dropped).toEqual(['gated__c']);
+    expect(plan.order).toHaveLength(0);
   });
 
   it('does not describe an optional standard lookup target the project never references', async () => {
@@ -375,7 +464,10 @@ describe('buildSeedObjects', () => {
     });
     const objects = await buildSeedObjects(
       { describe } as unknown as Connection,
-      usage(['ghost__c'], ['contact'], [], { ghost__c: ['color__c', 'name', 'standardthing'] }),
+      {
+        ...usage(['ghost__c'], ['contact'], [], { ghost__c: ['color__c', 'name', 'standardthing'] }),
+        localFields: new Map([['ghost__c', new Map([['color__c', { kind: 'string' as const, length: 20 }]])]])
+      },
       200,
       logger
     );
@@ -412,7 +504,11 @@ describe('buildSeedObjects', () => {
 
 describe('localSeedObject', () => {
   it('has a required Name and only custom fields from source', () => {
-    const o = localSeedObject('Ghost__c', new Set(['color__c', 'name', 'rating']));
+    const o = localSeedObject(
+      'Ghost__c',
+      new Set(['color__c', 'name', 'rating']),
+      new Map([['color__c', { kind: 'string' as const, length: 20 }]])
+    );
     expect(o.fields.map(f => f.name)).toEqual(['Name', 'color__c']);
     expect(o.fields[0].required).toBe(true);
     expect(o.references).toEqual([]);
@@ -432,8 +528,10 @@ describe('localSeedObject', () => {
     expect(by('qty__c')).toMatchObject({ kind: 'double', precision: 8, scale: 2, required: false });
     expect(by('day__c')?.kind).toBe('date');
     expect(by('txt__c')).toMatchObject({ kind: 'string', length: 40 });
-    expect(by('pick__c')).toMatchObject({ kind: 'string', length: 255 });
-    expect(by('none__c')).toMatchObject({ kind: 'string', length: 255 });
+    // Unknown or unmodeled types (picklist, checkbox, lookup, formula, roll-up, ...) are dropped, not defaulted to text.
+    expect(by('pick__c')).toBeUndefined();
+    expect(by('none__c')).toBeUndefined();
+    expect(o.fields.map(f => f.name)).toEqual(['Name', 'day__c', 'qty__c', 'txt__c']);
   });
 });
 

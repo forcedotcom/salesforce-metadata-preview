@@ -60,7 +60,8 @@ export interface AssignPermissionsConfig extends BaseStepConfig {
 export interface SeedDataConfig extends BaseStepConfig {
   /**
    * Cap on objects described and seeded. Default 200. Required parents of a
-   * seeded object are pulled in and count toward the cap. That pull is the only
+   * seeded object are pulled in. They are exempt from this cap and count toward
+   * the describe budget (3 x this value). That pull is the only
    * org fetch for objects the project does not reference, and it is minimal:
    * describe only, required lookups only (never optional ones), never setup
    * objects (User, Group, ...), and parents of parents only while they stay

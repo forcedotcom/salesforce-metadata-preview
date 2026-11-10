@@ -9,23 +9,106 @@ import { EXTRACTORS, LocalFieldDef, Need, ReadText, Use, XmlNode } from './seedU
  * touches them (a layout on User, a lookup to Group, ...).
  */
 export const BLOCKED_STANDARD_OBJECTS = new Set([
-  'attachment',
-  'businesshours',
-  'contentdocument',
-  'contentdocumentlink',
-  'contentversion',
-  'document',
+  // Email and notification senders: inserting these sends mail or notifies people.
+  'announcement',
+  'brandtemplate',
+  'collaborationgroup',
+  'collaborationgroupmember',
+  'collaborationinvitation',
+  'emailmessage',
+  'emailservicesaddress',
+  'emailservicesfunction',
+  'emailtemplate',
+  'entitysubscription',
+  'feedcomment',
+  'feeditem',
+  'letterhead',
+  'networkmember',
+  'orgwideemailaddress',
+  'topic',
+  'topicassignment',
+  // Code and metadata: inserting these deploys code or changes the org's setup.
+  'apexclass',
+  'apexcomponent',
+  'apexpage',
+  'apextestsuite',
+  'apextrigger',
+  'auradefinitionbundle',
+  'customfield',
+  'customobject',
+  'customtab',
+  'externalstring',
+  'flowdefinitionview',
+  'lightningcomponentbundle',
+  'scontrol',
+  // Access and security: inserting these changes who can see or do what.
+  'fieldpermissions',
   'group',
   'groupmember',
+  'groupshare',
+  'objectpermissions',
   'organization',
+  'packagelicense',
   'permissionset',
   'permissionsetassignment',
+  'permissionsetgroup',
+  'permissionsetgroupcomponent',
+  'permissionsetlicense',
+  'permissionsetlicenseassign',
   'profile',
   'queue',
-  'recordtype',
-  'staticresource',
+  'queuesobject',
+  'setupentityaccess',
   'user',
-  'userrole'
+  'userlicense',
+  'userpackagelicense',
+  'userrole',
+  'usershare',
+  // Territories, communities and sites.
+  'domain',
+  'network',
+  'site',
+  'territory',
+  'territory2',
+  'territory2model',
+  'territory2rule',
+  'territory2type',
+  'userterritory2association',
+  // Files, folders and content libraries.
+  'attachment',
+  'contentasset',
+  'contentbody',
+  'contentdistribution',
+  'contentdocument',
+  'contentdocumentlink',
+  'contentfolder',
+  'contentfolderitem',
+  'contentfolderlink',
+  'contentnote',
+  'contentversion',
+  'contentworkspace',
+  'contentworkspacedoc',
+  'document',
+  'folder',
+  'staticresource',
+  // System-managed: jobs, logs, approvals and other records the platform owns.
+  'apexlog',
+  'asyncapexjob',
+  'authsession',
+  'businesshours',
+  'connectedapplication',
+  'cronjobdetail',
+  'crontrigger',
+  'eventlogfile',
+  'loginhistory',
+  'loginip',
+  'namedcredential',
+  'processdefinition',
+  'processinstance',
+  'processinstancestep',
+  'processinstanceworkitem',
+  'recordtype',
+  'setupaudittrail'
 ]);
 
 /** Objects and fields the project uses, read from its source. All names are lowercased (API names are case-insensitive). */
@@ -60,8 +143,6 @@ export function seedObjectKind(name: string): SeedObjectKind {
   return 'excluded';
 }
 
-/** Valid object/field API name; anything else (formulas, paths, placeholders) is dropped. */
-
 /** The component and its children. A component with malformed children still counts on its own. */
 const walk = (c: SourceComponent): SourceComponent[] => {
   try {
@@ -95,29 +176,58 @@ function createLimiter(limit: number): <T>(task: () => Promise<T>) => Promise<T>
   };
 }
 
-/** Scan-wide file reader: one shared promise per path, bounded concurrency, size cap. Never rejects. */
-function createReader(projectFiles: IProjectFiles, logger?: ILogger): (path: string) => Promise<string> {
+/** Most files and components one scan looks at; past this the rest are skipped with a warning. */
+export const MAX_SCAN_FILES = 50_000;
+
+/**
+ * Cache that only keeps keys marked shared (a path used by more than one
+ * component, like a CustomObject file holding its fields). Everything else is
+ * parsed, used and dropped, so a big project does not stay in memory.
+ */
+class SharedCache<V> extends Map<string, V> {
+  constructor(private readonly shared: ReadonlySet<string>) {
+    super();
+  }
+  override set(key: string, value: V): this {
+    return this.shared.has(key) ? super.set(key, value) : this;
+  }
+}
+
+/** Scan-wide file reader: bounded concurrency, size cap, shared paths cached (see `release`). Never rejects. */
+function createReader(
+  projectFiles: IProjectFiles,
+  shared: ReadonlySet<string>,
+  logger?: ILogger,
+  signal?: AbortSignal
+): { read: (path: string) => Promise<string>; release: (path: string) => void } {
   const cache = new Map<string, Promise<string>>();
   const limit = createLimiter(MAX_CONCURRENT_READS);
-  return path => {
-    let pending = cache.get(path);
-    if (!pending) {
-      pending = limit(async () => {
-        try {
-          const stat = await projectFiles.statPath?.(path);
-          if (stat && stat.size > MAX_FILE_BYTES) {
-            logger?.warn(`Skipping ${path} for seed usage: ${stat.size} bytes exceeds ${MAX_FILE_BYTES}`);
-            return '';
-          }
-          return await projectFiles.readFile!(path);
-        } catch {
-          // missing, unreadable or a folder: treated as no text
+  const load = (path: string): Promise<string> =>
+    limit(async () => {
+      if (signal?.aborted) return '';
+      try {
+        const stat = await projectFiles.statPath?.(path);
+        if (stat && stat.size > MAX_FILE_BYTES) {
+          logger?.warn(`Skipping ${path} for seed usage: ${stat.size} bytes exceeds ${MAX_FILE_BYTES}`);
           return '';
         }
-      });
-      cache.set(path, pending);
-    }
-    return pending;
+        return await projectFiles.readFile!(path);
+      } catch {
+        // missing, unreadable or a folder: treated as no text
+        return '';
+      }
+    });
+  return {
+    read: path => {
+      if (!shared.has(path)) return load(path);
+      let pending = cache.get(path);
+      if (!pending) {
+        pending = load(path);
+        cache.set(path, pending);
+      }
+      return pending;
+    },
+    release: path => void cache.delete(path)
   };
 }
 
@@ -149,6 +259,14 @@ function enumerate(fsPaths: string[], files: string[] | undefined): SourceCompon
   return set.getSourceComponents().toArray().flatMap(walk);
 }
 
+const emptyUsage = (): ProjectUsage => ({
+  customObjects: [],
+  standardObjects: [],
+  definedObjects: [],
+  fieldsInUse: new Map(),
+  localFields: new Map()
+});
+
 /**
  * Find what the project uses, from source only. The scan itself makes no org
  * calls; describe (and the minimal required-parent pull) happens later. A
@@ -162,11 +280,19 @@ function enumerate(fsPaths: string[], files: string[] | undefined): SourceCompon
  * from describe, so objects found this way still insert. Object and field names are
  * lowercased everywhere (API names are case-insensitive).
  * Malformed XML files are logged to `logger` and skipped.
+ *
+ * Each component is read, extracted and dropped in turn (only paths shared by
+ * several components stay cached until their last user is done). What an
+ * extractor finds is recorded per component and applied in component order, so
+ * the result does not depend on read timing. At most {@link MAX_SCAN_FILES}
+ * files and components are looked at. When `signal` aborts, the scan stops and
+ * returns what it has.
  */
 export async function scanProjectUsage(
   fsPaths: string[],
   projectFiles: IProjectFiles,
-  logger?: ILogger
+  logger?: ILogger,
+  signal?: AbortSignal
 ): Promise<ProjectUsage> {
   const names = new Set<string>();
   const defined = new Set<string>();
@@ -205,10 +331,8 @@ export async function scanProjectUsage(
   };
   const use: Use = { object: n => void addObject(n), field: (o, f) => addField(o, f) };
 
-  const readPath = createReader(projectFiles, logger);
-  const xmlCache = new Map<string, XmlNode | undefined>();
-
   let components: SourceComponent[] = [];
+  if (signal?.aborted) return emptyUsage();
   try {
     let files: string[] | undefined;
     if (projectFiles.listFiles) {
@@ -218,19 +342,79 @@ export async function scanProjectUsage(
         logger?.warn(`Could not list project files; falling back to the default scan: ${String(error)}`);
       }
     }
+    if (files && files.length > MAX_SCAN_FILES) {
+      logger?.warn(
+        `Project has ${files.length} files; scanning only the first ${MAX_SCAN_FILES} (sorted) for seed usage`
+      );
+      files = [...files].sort().slice(0, MAX_SCAN_FILES);
+    }
     components = enumerate(fsPaths, files);
+    if (components.length > MAX_SCAN_FILES) {
+      logger?.warn(
+        `Project has ${components.length} components; scanning only the first ${MAX_SCAN_FILES} for seed usage`
+      );
+      components = components.slice(0, MAX_SCAN_FILES);
+    }
   } catch (error) {
     logger?.warn(`Could not scan project source for seed usage: ${String(error)}`);
   }
 
-  // Load in parallel (bounded), extract in component order so results stay deterministic.
-  const loaded = await Promise.all(
-    components.map(async component => {
+  // Which paths more than one component needs: only those stay cached (a CustomObject file shared with its fields).
+  const wanted = components.map(c => {
+    const extractor = EXTRACTORS[c.type.name];
+    return extractor && extractor.needs !== 'none' && projectFiles.readFile ? pathsFor(c, extractor.needs) : [];
+  });
+  const refs = new Map<string, number>();
+  for (const paths of wanted) for (const p of paths) refs.set(p, (refs.get(p) ?? 0) + 1);
+  const shared = new Set([...refs].filter(([, n]) => n > 1).map(([p]) => p));
+  const { read: readPath, release } = createReader(projectFiles, shared, logger, signal);
+  const xmlCache = new SharedCache<XmlNode | undefined>(shared);
+
+  // Per component: read, extract into a list of recorded changes, drop the text. Applied in component order below.
+  const recorded: Array<Array<() => void>> = components.map(() => []);
+  await Promise.all(
+    components.map(async (component, i) => {
+      if (signal?.aborted) return;
       const extractor = EXTRACTORS[component.type.name];
-      const texts = new Map<string, string>();
-      if (!extractor || extractor.needs === 'none' || !projectFiles.readFile) return texts;
-      await Promise.all(pathsFor(component, extractor.needs).map(async p => texts.set(p, await readPath(p))));
-      return texts;
+      const paths = wanted[i];
+      let texts = new Map<string, string>();
+      try {
+        if (!extractor || extractor.needs === 'none') return;
+        await Promise.all(paths.map(async p => texts.set(p, await readPath(p))));
+        if (signal?.aborted) return;
+        const events = recorded[i];
+        const record = (target: Use): Use => ({
+          object: n => void events.push(() => target.object(n)),
+          field: (o, f) => void events.push(() => target.field(o, f))
+        });
+        const read: ReadText = p => (p ? (texts.get(p) ?? '') : '');
+        try {
+          extractor({
+            component,
+            fullName: component.fullName,
+            metadata: record(use),
+            code: record(use),
+            security: record(securityUse),
+            localField: (o, f, def) => void events.push(() => localField(o, f, def)),
+            read,
+            logger,
+            xmlCache
+          });
+        } catch {
+          // One unreadable or odd component must not stop the scan.
+        }
+      } finally {
+        texts = new Map();
+        for (const p of paths) {
+          if (!shared.has(p)) continue;
+          const left = (refs.get(p) ?? 1) - 1;
+          refs.set(p, left);
+          if (left <= 0) {
+            release(p);
+            xmlCache.delete(p);
+          }
+        }
+      }
     })
   );
   components.forEach((component, i) => {
@@ -238,25 +422,8 @@ export async function scanProjectUsage(
       const key = addObject(component.fullName);
       if (key) defined.add(key);
     }
-    const extractor = EXTRACTORS[component.type.name];
-    if (!extractor || extractor.needs === 'none') return;
-    const texts = loaded[i];
-    const read: ReadText = p => (p ? (texts.get(p) ?? '') : '');
-    try {
-      extractor({
-        component,
-        fullName: component.fullName,
-        metadata: use,
-        code: use,
-        security: securityUse,
-        localField,
-        read,
-        logger,
-        xmlCache
-      });
-    } catch {
-      // One unreadable or odd component must not stop the scan.
-    }
+    for (const apply of recorded[i]) apply();
+    recorded[i] = [];
   });
 
   // Apply security fields once, now that every other component is processed. Never adds objects.

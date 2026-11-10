@@ -738,6 +738,52 @@ describe('seed usage extractors', () => {
       return r;
     };
 
+    it('skips @IsTest classes entirely, in any case and form', () => {
+      const body = 'List<Account> a = [SELECT Name FROM Account]; new Ghost__c(Foo__c = 1);';
+      for (const head of [
+        '@IsTest public class T {',
+        '@isTest(SeeAllData=true) public class T {',
+        '@ISTEST\nprivate class T {',
+        'public class T { @IsTest static void m() {',
+        'public class T { static testMethod void m() {'
+      ]) {
+        const r = apex(`${head} ${body} }${head.endsWith('{') && !head.startsWith('@') ? ' }' : ''}`);
+        expect([...r.objects]).toEqual([]);
+        expect(r.fields.size).toBe(0);
+      }
+    });
+
+    it('still counts a non-test class', () => {
+      expect([
+        ...apex('public class C { void m() { List<Account> a = [SELECT Name FROM Account]; } }').objects
+      ]).toEqual(['Account']);
+    });
+
+    it('does not end a SOQL match at "]" inside a literal or an index', () => {
+      const r = apex(
+        "public class C { void m() { x = [SELECT Name, Rating__c FROM Lead__c WHERE Name = ']' AND Id = :ids[0]]; } }"
+      );
+      expect([...r.objects]).toEqual(['Lead__c']);
+      expect(fieldsOf(r, 'Lead__c')).toEqual(['Name', 'Rating__c']);
+    });
+
+    it('reads SOSL RETURNING objects and fields, case-insensitive', () => {
+      const r = apex(
+        "x = [find 'acme' in all fields returning account(Name, Id), Ghost__c(Size__c WHERE Size__c > 1), Contact];"
+      );
+      expect([...r.objects].sort()).toEqual(['Contact', 'Ghost__c', 'account'].sort());
+      expect(fieldsOf(r, 'account')).toEqual(['Name']);
+      expect(fieldsOf(r, 'Ghost__c')).toEqual(['Size__c']);
+    });
+
+    it('stays fast on adversarial bracket input', () => {
+      const start = Date.now();
+      apex('[SELECT '.repeat(20000));
+      apex('[FIND ' + "'".repeat(30000));
+      apex('[FIND x RETURNING ' + 'A('.repeat(20000));
+      expect(Date.now() - start).toBeLessThan(2000);
+    });
+
     it('reads trigger objects', () => {
       expect([...apex('trigger T on Ghost__c (before insert) {}').objects]).toEqual(['Ghost__c']);
     });
@@ -782,6 +828,58 @@ describe('seed usage extractors', () => {
 
     it('reads written-out custom fields', () => {
       expect(fieldsOf(apex('x = Car__c.Price__c;'), 'Car__c')).toEqual(['Price__c']);
+    });
+
+    describe('comment and literal masking', () => {
+      it('ignores commented-out SOQL and constructors', () => {
+        const r = apex('// [SELECT Name FROM Gone__c]\n// new Ghost__c(Foo__c = 1);\nInteger x = 1;');
+        expect([...r.objects]).toEqual([]);
+        expect(r.fields.size).toBe(0);
+      });
+
+      it('ignores block comments across lines', () => {
+        const r = apex('/* a\n [SELECT Name FROM Gone__c]\n new Ghost__c(Foo__c = 1); */\nInteger x = 1;');
+        expect([...r.objects]).toEqual([]);
+      });
+
+      it('does not make field usage from a literal such as a=b', () => {
+        const r = apex("String s = 'a=b'; Foo__c f = new Foo__c(Real__c = 1, Note__c = 'x=y');");
+        expect(fieldsOf(r, 'Foo__c').sort()).toEqual(['Note__c', 'Real__c']);
+        expect(r.fields.has('a')).toBe(false);
+      });
+
+      it('does not treat // inside a string as a comment', () => {
+        const r = apex("String u = 'http://x'; List<Account> a = [SELECT Name FROM Account];");
+        expect([...r.objects]).toEqual(['Account']);
+      });
+
+      it('does not treat a quote inside a comment as a literal start', () => {
+        const r = apex("// it's here\nList<Account> a = [SELECT Name FROM Account WHERE Name = 'x'];");
+        expect([...r.objects]).toEqual(['Account']);
+      });
+
+      it('still counts dynamic Database.query and SOSL literals', () => {
+        expect([...apex("Database.query('SELECT Id FROM Dyn__c');").objects]).toEqual(['Dyn__c']);
+        expect([...apex("Database.countQuery( 'select count() from Cnt__c' );").objects]).toEqual(['Cnt__c']);
+        expect([...apex("String q = 'SELECT Name FROM Lit__c'; run(q);").objects]).toEqual(['Lit__c']);
+        expect([...apex("Search.query('FIND \\'x\\' RETURNING Srch__c(Name__c)');").objects]).toEqual(['Srch__c']);
+      });
+
+      it('does not skip a file when @IsTest only appears in a comment or literal', () => {
+        const r = apex(
+          "// @IsTest\n/* testMethod */ String s = '@IsTest'; List<Account> a = [SELECT Name FROM Account];"
+        );
+        expect([...r.objects]).toEqual(['Account']);
+      });
+
+      it('stays linear on adversarial input', () => {
+        const start = Date.now();
+        apex("'".repeat(200_000));
+        apex('/*'.repeat(100_000));
+        apex('[SELECT '.repeat(20_000));
+        apex("'\\".repeat(100_000));
+        expect(Date.now() - start).toBeLessThan(3000);
+      });
     });
 
     it('ApexClass and ApexTrigger extractors read the content file', () => {
@@ -1017,10 +1115,10 @@ describe('seed usage extractors', () => {
     it('handles escaped quotes inside literals', () => {
       expect(stripSubqueries("A, (SELECT Id FROM C WHERE N = 'it\\'s )') , B")).toBe('A,  , B');
     });
-    it('known limit: brackets inside the query record nothing', () => {
+    it('brackets inside the query (an index) no longer end the match', () => {
       const r = recorder();
-      expect(() => scanApex('[SELECT Name FROM Account WHERE Id IN :ids[0]]', r)).not.toThrow();
-      expect(r.objects.size).toBe(0);
+      scanApex('[SELECT Name FROM Account WHERE Id IN :ids[0]]', r);
+      expect([...r.objects]).toEqual(['Account']);
     });
   });
 

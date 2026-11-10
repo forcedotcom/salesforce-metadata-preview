@@ -38,6 +38,8 @@ export interface DescribeSObjectLike {
   name: string;
   label: string;
   createable: boolean;
+  /** True for list and hierarchy custom settings: config, never seeded. */
+  customSetting?: boolean;
   fields: DescribeFieldLike[];
   recordTypeInfos?: Array<{ recordTypeId: string; available: boolean; master: boolean; active?: boolean }>;
 }
@@ -242,13 +244,13 @@ function requiredParents(describe: DescribeSObjectLike, present: ReadonlySet<str
 
 /** Length of the Name field in the source-built fallback schema. */
 const LOCAL_NAME_LENGTH = 80;
-const LOCAL_TEXT_LENGTH = 255;
 
 /**
  * Fallback schema for a custom object the preview org could not describe
  * (not found by describe, e.g. not deployed yet). Built only from project
- * source, with no further org calls: a required `Name` plus the custom fields
- * the project references, as plain text. No lookups: their targets are unknown.
+ * source, with no further org calls: a required `Name` plus the referenced
+ * custom fields whose type the project source defines as text, date or number.
+ * Fields of any other or unknown type are dropped. No lookups: their targets are unknown.
  */
 export function localSeedObject(
   name: string,
@@ -262,8 +264,9 @@ export function localSeedObject(
     // Lowercased in `fieldsInUse`; only custom fields are safe to write blind.
     if (!lower.endsWith('__c')) continue;
     const def = localFields.get(lower);
+    // Only text, date and number types are modeled. Anything else (checkbox, picklist, lookup,
+    // email, formula, roll-up, unknown) has no definition and is dropped, never defaulted to text.
     if (def) fields.push({ name: lower, label: lower, required: false, ...def });
-    else fields.push({ name: lower, label: lower, kind: 'string', required: false, length: LOCAL_TEXT_LENGTH });
   }
   return { name: name.toLowerCase(), label: name, fields, references: [] };
 }
@@ -275,20 +278,28 @@ export function localSeedObject(
  * Seeds the objects the project defines or references (custom first, then
  * referenced standard objects) plus the required parents of whatever was
  * described (see {@link requiredParents} for the minimal pull: describe only,
- * required lookups only, no setup objects, counted in the cap). Never
+ * required lookups only, no setup objects; exempt from the cap, counted in the describe budget). Never
  * enumerates org objects. A custom object that describe cannot find falls back
  * to the source-built {@link localSeedObject}; a standard one is skipped.
  * Objects the project defines keep every field; everything else keeps only the
  * fields the project references plus required and identity fields. Capped at
  * `maxObjects` in queue order. Objects past the cap or not createable are
  * dropped with a log.
+ *
+ * When `signal` aborts, no further describe wave starts; what was described so far is returned.
+ *
+ * Lookup targets are chosen again at the end against everything actually
+ * described ({@link toSeedObject} via {@link lookupTarget}), so a required
+ * polymorphic lookup whose first-choice target was never described still
+ * points at another described `referenceTo` candidate instead of dropping the child.
  */
 export async function buildSeedObjects(
   connection: Connection,
   usage: Pick<ProjectUsage, 'customObjects' | 'standardObjects' | 'definedObjects' | 'fieldsInUse'> &
     Partial<Pick<ProjectUsage, 'localFields'>>,
   maxObjects: number,
-  logger: ILogger
+  logger: ILogger,
+  signal?: AbortSignal
 ): Promise<SeedObject[]> {
   const lowered = (names: string[]): string[] => names.map(n => n.toLowerCase());
   const defined = new Set(lowered(usage.definedObjects));
@@ -303,55 +314,92 @@ export async function buildSeedObjects(
   const budget = Math.ceil(maxObjects * DESCRIBE_BUDGET_FACTOR);
   let budgetHit = false;
 
-  while (queue.length > 0) {
-    const pending = queue.filter(n => !tried.has(n));
-    if (pending.length === 0) break;
-    if (tried.size >= budget) {
-      budgetHit = true;
-      break;
-    }
-    let room = maxObjects - built();
-    const wave: string[] = [];
-    for (const n of pending) {
-      if (wave.length >= Math.min(DESCRIBE_CONCURRENCY, budget - tried.size)) break;
-      if (pulled.has(n)) wave.push(n);
-      else if (room > 0) {
-        wave.push(n);
-        room--;
+  const drain = async (): Promise<void> => {
+    while (queue.length > 0) {
+      if (signal?.aborted) {
+        logger.warn('Seed describe stopped early: aborted');
+        break;
       }
-    }
-    if (wave.length === 0) break;
-    queue = queue.filter(n => !wave.includes(n) && !tried.has(n));
-    wave.forEach(n => tried.add(n));
-    const results = await Promise.allSettled(
-      wave.map(name => connection.describe(name) as unknown as Promise<DescribeSObjectLike>)
-    );
-    results.forEach((result, i) => {
-      const name = wave[i];
-      if (result.status === 'rejected') {
-        if (seedObjectKind(name) === 'custom') {
-          logger.warn(
-            `Describe failed for ${name} (${messageOf(result.reason)}); using a schema built from project source`
-          );
-          local.set(name, localSeedObject(name, fieldsFor(usage.fieldsInUse, name), localFor(usage.localFields, name)));
-        } else {
-          logger.warn(`Skipping ${name}: describe failed: ${messageOf(result.reason)}`);
+      const pending = queue.filter(n => !tried.has(n));
+      if (pending.length === 0) break;
+      if (tried.size >= budget) {
+        budgetHit = true;
+        break;
+      }
+      let room = maxObjects - built();
+      const wave: string[] = [];
+      for (const n of pending) {
+        if (wave.length >= Math.min(DESCRIBE_CONCURRENCY, budget - tried.size)) break;
+        if (pulled.has(n)) wave.push(n);
+        else if (room > 0) {
+          wave.push(n);
+          room--;
         }
-        return;
       }
-      if (!result.value.createable) {
-        logger.info(`Skipping ${name}: not createable`);
-        return;
+      if (wave.length === 0) break;
+      queue = queue.filter(n => !wave.includes(n) && !tried.has(n));
+      wave.forEach(n => tried.add(n));
+      const results = await Promise.allSettled(
+        wave.map(name => connection.describe(name) as unknown as Promise<DescribeSObjectLike>)
+      );
+      results.forEach((result, i) => {
+        const name = wave[i];
+        if (result.status === 'rejected') {
+          if (seedObjectKind(name) === 'custom') {
+            logger.warn(
+              `Describe failed for ${name} (${messageOf(result.reason)}); using a schema built from project source`
+            );
+            local.set(
+              name,
+              localSeedObject(name, fieldsFor(usage.fieldsInUse, name), localFor(usage.localFields, name))
+            );
+          } else {
+            logger.warn(`Skipping ${name}: describe failed: ${messageOf(result.reason)}`);
+          }
+          return;
+        }
+        if (!result.value.createable) {
+          logger.info(`Skipping ${name}: not createable`);
+          return;
+        }
+        if (result.value.customSetting) {
+          logger.info(`Skipping ${name}: custom setting`);
+          return;
+        }
+        describes.set(name, result.value);
+        const present = new Set([...describes.keys(), ...local.keys(), ...queue]);
+        for (const parent of requiredParents(result.value, present)) {
+          if (tried.has(parent)) continue;
+          if (queue.includes(parent)) continue;
+          queue.push(parent);
+          if (!projectObjects.has(parent)) pulled.add(parent);
+        }
+      });
+    }
+  };
+  await drain();
+  // A required polymorphic lookup whose chosen target was never described (failed, not createable, cut by
+  // the budget) may have other `referenceTo` candidates: try those once so the child is not dropped needlessly.
+  if (!signal?.aborted) {
+    const alternates = new Set<string>();
+    const described = new Set([...describes.keys(), ...local.keys()]);
+    for (const d of describes.values()) {
+      for (const f of d.fields) {
+        const required = !f.nillable && !f.defaultedOnCreate;
+        if (f.type !== 'reference' || !f.createable || !required || f.name === 'OwnerId') continue;
+        const targets = (f.referenceTo ?? []).map(t => t.toLowerCase());
+        if (targets.length < 2 || targets.some(t => described.has(t))) continue;
+        const next = targets.find(t => !tried.has(t) && !queue.includes(t) && seedObjectKind(t) !== 'excluded');
+        if (next) alternates.add(next);
       }
-      describes.set(name, result.value);
-      const present = new Set([...describes.keys(), ...local.keys(), ...queue]);
-      for (const parent of requiredParents(result.value, present)) {
-        if (tried.has(parent)) continue;
-        if (queue.includes(parent)) continue;
-        queue.push(parent);
-        if (!projectObjects.has(parent)) pulled.add(parent);
+    }
+    if (alternates.size > 0) {
+      for (const a of alternates) {
+        queue.push(a);
+        pulled.add(a);
       }
-    });
+      await drain();
+    }
   }
   if (budgetHit) {
     logger.warn(
