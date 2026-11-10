@@ -34,21 +34,91 @@ describe('planSeedOrder', () => {
     expect(plan.insertReferences.get('A')).toEqual([]);
   });
 
-  it('drops an object whose required lookup closes a cycle and keeps unrelated ones', () => {
+  it('drops both members of a required 2-cycle and keeps unrelated ones', () => {
     const plan = planSeedOrder([
       obj('A', [{ field: 'B__c', target: 'B', required: true }]),
       obj('B', [{ field: 'A__c', target: 'A', required: true }]),
       obj('C')
     ]);
-    expect(plan.dropped).toEqual(['B']);
-    expect(plan.order).not.toContain('B');
-    expect([...plan.order].sort()).toEqual(['A', 'C']);
+    expect(plan.dropped).toEqual(['A', 'B']);
+    expect(plan.order).toEqual(['C']);
   });
 
-  it('ignores lookups to objects that are not being seeded', () => {
-    const plan = planSeedOrder([obj('A', [{ field: 'Ghost__c', target: 'Ghost', required: true }])]);
+  it('drops every member of a required 3-cycle', () => {
+    const plan = planSeedOrder([
+      obj('A', [{ field: 'B__c', target: 'B', required: true }]),
+      obj('B', [{ field: 'C__c', target: 'C', required: true }]),
+      obj('C', [{ field: 'A__c', target: 'A', required: true }])
+    ]);
+    expect(plan.dropped).toEqual(['A', 'B', 'C']);
+    expect(plan.order).toEqual([]);
+  });
+
+  it('drops dependents of a dropped object transitively, but not optional dependents', () => {
+    const plan = planSeedOrder([
+      obj('A', [{ field: 'B__c', target: 'B', required: true }]),
+      obj('B', [{ field: 'A__c', target: 'A', required: true }]),
+      obj('D', [{ field: 'A__c', target: 'A', required: true }]),
+      obj('E', [{ field: 'D__c', target: 'D', required: true }]),
+      obj('F', [{ field: 'A__c', target: 'A', required: false }])
+    ]);
+    expect(plan.dropped).toEqual(['A', 'B', 'D', 'E']);
+    expect(plan.order).toEqual(['F']);
+    expect(plan.insertReferences.get('F')).toEqual([]);
+  });
+
+  it('gives the same plan for any input order', () => {
+    const objs = [
+      obj('A', [
+        { field: 'B__c', target: 'B', required: true },
+        { field: 'C__c', target: 'C', required: false }
+      ]),
+      obj('B', [{ field: 'A__c', target: 'A', required: true }]),
+      obj('C', [{ field: 'D__c', target: 'D', required: false }]),
+      obj('D', [{ field: 'C__c', target: 'C', required: false }]),
+      obj('E', [{ field: 'A__c', target: 'A', required: true }])
+    ];
+    const plans = [objs, [...objs].reverse(), [objs[2], objs[4], objs[0], objs[3], objs[1]]].map(planSeedOrder);
+    for (const p of plans.slice(1)) {
+      expect(p.order).toEqual(plans[0].order);
+      expect(p.dropped).toEqual(plans[0].dropped);
+      expect(p.deferred).toEqual(plans[0].deferred);
+    }
+    expect(plans[0].dropped).toEqual(['A', 'B', 'E']);
+  });
+
+  it('records optional edges skipped for a cycle as deferred', () => {
+    const plan = planSeedOrder([
+      obj('A', [{ field: 'B__c', target: 'B', required: false }]),
+      obj('B', [{ field: 'A__c', target: 'A', required: true }])
+    ]);
+    expect(plan.deferred).toEqual([{ object: 'A', field: 'B__c', target: 'B' }]);
+  });
+
+  it('records self-references as deferred', () => {
+    const plan = planSeedOrder([obj('A', [{ field: 'Parent__c', target: 'A', required: false }])]);
+    expect(plan.deferred).toEqual([{ object: 'A', field: 'Parent__c', target: 'A' }]);
+  });
+
+  it('defers nothing when no edge closes a cycle', () => {
+    const plan = planSeedOrder([obj('A', [{ field: 'B__c', target: 'B', required: false }]), obj('B')]);
+    expect(plan.deferred).toEqual([]);
+  });
+
+  it('ignores optional lookups to objects that are not being seeded', () => {
+    const plan = planSeedOrder([obj('A', [{ field: 'Ghost__c', target: 'Ghost', required: false }])]);
     expect(plan.order).toEqual(['A']);
     expect(plan.insertReferences.get('A')).toEqual([]);
+  });
+
+  it('drops an object with a required lookup to an absent target, and its dependents', () => {
+    const plan = planSeedOrder([
+      obj('A', [{ field: 'Ghost__c', target: 'Ghost', required: true }]),
+      obj('B', [{ field: 'A__c', target: 'A', required: true }]),
+      obj('C')
+    ]);
+    expect(plan.dropped).toEqual(['A', 'B']);
+    expect(plan.order).toEqual(['C']);
   });
 
   it('finds a cycle through a chain and a diamond, dropping only the optional edge', () => {
@@ -72,17 +142,26 @@ describe('planSeedOrder', () => {
     expect(plan.insertReferences.get('A')).toEqual([{ field: 'B__c', target: 'B', required: false }]);
   });
 
-  it('walks a shared ancestor only once when checking an optional edge', () => {
-    const plan = planSeedOrder([
-      obj('E', [{ field: 'D__c', target: 'D', required: false }]),
-      obj('D', [
-        { field: 'B__c', target: 'B', required: true },
-        { field: 'C__c', target: 'C', required: true }
-      ]),
-      obj('B', [{ field: 'A__c', target: 'A', required: true }]),
-      obj('C', [{ field: 'A__c', target: 'A', required: true }]),
-      obj('A')
-    ]);
-    expect(plan.order).toEqual(['A', 'B', 'C', 'D', 'E']);
+  it('walks a shared ancestor only once per reachability check', () => {
+    // Layered diamond: 2^14 paths to the bottom, but only 28 distinct nodes.
+    const layers = 14;
+    const objs: SeedObject[] = [];
+    for (let i = 0; i < layers; i++) {
+      const refs =
+        i === layers - 1 ? [] : ['A', 'B'].map(s => ({ field: `f${s}__c`, target: `${s}${i + 1}`, required: true }));
+      objs.push(obj(`A${i}`, refs), obj(`B${i}`, refs));
+    }
+    objs.push(obj('X', [{ field: 'T__c', target: 'A0', required: false }]));
+    const get = jest.spyOn(Map.prototype, 'get');
+    try {
+      const plan = planSeedOrder(objs);
+      expect(plan.order[0]).toBe('A13');
+      expect(plan.order.at(-1)).toBe('X');
+      expect(plan.order).toHaveLength(objs.length);
+      // Each node is expanded once per walk; without the seen-set this explodes past 5k.
+      expect(get.mock.calls.length).toBeLessThan(5000);
+    } finally {
+      get.mockRestore();
+    }
   });
 });

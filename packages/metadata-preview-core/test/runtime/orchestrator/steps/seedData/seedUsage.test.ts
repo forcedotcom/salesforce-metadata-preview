@@ -2,6 +2,7 @@ import { createNodeProjectFiles } from '../../../../helpers/nodeProjectFiles';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { ComponentSet } from '@salesforce/source-deploy-retrieve';
 import {
   BLOCKED_STANDARD_OBJECTS,
   scanProjectUsage,
@@ -9,6 +10,13 @@ import {
 } from '../../../../../src/runtime/orchestrator/steps/seedData/seedUsage';
 
 describe('seedObjectKind', () => {
+  it('excludes mixed-case blocked names (as returned by describe.name) and keeps custom case-insensitive', () => {
+    expect(seedObjectKind('User')).toBe('excluded');
+    expect(seedObjectKind('GROUP')).toBe('excluded');
+    expect(seedObjectKind('PermissionSet')).toBe('excluded');
+    expect(seedObjectKind('CAR__C')).toBe('custom');
+  });
+
   it.each(['Account', 'Contact', 'Opportunity'])('%s is standard', name => {
     expect(seedObjectKind(name)).toBe('standard');
   });
@@ -54,8 +62,10 @@ describe('seedObjectKind', () => {
       'UserRole'
     ];
     expect(blocked).toHaveLength(17);
-    expect([...BLOCKED_STANDARD_OBJECTS].sort()).toEqual(blocked);
+    expect([...BLOCKED_STANDARD_OBJECTS].sort()).toEqual(blocked.map(n => n.toLowerCase()).sort());
     for (const name of blocked) expect(seedObjectKind(name)).toBe('excluded');
+    expect(seedObjectKind('ACCOUNT')).toBe('standard');
+    expect(seedObjectKind('CAR__C')).toBe('custom');
   });
 });
 
@@ -124,7 +134,7 @@ describe('scanProjectUsage', () => {
     );
     write(
       'flows/Case_Flow.flow-meta.xml',
-      `<?xml version="1.0"?><Flow ${NS}><recordLookups><name>Find</name><object>Asset</object><filters><field>SerialNumber</field><operator>EqualTo</operator></filters><queriedFields>Status</queriedFields></recordLookups><start><object>Case</object><filters><field>Origin</field></filters></start><decisions><rules><conditions><leftValueReference>$Record.Reason</leftValueReference></conditions></rules></decisions><formulas><expression>{!$Record.Account.Name}</expression></formulas></Flow>`
+      `<?xml version="1.0"?><Flow ${NS}><recordLookups><name>Find</name><object>Asset</object><filters><field>SerialNumber</field><operator>EqualTo</operator></filters><queriedFields>Status</queriedFields></recordLookups><start><object>Case</object><filters><field>Origin</field></filters></start><decisions><rules><conditions><leftValueReference>$Record.Reason</leftValueReference><rightValueReference>$Record__Prior.Status</rightValueReference></conditions></rules></decisions><formulas><expression>{!$Record.Account.Name}</expression></formulas></Flow>`
     );
   });
 
@@ -133,21 +143,139 @@ describe('scanProjectUsage', () => {
   it('still finds metadata-declared objects but no code usage when the host has no readFile', async () => {
     const usage = await scanProjectUsage([join(root, 'force-app')], createNodeProjectFiles({ readFile: undefined }));
     // Only the object folder name (no file read) survives; Apex/Flow/field usage is gone.
-    expect(usage.customObjects).toEqual(['Car__c']);
+    expect(usage.customObjects).toEqual(['car__c']);
     expect(usage.standardObjects).toEqual([]);
     expect(usage.fieldsInUse.size).toBe(0);
   });
 
   it('finds custom and standard objects and the fields the project uses', async () => {
     const usage = await scanProjectUsage([join(root, 'force-app')], createNodeProjectFiles());
-    expect(usage.customObjects).toEqual(['Car__c']);
-    expect(usage.standardObjects).toEqual(['Account', 'Asset', 'Case', 'Contact', 'Lead', 'Opportunity']);
+    expect(usage.customObjects).toEqual(['car__c']);
+    expect(usage.standardObjects).toEqual(['account', 'asset', 'case', 'contact', 'lead', 'opportunity']);
     // Apex `FROM account` folds into the metadata casing; relationship paths and subqueries are skipped.
-    expect(usage.fieldsInUse.get('Account')).toEqual(new Set(['tier__c', 'name', 'industry', 'rating']));
-    expect(usage.fieldsInUse.get('Contact')).toEqual(new Set(['email']));
-    expect(usage.fieldsInUse.get('Opportunity')).toEqual(new Set(['amount', 'stagename', 'closedate']));
-    expect(usage.fieldsInUse.get('Case')).toEqual(new Set(['priority', 'reason']));
-    expect(usage.fieldsInUse.get('Asset')).toEqual(new Set(['serialnumber', 'status']));
-    expect(usage.fieldsInUse.has('Lead')).toBe(false);
+    expect(usage.fieldsInUse.get('account')).toEqual(new Set(['tier__c', 'name', 'industry', 'rating']));
+    expect(usage.fieldsInUse.get('contact')).toEqual(new Set(['email']));
+    expect(usage.fieldsInUse.get('opportunity')).toEqual(new Set(['amount', 'stagename', 'closedate']));
+    expect(usage.fieldsInUse.get('case')).toEqual(new Set(['priority', 'reason', 'origin', 'status']));
+    expect(usage.fieldsInUse.get('asset')).toEqual(new Set(['serialnumber', 'status']));
+    expect(usage.fieldsInUse.has('lead')).toBe(false);
+  });
+});
+
+describe('scanProjectUsage loading', () => {
+  let root: string;
+  const NS = 'xmlns="http://soap.sforce.com/2006/04/metadata"';
+  const write = (rel: string, content: string): void => {
+    mkdirSync(dirname(join(root, rel)), { recursive: true });
+    writeFileSync(join(root, rel), content);
+  };
+  const logger = () => {
+    const l: any = { debug: jest.fn(), info: jest.fn(), warn: jest.fn(), error: jest.fn() };
+    l.child = () => l;
+    return l;
+  };
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'seed-load-'));
+  });
+  afterEach(() => {
+    rmSync(root, { recursive: true, force: true });
+    jest.restoreAllMocks();
+  });
+
+  it('classifies Apex-only blocked objects as excluded regardless of case, and CAR__C as custom', async () => {
+    write(
+      'force-app/classes/Q.cls',
+      'public class Q { void f(){ List<SObject> a = [SELECT Id FROM USER]; List<SObject> b = [SELECT Id FROM group]; List<SObject> c = [SELECT Name FROM CAR__C]; } }'
+    );
+    write('force-app/classes/Q.cls-meta.xml', `<ApexClass ${NS}><apiVersion>62.0</apiVersion></ApexClass>`);
+    const usage = await scanProjectUsage([join(root, 'force-app')], createNodeProjectFiles());
+    expect(usage.customObjects).toEqual(['car__c']);
+    expect(usage.standardObjects).not.toContain('user');
+    expect(usage.standardObjects).not.toContain('group');
+    expect(usage.customObjects).not.toContain('user');
+  });
+
+  it('never reads a StaticResource (no extractor)', async () => {
+    write(
+      'force-app/staticresources/Logo.resource-meta.xml',
+      `<StaticResource ${NS}><contentType>image/png</contentType></StaticResource>`
+    );
+    write('force-app/staticresources/Logo.png', 'binary');
+    const readFile = jest.fn(async () => '');
+    await scanProjectUsage([join(root, 'force-app')], createNodeProjectFiles({ readFile }));
+    expect(readFile).not.toHaveBeenCalled();
+  });
+
+  it('reads and parses a shared parent xml once for many children', async () => {
+    const alerts = Array.from(
+      { length: 5 },
+      (_, i) => `<alerts><fullName>A${i}</fullName><description>d</description><template>t</template></alerts>`
+    ).join('');
+    write('force-app/workflows/Account.workflow-meta.xml', `<Workflow ${NS}>${alerts}</Workflow>`);
+    const reads: string[] = [];
+    const readFile = jest.fn(async (p: string) => {
+      reads.push(p);
+      return (await import('node:fs')).promises.readFile(p, 'utf8');
+    });
+    await scanProjectUsage([join(root, 'force-app')], createNodeProjectFiles({ readFile }));
+    const wf = reads.filter(p => p.endsWith('Account.workflow-meta.xml'));
+    expect(wf).toHaveLength(1);
+  });
+
+  it('never exceeds 16 concurrent reads', async () => {
+    for (let i = 0; i < 40; i++) {
+      write(`force-app/classes/C${i}.cls`, 'public class C {}');
+      write(`force-app/classes/C${i}.cls-meta.xml`, `<ApexClass ${NS}><apiVersion>62.0</apiVersion></ApexClass>`);
+    }
+    let active = 0;
+    let peak = 0;
+    const readFile = async (): Promise<string> => {
+      active++;
+      peak = Math.max(peak, active);
+      await new Promise(r => setTimeout(r, 2));
+      active--;
+      return '';
+    };
+    await scanProjectUsage([join(root, 'force-app')], createNodeProjectFiles({ readFile }));
+    expect(peak).toBeGreaterThan(1);
+    expect(peak).toBeLessThanOrEqual(16);
+  });
+
+  it('skips an oversize file with a warning', async () => {
+    write(
+      'force-app/classes/Big.cls',
+      'public class Big { void f(){ List<Account> a = [SELECT Name FROM Account]; } }'
+    );
+    write('force-app/classes/Big.cls-meta.xml', `<ApexClass ${NS}><apiVersion>62.0</apiVersion></ApexClass>`);
+    const base = createNodeProjectFiles();
+    const statPath = async (p: string) => ({
+      ...(await base.statPath!(p))!,
+      size: p.endsWith('.cls') ? 5 * 1024 * 1024 : 10
+    });
+    const l = logger();
+    const usage = await scanProjectUsage([join(root, 'force-app')], createNodeProjectFiles({ statPath }), l);
+    expect(usage.standardObjects).not.toContain('account');
+    expect(l.warn).toHaveBeenCalledWith(expect.stringContaining('exceeds'));
+  });
+
+  it('builds a virtual tree when the host provides listFiles', async () => {
+    write('force-app/objects/Car__c/Car__c.object-meta.xml', `<CustomObject ${NS}/>`);
+    const spy = jest.spyOn(ComponentSet, 'fromSource');
+    const listFiles = jest.fn(async () => [join(root, 'force-app/objects/Car__c/Car__c.object-meta.xml')]);
+    const usage = await scanProjectUsage([join(root, 'force-app')], createNodeProjectFiles({ listFiles }));
+    expect(listFiles).toHaveBeenCalledWith([join(root, 'force-app')]);
+    expect(spy.mock.calls[0][0]).toEqual(expect.objectContaining({ tree: expect.anything() }));
+    expect(usage.customObjects).toEqual(['car__c']);
+  });
+
+  it('warns and returns an empty usage when fromSource throws', async () => {
+    jest.spyOn(ComponentSet, 'fromSource').mockImplementation(() => {
+      throw new Error('boom');
+    });
+    const l = logger();
+    const usage = await scanProjectUsage([join(root, 'force-app')], createNodeProjectFiles(), l);
+    expect(usage.customObjects).toEqual([]);
+    expect(usage.standardObjects).toEqual([]);
+    expect(l.warn).toHaveBeenCalledWith(expect.stringContaining('boom'));
   });
 });

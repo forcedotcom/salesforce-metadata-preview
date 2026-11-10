@@ -29,6 +29,42 @@ it to seed preview-org UI as "openable" cheaply; it sits alongside `markDirty()`
 
 The runtime classes (`OrgManager`, `PreviewOrchestrator`, the steps, `OrgUtilsImpl`, `createOrg`, `PluginManager`) are intentionally not part of the public surface — hosts only need the `PreviewEngine` constructor and the interfaces above. `OrgManager` now exposes `hasValidPreviewOrg()` as a network-free query backing the engine method above.
 
+## Seed data: object and field name casing
+
+Salesforce object and field API names are case-insensitive. The seed-data step lowercases all names internally, so `FROM account` in Apex and `referenceTo: ['Account']` in a describe resolve to the same object.
+
+Note: `fieldsInUse` only drives the local-type fallback (when describe fails); described objects populate all fields.
+
+Lowercased structures:
+
+- `ProjectUsage`: `customObjects`, `standardObjects`, `definedObjects`, and the keys of `fieldsInUse` and `localFields` (field names too).
+- `BLOCKED_STANDARD_OBJECTS`; `seedObjectKind` compares case-insensitively.
+- `buildSeedObjects`: describe queue, `tried`, `seedSet`, required-parent targets.
+- `SeedObject.name`, `SeedReference.target` and planner node keys (`planSeedOrder`).
+
+Describe, insert and SOQL accept any case. Field names written to records keep describe casing.
+
+## Seed data: required lookups and describe budget
+
+- A required lookup pulls its target into the seed set (describe + include), even past `maxObjects`, transitively and cycle-safe. If it cannot (target not createable, describe failed, setup object such as User/Group, cycle), the object is dropped, dependents cascade, and all are listed in `plan.dropped`. Dropped objects must be reported as failed by the writer.
+- Polymorphic lookups use one rule (`lookupTarget`): first target already in the set, else first seedable target, else `referenceTo[0]`.
+- Describes are budgeted at `DESCRIBE_BUDGET_FACTOR` (3) x `maxObjects`. Every attempted describe counts, including failed and non-createable ones. At the limit describing stops with one warning. Pulled required parents count toward the budget, not the cap.
+
+### Extractor loading
+
+- Each extractor declares `needs: 'xml' | 'content' | 'bundle' | 'none'`. The scan loads only those paths.
+- The extractor is looked up first. Types without one (StaticResource, CustomLabels, docs, images) are never read and never walked.
+- One scan-wide read cache keyed by path (shared promises) and one parsed-XML cache. A parent file shared by many children (Workflow, SharingRules) is read and parsed once, and a malformed file logs once.
+- Reads run with a concurrency of 16.
+- If `statPath` exists, files over 1 MiB are skipped with a warning.
+- Not done: skipping children of Workflow-like parents. Children still get walked.
+
+### Host contract: `listFiles`
+
+`IProjectFiles.listFiles?(roots: string[]): Promise<string[]>` is optional. It returns all file paths (recursive, files only) under the roots. When present, the seed scan builds an SDR `VirtualTreeContainer` from it, so virtual workspaces and hosts with their own file system work. When absent (or it rejects), the scan uses SDR's node-fs default. SDR still reads `.forceignore` through node fs. Hosts should skip `node_modules` and `.git`, stay inside the roots and guard against symlink loops.
+
+Security metadata (Profile, PermissionSet, MutingPermissionSet) is deferred: it never adds a seed target. The scan collects its object and field permissions separately and, at the end, merges only the fields for objects other extractors already found. The rest are dropped (logged at debug).
+
 ## License
 
 Apache-2.0

@@ -1,9 +1,12 @@
 /**
- * Project-shape abstraction. Hosts tell the engine what to deploy and which
- * permission sets to assign. Deliberately narrow — captures only the two
- * project questions the runtime actually asks, so non-Node hosts (e.g. server
- * hosts streaming metadata from a blob store) can implement it without faking
- * a full filesystem.
+ * Host-implemented access to the project's files. Hosts tell the engine what to
+ * deploy and which permission sets to assign, and optionally how to read, write,
+ * stat and list files. Non-Node hosts (e.g. a server streaming from a blob store)
+ * implement it without faking a full filesystem.
+ *
+ * Required: `getSourcePaths`, `listPermissionSets`.
+ * Optional: `readFile`, `writeFile`, `statPath`, `realPath`, `listFiles`. The SDK
+ * degrades when one is absent (skips the step or falls back) and never fails on it.
  */
 /** Result of {@link IProjectFiles.statPath}. Describes the entry itself (symlinks are not followed). */
 export interface ProjectFileStat {
@@ -56,4 +59,16 @@ export interface IProjectFiles {
    * it cannot be resolved. Optional, same use and fallback as `statPath`.
    */
   realPath?(path: string): Promise<string>;
+  /**
+   * List every file (recursive, files only, absolute or host-native paths) under
+   * the given roots. Lets the seed scan enumerate source through the host's own
+   * file system (virtual workspaces, blob stores) instead of SDR's sync node fs.
+   * Implementations should skip `node_modules` and `.git`, stay inside the roots,
+   * and guard against symlink loops.
+   *
+   * Optional: when absent, the SDK falls back to SDR's default node-fs scan. A
+   * rejection is logged and also falls back. Note SDR still reads `.forceignore`
+   * through node fs.
+   */
+  listFiles?(roots: string[]): Promise<string[]>;
 }

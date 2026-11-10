@@ -249,6 +249,66 @@ export class VSCodeProjectFiles implements IProjectFiles {
   }
 
   /**
+   * Every file under the package roots (recursive, files only). `node_modules` and
+   * `.git` are skipped. Symlinks are followed only when their real path stays inside
+   * the workspace root, and a visited-realpath set stops loops. Unreadable
+   * directories are skipped.
+   */
+  async listFiles(roots: string[]): Promise<string[]> {
+    const folder = vscode.workspace.workspaceFolders?.[0];
+    let realRoot: string | undefined;
+    try {
+      realRoot = folder ? await fs.promises.realpath(folder.uri.fsPath) : undefined;
+    } catch {
+      realRoot = undefined;
+    }
+    const inside = (p: string): boolean => {
+      if (!realRoot) return false;
+      const rel = path.relative(realRoot, p);
+      return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+    };
+    const out: string[] = [];
+    const visited = new Set<string>();
+    const walk = async (dir: string): Promise<void> => {
+      let real: string;
+      try {
+        real = await fs.promises.realpath(dir);
+      } catch {
+        return;
+      }
+      if (!inside(real) || visited.has(real)) return;
+      visited.add(real);
+      let entries: fs.Dirent[];
+      try {
+        entries = await fs.promises.readdir(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const entry of entries) {
+        if (entry.name === 'node_modules' || entry.name === '.git') continue;
+        const full = path.join(dir, entry.name);
+        let isDir = entry.isDirectory();
+        let isFile = entry.isFile();
+        if (entry.isSymbolicLink()) {
+          try {
+            const st = await fs.promises.stat(full);
+            const target = await fs.promises.realpath(full);
+            if (!inside(target)) continue;
+            isDir = st.isDirectory();
+            isFile = st.isFile();
+          } catch {
+            continue;
+          }
+        }
+        if (isDir) await walk(full);
+        else if (isFile) out.push(full);
+      }
+    };
+    for (const root of roots) await walk(root);
+    return out;
+  }
+
+  /**
    * Recursively add the name of every `*.permissionset-meta.xml` under `dir` (suffix
    * stripped) to `names`. Symlinked subdirs are NOT followed (`withFileTypes` reports the
    * link, whose `isDirectory()` is false), which keeps the walk confined but diverges

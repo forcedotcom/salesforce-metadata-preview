@@ -21,5 +21,28 @@ export const createNodeProjectFiles = (overrides: Partial<IProjectFiles> = {}): 
     }
   },
   realPath: async p => fs.realpathSync(p),
+  listFiles: async roots => {
+    const out: string[] = [];
+    const visited = new Set<string>();
+    const walk = (dir: string): void => {
+      let real: string;
+      try {
+        real = fs.realpathSync(dir);
+      } catch {
+        return;
+      }
+      if (visited.has(real)) return;
+      visited.add(real);
+      for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (e.name === 'node_modules' || e.name === '.git') continue;
+        const p = path.join(dir, e.name);
+        const st = e.isSymbolicLink() ? fs.statSync(p, { throwIfNoEntry: false }) : e;
+        if (st?.isDirectory()) walk(p);
+        else if (st?.isFile()) out.push(p);
+      }
+    };
+    roots.forEach(walk);
+    return out;
+  },
   ...overrides
 });

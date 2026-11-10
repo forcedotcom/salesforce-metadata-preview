@@ -1,33 +1,34 @@
-import { ComponentSet, SourceComponent } from '@salesforce/source-deploy-retrieve';
+import { ComponentSet, SourceComponent, VirtualTreeContainer } from '@salesforce/source-deploy-retrieve';
 import { ILogger } from '../../../../sdk/logger';
 import { IProjectFiles } from '../../../../sdk/projectFiles';
-import { EXTRACTORS, ReadText, Use } from './seedUsageExtractors';
+import { isApiName } from './seedNames';
+import { EXTRACTORS, LocalFieldDef, Need, ReadText, Use, XmlNode } from './seedUsageExtractors';
 
 /**
  * Setup and system objects that are never worth seeding, even when the project
  * touches them (a layout on User, a lookup to Group, ...).
  */
 export const BLOCKED_STANDARD_OBJECTS = new Set([
-  'Attachment',
-  'BusinessHours',
-  'ContentDocument',
-  'ContentDocumentLink',
-  'ContentVersion',
-  'Document',
-  'Group',
-  'GroupMember',
-  'Organization',
-  'PermissionSet',
-  'PermissionSetAssignment',
-  'Profile',
-  'Queue',
-  'RecordType',
-  'StaticResource',
-  'User',
-  'UserRole'
+  'attachment',
+  'businesshours',
+  'contentdocument',
+  'contentdocumentlink',
+  'contentversion',
+  'document',
+  'group',
+  'groupmember',
+  'organization',
+  'permissionset',
+  'permissionsetassignment',
+  'profile',
+  'queue',
+  'recordtype',
+  'staticresource',
+  'user',
+  'userrole'
 ]);
 
-/** Objects and fields the project uses, read from its source. */
+/** Objects and fields the project uses, read from its source. All names are lowercased (API names are case-insensitive). */
 export interface ProjectUsage {
   /** Custom objects (`__c`) the project defines or references. */
   customObjects: string[];
@@ -37,6 +38,8 @@ export interface ProjectUsage {
   definedObjects: string[];
   /** Per object, field API names the project references, lowercased. */
   fieldsInUse: Map<string, Set<string>>;
+  /** Per object, typed custom field definitions from project source, keyed by lowercased field name. */
+  localFields: Map<string, Map<string, LocalFieldDef>>;
 }
 
 /** How the seeder treats an sObject API name. */
@@ -51,13 +54,13 @@ export type SeedObjectKind = 'custom' | 'standard' | 'excluded';
  * - `excluded`: everything else; never seeded.
  */
 export function seedObjectKind(name: string): SeedObjectKind {
-  if (name.endsWith('__c')) return 'custom';
-  if (!name.includes('__') && !BLOCKED_STANDARD_OBJECTS.has(name)) return 'standard';
+  const lower = name.toLowerCase();
+  if (lower.endsWith('__c')) return 'custom';
+  if (!lower.includes('__') && !BLOCKED_STANDARD_OBJECTS.has(lower)) return 'standard';
   return 'excluded';
 }
 
 /** Valid object/field API name; anything else (formulas, paths, placeholders) is dropped. */
-const isName = (name: string): boolean => /^[A-Za-z][A-Za-z0-9_]*$/.test(name);
 
 /** The component and its children. A component with malformed children still counts on its own. */
 const walk = (c: SourceComponent): SourceComponent[] => {
@@ -71,30 +74,79 @@ const walk = (c: SourceComponent): SourceComponent[] => {
 /** Code files worth loading from inside an LWC/Aura bundle. */
 const BUNDLE_FILE_RE = /\.(js|ts|html|cmp|app|design)$/;
 
-/**
- * Load the files a component's extractor may read, through `IProjectFiles.readFile`
- * (never `fs`). A host without `readFile`, or an unreadable file, yields no text.
- */
-async function loadTexts(c: SourceComponent, projectFiles: IProjectFiles): Promise<Map<string, string>> {
-  const texts = new Map<string, string>();
-  if (!projectFiles.readFile) return texts;
-  let walked: string[] = [];
-  try {
-    walked = c.walkContent().filter(p => BUNDLE_FILE_RE.test(p));
-  } catch {
-    // no bundle content
+/** Max concurrent file reads in one scan. */
+export const MAX_CONCURRENT_READS = 16;
+/** Files larger than this (xml, content, bundle code) are skipped; generated or minified blobs are not worth parsing. */
+export const MAX_FILE_BYTES = 1024 * 1024;
+
+/** Run async tasks with at most `limit` in flight. */
+function createLimiter(limit: number): <T>(task: () => Promise<T>) => Promise<T> {
+  let active = 0;
+  const waiting: Array<() => void> = [];
+  return async <T>(task: () => Promise<T>): Promise<T> => {
+    if (active >= limit) await new Promise<void>(resolve => waiting.push(resolve));
+    active++;
+    try {
+      return await task();
+    } finally {
+      active--;
+      waiting.shift()?.();
+    }
+  };
+}
+
+/** Scan-wide file reader: one shared promise per path, bounded concurrency, size cap. Never rejects. */
+function createReader(projectFiles: IProjectFiles, logger?: ILogger): (path: string) => Promise<string> {
+  const cache = new Map<string, Promise<string>>();
+  const limit = createLimiter(MAX_CONCURRENT_READS);
+  return path => {
+    let pending = cache.get(path);
+    if (!pending) {
+      pending = limit(async () => {
+        try {
+          const stat = await projectFiles.statPath?.(path);
+          if (stat && stat.size > MAX_FILE_BYTES) {
+            logger?.warn(`Skipping ${path} for seed usage: ${stat.size} bytes exceeds ${MAX_FILE_BYTES}`);
+            return '';
+          }
+          return await projectFiles.readFile!(path);
+        } catch {
+          // missing, unreadable or a folder: treated as no text
+          return '';
+        }
+      });
+      cache.set(path, pending);
+    }
+    return pending;
+  };
+}
+
+/** Paths a component's extractor needs, per its declared `needs`. */
+function pathsFor(c: SourceComponent, needs: Need | Need[]): string[] {
+  const set = new Set(Array.isArray(needs) ? needs : [needs]);
+  const paths: Array<string | undefined> = [];
+  if (set.has('xml')) paths.push(c.xml);
+  if (set.has('content')) paths.push(c.content);
+  if (set.has('bundle')) {
+    try {
+      paths.push(...c.walkContent().filter(p => BUNDLE_FILE_RE.test(p)));
+    } catch {
+      // no bundle content
+    }
   }
-  const paths = [c.xml, c.content, ...walked].filter((p): p is string => !!p);
-  await Promise.all(
-    [...new Set(paths)].map(async p => {
-      try {
-        texts.set(p, await projectFiles.readFile!(p));
-      } catch {
-        // missing, unreadable or a folder: treated as no text
-      }
-    })
-  );
-  return texts;
+  return [...new Set(paths.filter((p): p is string => !!p))];
+}
+
+/**
+ * Enumerate source components. With a host `listFiles`, SDR reads the tree we
+ * give it (so virtual or non-Node file systems work); otherwise SDR uses node
+ * fs. Either way SDR still reads `.forceignore` through node fs.
+ */
+function enumerate(fsPaths: string[], files: string[] | undefined): SourceComponent[] {
+  const set = files
+    ? ComponentSet.fromSource({ fsPaths, tree: VirtualTreeContainer.fromFilePaths(files) })
+    : ComponentSet.fromSource(fsPaths);
+  return set.getSourceComponents().toArray().flatMap(walk);
 }
 
 /**
@@ -107,8 +159,8 @@ async function loadTexts(c: SourceComponent, projectFiles: IProjectFiles): Promi
  *
  * Declarative metadata and code heuristics both feed the same sets. Dynamic or
  * unparseable references are ignored; required fields are always added later
- * from describe, so objects found this way still insert. Object names are
- * matched case-insensitively (Apex is); metadata casing wins over code casing.
+ * from describe, so objects found this way still insert. Object and field names are
+ * lowercased everywhere (API names are case-insensitive).
  * Malformed XML files are logged to `logger` and skipped.
  */
 export async function scanProjectUsage(
@@ -116,45 +168,116 @@ export async function scanProjectUsage(
   projectFiles: IProjectFiles,
   logger?: ILogger
 ): Promise<ProjectUsage> {
-  // Keyed by lowercase name; `names` keeps the display casing.
-  const names = new Map<string, string>();
+  const names = new Set<string>();
   const defined = new Set<string>();
   const fields = new Map<string, Set<string>>();
-  const addObject = (name: string, fromMetadata = false): string | undefined => {
-    if (!isName(name)) return undefined;
+  const localFields = new Map<string, Map<string, LocalFieldDef>>();
+  const addObject = (name: string): string | undefined => {
+    if (!isApiName(name)) return undefined;
     const key = name.toLowerCase();
-    if (fromMetadata || !names.has(key)) names.set(key, name);
+    names.add(key);
     return key;
   };
-  const addField = (object: string, field: string, fromMetadata = false): void => {
-    const key = addObject(object, fromMetadata);
-    if (!key || !isName(field)) return;
+  const addField = (object: string, field: string): void => {
+    const key = addObject(object);
+    if (!key || !isApiName(field)) return;
     if (!fields.has(key)) fields.set(key, new Set());
     fields.get(key)!.add(field.toLowerCase());
   };
-  const metadata: Use = { object: n => void addObject(n, true), field: (o, f) => addField(o, f, true) };
-  const code: Use = { object: n => void addObject(n), field: (o, f) => addField(o, f) };
+  const localField = (object: string, field: string, def: LocalFieldDef): void => {
+    const key = addObject(object);
+    if (!key || !isApiName(field)) return;
+    if (!localFields.has(key)) localFields.set(key, new Map());
+    localFields.get(key)!.set(field.toLowerCase(), def);
+  };
+  // Security metadata (Profile, PermissionSet) is the weakest signal: collected here, merged at the end.
+  const securityFields = new Map<string, Set<string>>();
+  const securityUse: Use = {
+    object: n => {
+      if (isApiName(n) && !securityFields.has(n.toLowerCase())) securityFields.set(n.toLowerCase(), new Set());
+    },
+    field: (o, f) => {
+      if (!isApiName(o) || !isApiName(f)) return;
+      const key = o.toLowerCase();
+      if (!securityFields.has(key)) securityFields.set(key, new Set());
+      securityFields.get(key)!.add(f.toLowerCase());
+    }
+  };
+  const use: Use = { object: n => void addObject(n), field: (o, f) => addField(o, f) };
 
-  const components = ComponentSet.fromSource(fsPaths).getSourceComponents().toArray().flatMap(walk);
-  for (const component of components) {
-    const texts = await loadTexts(component, projectFiles);
-    const read: ReadText = p => (p ? (texts.get(p) ?? '') : '');
+  const readPath = createReader(projectFiles, logger);
+  const xmlCache = new Map<string, XmlNode | undefined>();
+
+  let components: SourceComponent[] = [];
+  try {
+    let files: string[] | undefined;
+    if (projectFiles.listFiles) {
+      try {
+        files = await projectFiles.listFiles(fsPaths);
+      } catch (error) {
+        logger?.warn(`Could not list project files; falling back to the default scan: ${String(error)}`);
+      }
+    }
+    components = enumerate(fsPaths, files);
+  } catch (error) {
+    logger?.warn(`Could not scan project source for seed usage: ${String(error)}`);
+  }
+
+  // Load in parallel (bounded), extract in component order so results stay deterministic.
+  const loaded = await Promise.all(
+    components.map(async component => {
+      const extractor = EXTRACTORS[component.type.name];
+      const texts = new Map<string, string>();
+      if (!extractor || extractor.needs === 'none' || !projectFiles.readFile) return texts;
+      await Promise.all(pathsFor(component, extractor.needs).map(async p => texts.set(p, await readPath(p))));
+      return texts;
+    })
+  );
+  components.forEach((component, i) => {
     if (component.type.name === 'CustomObject') {
-      const key = addObject(component.fullName, true);
+      const key = addObject(component.fullName);
       if (key) defined.add(key);
     }
+    const extractor = EXTRACTORS[component.type.name];
+    if (!extractor || extractor.needs === 'none') return;
+    const texts = loaded[i];
+    const read: ReadText = p => (p ? (texts.get(p) ?? '') : '');
     try {
-      EXTRACTORS[component.type.name]?.({ component, fullName: component.fullName, metadata, code, read, logger });
+      extractor({
+        component,
+        fullName: component.fullName,
+        metadata: use,
+        code: use,
+        security: securityUse,
+        localField,
+        read,
+        logger,
+        xmlCache
+      });
     } catch {
       // One unreadable or odd component must not stop the scan.
     }
-  }
+  });
 
-  const sorted = [...names.values()].sort();
+  // Apply security fields once, now that every other component is processed. Never adds objects.
+  let ignored = 0;
+  for (const [object, secFields] of securityFields) {
+    if (!names.has(object) || (seedObjectKind(object) === 'excluded' && !defined.has(object))) {
+      ignored++;
+      continue;
+    }
+    if (!secFields.size) continue;
+    if (!fields.has(object)) fields.set(object, new Set());
+    for (const f of secFields) fields.get(object)!.add(f);
+  }
+  if (ignored) logger?.debug?.(`Ignored ${ignored} object(s) named only by security metadata for seed usage`);
+
+  const sorted = [...names].sort();
   return {
     customObjects: sorted.filter(n => seedObjectKind(n) === 'custom'),
     standardObjects: sorted.filter(n => seedObjectKind(n) === 'standard'),
-    definedObjects: sorted.filter(n => defined.has(n.toLowerCase())),
-    fieldsInUse: new Map([...fields].map(([key, value]) => [names.get(key)!, value]))
+    definedObjects: sorted.filter(n => defined.has(n)),
+    fieldsInUse: fields,
+    localFields
   };
 }

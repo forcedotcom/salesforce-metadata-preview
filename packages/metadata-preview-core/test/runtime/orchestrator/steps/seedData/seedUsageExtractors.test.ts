@@ -1,6 +1,7 @@
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { isApiName } from '../../../../../src/runtime/orchestrator/steps/seedData/seedNames';
 import { ILogger } from '../../../../../src/sdk/logger';
 import {
   EXTRACTORS,
@@ -9,9 +10,10 @@ import {
   applyRef,
   dashPrefix,
   dotPrefix,
-  isApiName,
   scanApex,
   scanFlow,
+  splitSelect,
+  stripSubqueries,
   allElements,
   allStrings,
   at,
@@ -77,9 +79,14 @@ describe('seed usage extractors', () => {
     walk?: string[];
   }
   /** Run one extractor on a fake component backed by temp files. */
-  const run = (type: string, fullName: string, parts: Parts): { metadata: Recorder; code: Recorder } => {
+  const run = (
+    type: string,
+    fullName: string,
+    parts: Parts
+  ): { metadata: Recorder; code: Recorder; security: Recorder } => {
     const metadata = recorder();
     const code = recorder();
+    const security = recorder();
     const ctx = {
       component: {
         xml: parts.xml === undefined ? undefined : file('meta.xml', wrap(parts.xml)),
@@ -89,10 +96,11 @@ describe('seed usage extractors', () => {
       fullName,
       metadata,
       code,
+      security,
       read
     } as unknown as ExtractContext;
     EXTRACTORS[type](ctx);
-    return { metadata, code };
+    return { metadata, code, security };
   };
 
   describe('helpers', () => {
@@ -180,12 +188,17 @@ describe('seed usage extractors', () => {
         expect(parseXmlText('<r><a></r>', 'x')).toBeUndefined();
       });
 
-      it('logs and skips a file that exceeds the entity expansion limit', () => {
+      it('rejects a file with a DOCTYPE or ENTITY declaration', () => {
         const log = logger();
-        const bomb = `<r><a>${'&amp;'.repeat(50_001)}</a></r>`;
-        expect(parseXmlText(bomb, 'bomb', log)).toBeUndefined();
-        expect(log.warn).toHaveBeenCalledWith(expect.stringContaining('Skipping unparseable XML bomb'));
-        expect(parseXmlText(bomb, 'bomb')).toBeUndefined();
+        const xxe = '<!DOCTYPE r [<!ENTITY a "aaaa"><!ENTITY b "&a;&a;">]><r><x>&b;</x></r>';
+        expect(parseXmlText(xxe, 'evil.xml', log)).toBeUndefined();
+        expect(log.warn).toHaveBeenCalledWith(expect.stringContaining('Skipping XML evil.xml: DOCTYPE'));
+        expect(parseXmlText('<r><!ENTITY a "b"></r>', 'e')).toBeUndefined();
+      });
+
+      it('parses a file with very many built-in entities', () => {
+        const root = parseXmlText(`<r><a>${'&amp;'.repeat(50_001)}</a></r>`, 'big')!;
+        expect(tagValues(root, 'a')[0]).toBe('&'.repeat(50_001));
       });
 
       it('parses an entity-heavy file under the limit', () => {
@@ -221,6 +234,22 @@ describe('seed usage extractors', () => {
           const r = apply(v, 'Account', 'qualified');
           expect(r.objects.size + r.fields.size).toBe(0);
         }
+      });
+
+      it('records nothing for separator-only values in every mode', () => {
+        for (const mode of ['plain', 'qualified', 'loose'] as const) {
+          for (const v of ['.', '..', '$', '.$.']) {
+            const r = apply(v, 'Account', mode);
+            expect(r.objects.size + r.fields.size).toBe(0);
+          }
+        }
+      });
+
+      it('does not abandon later refs after a separator-only value', () => {
+        const r = recorder();
+        for (const v of ['.', '..', '', 'Car__c.Price__c']) applyRef(r, v, 'Account', 'qualified');
+        expect([...r.objects]).toEqual(['Car__c']);
+        expect(fieldsOf(r, 'Car__c')).toEqual(['Price__c']);
       });
 
       it('plain keeps the last segment of a short path on the primary object', () => {
@@ -441,20 +470,37 @@ describe('seed usage extractors', () => {
       ).toEqual(['Status']);
     });
 
-    it.each(['Profile', 'PermissionSet', 'MutingPermissionSet'])('%s reads object and field permissions', type => {
-      const { metadata } = run(type, 'P', {
-        xml: '<objectPermissions><object>Car__c</object></objectPermissions><fieldPermissions><field>Account.Rating</field></fieldPermissions>'
-      });
-      expect([...metadata.objects].sort()).toEqual(['Account', 'Car__c']);
-      expect(fieldsOf(metadata, 'Account')).toEqual(['Rating']);
-    });
+    it.each(['Profile', 'PermissionSet', 'MutingPermissionSet'])(
+      '%s sends permissions only to the security sink',
+      type => {
+        const { metadata, security } = run(type, 'P', {
+          xml: '<objectPermissions><object>Car__c</object></objectPermissions><fieldPermissions><field>Account.Rating</field></fieldPermissions>'
+        });
+        expect([...metadata.objects]).toEqual([]);
+        expect(fieldsOf(metadata, 'Account')).toEqual([]);
+        expect([...security.objects].sort()).toEqual(['Account', 'Car__c']);
+        expect(fieldsOf(security, 'Account')).toEqual(['Rating']);
+      }
+    );
 
     it('Report reads loose fields and custom objects from the report type', () => {
       const { metadata } = run('Report', 'R', {
-        xml: '<columns><field>Car__c.Price__c</field></columns><reportType>Part__c</reportType>'
+        xml: '<columns><field>Car__c.Price__c</field></columns><reportType>CustomEntity$Part__c</reportType>'
       });
       expect([...metadata.objects].sort()).toEqual(['Car__c', 'Part__c']);
       expect(fieldsOf(metadata, 'Car__c')).toEqual(['Price__c']);
+    });
+
+    it.each([
+      ['Opportunity', []],
+      ['Cars_with_Parts__c', []],
+      ['CustomEntity$Car__c', ['Car__c']],
+      ['CustomEntityCustomEntity$Car__c$Part__c', ['Car__c', 'Part__c']],
+      ['AccountCustomEntity$ns__Car__c', ['ns__Car__c']],
+      ['CustomEntity$Ext__x', ['Ext__x']]
+    ])('Report type %s -> %j', (rt, expected) => {
+      const { metadata } = run('Report', 'R', { xml: `<reportType>${rt}</reportType>` });
+      expect([...metadata.objects].sort()).toEqual([...expected].sort());
     });
 
     it('ReportType reads base object and columns', () => {
@@ -481,9 +527,49 @@ describe('seed usage extractors', () => {
       const { metadata } = run('CustomApplication', 'App', {
         xml:
           '<pageOrSobjectType>Lead</pageOrSobjectType><tabs>standard-Account</tabs><tabs>Car__c</tabs>' +
-          '<tabs>MyVfTab</tabs>'
+          '<tabs>standard-home</tabs><tabs>standard-report</tabs><tabs>standard-File</tabs>' +
+          '<tabs>standard-CollaborationGroup</tabs><tabs>MyVfTab</tabs>'
       });
-      expect([...metadata.objects].sort()).toEqual(['Account', 'Car__c', 'Lead']);
+      expect([...metadata.objects].sort()).toEqual(['Car__c', 'Lead']);
+    });
+
+    it('CustomApplication records nothing for standard-* tabs only', () => {
+      const { metadata } = run('CustomApplication', 'App', {
+        xml: '<tabs>standard-home</tabs><tabs>standard-report</tabs><tabs>standard-File</tabs><tabs>standard-Account</tabs>'
+      });
+      expect(metadata.objects.size).toBe(0);
+    });
+
+    it('one throwing ref does not abandon the rest of the component', () => {
+      const metadata = recorder();
+      let calls = 0;
+      const sink: Recorder = {
+        ...metadata,
+        field: (o, f) => {
+          if (calls++ === 0) throw new Error('boom');
+          metadata.field(o, f);
+        }
+      };
+      const warn = jest.fn();
+      const ctx = {
+        component: {
+          xml: file(
+            'meta.xml',
+            wrap(
+              '<entityName>Lead</entityName><fieldName>Bad</fieldName><fieldName>Good</fieldName><fieldName>Also</fieldName>'
+            )
+          )
+        },
+        fullName: 'P',
+        metadata: sink,
+        code: recorder(),
+        security: recorder(),
+        read,
+        logger: { warn }
+      } as unknown as ExtractContext;
+      EXTRACTORS.PathAssistant(ctx);
+      expect(fieldsOf(metadata, 'Lead')).toEqual(['Also', 'Good']);
+      expect(warn).toHaveBeenCalledTimes(1);
     });
 
     it('CustomTab only counts custom object tabs', () => {
@@ -681,6 +767,19 @@ describe('seed usage extractors', () => {
       expect(fieldsOf(r, 'Case')).toEqual(['Status']);
     });
 
+    it('SObjectType forms: case-insensitive, no describe-method false positives', () => {
+      const names = (src: string): string[] => [...apex(src).objects].sort();
+      expect(names('x = Schema.SObjectType.Account;')).toEqual(['Account']);
+      const f = apex('x = SObjectType.Account.Fields.Name;');
+      expect([...f.objects]).toEqual(['Account']);
+      expect(names('x = Account.SObjectType.getDescribe();')).toEqual(['Account']);
+      expect(names('x = Account.sObjectType.newSObject();')).toEqual(['Account']);
+      expect(names('x = Contact.SObjectType;')).toEqual(['Contact']);
+      expect(names('x = schema.sobjecttype.lead;')).toEqual(['lead']);
+      expect(names('x = mySchema.SObjectType.Foo;')).not.toContain('Foo');
+      expect(names('x = x.SObjectType.Account;')).not.toContain('Account');
+    });
+
     it('reads written-out custom fields', () => {
       expect(fieldsOf(apex('x = Car__c.Price__c;'), 'Car__c')).toEqual(['Price__c']);
     });
@@ -855,6 +954,135 @@ describe('seed usage extractors', () => {
       const { code } = run('AuraDefinitionBundle', 'aura', { walk: [cmp, design, empty, js] });
       expect([...code.objects].sort()).toEqual(['Car__c', 'Case', 'Lead']);
       expect(fieldsOf(code, 'Case')).toEqual(['Subject']);
+    });
+  });
+
+  describe('splitSelect', () => {
+    it('plain list, whitespace, newlines, case', () => {
+      expect(splitSelect('  Name ,\n  Industry\n, Rating  ')).toEqual(['Name', 'Industry', 'Rating']);
+      expect(splitSelect('')).toEqual([]);
+    });
+    it('drops aliases and unwraps single-arg functions', () => {
+      expect(splitSelect('Name n, COUNT(Id) cnt, toLabel(Status), FORMAT(Amount) amt, MAX(CloseDate)')).toEqual([
+        'Name',
+        'Id',
+        'Status',
+        'Amount',
+        'CloseDate'
+      ]);
+      expect(splitSelect('convertCurrency(Amount), convertTimezone(CreatedDate)')).toEqual(['Amount', 'CreatedDate']);
+    });
+    it('ignores COUNT(), multi-arg functions, FIELDS(), paths and TYPEOF', () => {
+      expect(splitSelect('COUNT(), fn(a, b), Name')).toEqual(['Name']);
+      expect(splitSelect('FIELDS(ALL)')).toEqual([]);
+      expect(splitSelect('Owner.Name, Name')).toEqual(['Name']);
+      expect(splitSelect('TYPEOF What WHEN Account THEN Phone ELSE Name END, Rating')).toEqual(['Rating']);
+    });
+    it('removes subqueries, including nested and with inner functions', () => {
+      expect(stripSubqueries('A, (SELECT Id FROM Contacts), B')).toBe('A, , B');
+      expect(splitSelect('Name, (SELECT Id, COUNT(Id) c FROM Contacts), Rating')).toEqual(['Name', 'Rating']);
+      expect(splitSelect('Name, (SELECT Id, (SELECT Id FROM Notes) FROM Contacts), Rating')).toEqual([
+        'Name',
+        'Rating'
+      ]);
+    });
+    it('unbalanced parens do not throw or hang', () => {
+      expect(() => splitSelect('Name, (SELECT Id FROM Contacts')).not.toThrow();
+      expect(() => splitSelect('Name), toLabel(Status')).not.toThrow();
+      expect(splitSelect('Name, (SELECT Id FROM Contacts')).toEqual(['Name']);
+    });
+    it('is used by scanApex', () => {
+      const r = recorder();
+      scanApex('[SELECT toLabel(Status), COUNT(Id) cnt, Name n FROM Case]', r);
+      expect(fieldsOf(r, 'Case')).toEqual(['Name', 'Status']);
+    });
+    it('detects a subquery with lots of whitespace after the paren', () => {
+      const r = recorder();
+      scanApex(`[SELECT Name, (${' '.repeat(45)}SELECT Id FROM Contacts) FROM Account]`, r);
+      expect([...r.objects]).toEqual(['Account']);
+      expect(fieldsOf(r, 'Account')).toEqual(['Name']);
+    });
+    it('does not backtrack badly on a long run of whitespace', () => {
+      const r = recorder();
+      const start = Date.now();
+      scanApex('[SELECT' + ' '.repeat(100000) + ']', r);
+      expect(Date.now() - start).toBeLessThan(500);
+    });
+    it('ignores parens inside string literals when stripping subqueries', () => {
+      const r = recorder();
+      scanApex("[SELECT Name, (SELECT Id FROM Contacts WHERE LastName = '(') FROM Account]", r);
+      expect([...r.objects]).toEqual(['Account']);
+      expect(fieldsOf(r, 'Account')).toEqual(['Name']);
+    });
+    it('handles escaped quotes inside literals', () => {
+      expect(stripSubqueries("A, (SELECT Id FROM C WHERE N = 'it\\'s )') , B")).toBe('A,  , B');
+    });
+    it('known limit: brackets inside the query record nothing', () => {
+      const r = recorder();
+      expect(() => scanApex('[SELECT Name FROM Account WHERE Id IN :ids[0]]', r)).not.toThrow();
+      expect(r.objects.size).toBe(0);
+    });
+  });
+
+  describe('markup attributes and flow/report edge cases', () => {
+    const html = (markup: string): Recorder =>
+      run('LightningComponentBundle', 'lwc', { walk: [file('x.html', markup)] }).code;
+
+    it('single quotes, aura names, and lookbehind', () => {
+      const a = html(
+        "<template><lightning-record-form object-api-name='Account' fields='Name'></lightning-record-form></template>"
+      );
+      expect([...a.objects]).toEqual(['Account']);
+      expect(fieldsOf(a, 'Account')).toEqual(['Name']);
+      const bad = html(
+        '<template><lightning-record-form object-api-name="Case" data-fields="Bad" fields={f}></lightning-record-form></template>'
+      );
+      expect(bad.fields.size).toBe(0);
+      expect([
+        ...html('<template><lightning-record-form data-object-api-name="Case"></lightning-record-form></template>')
+          .objects
+      ]).toEqual([]);
+      expect(
+        html("<template><lightning-record-form object-api-name='{x}'></lightning-record-form></template>").objects.size
+      ).toBe(0);
+      expect(
+        html('<template><lightning-record-form object-api-name="{x}"></lightning-record-form></template>').objects.size
+      ).toBe(0);
+    });
+    it('Aura objectApiName single quoted', () => {
+      const cmp = file('g.cmp', "<aura:component><force:recordEdit objectApiName='Account'/></aura:component>");
+      const { code } = run('AuraDefinitionBundle', 'aura', { walk: [cmp] });
+      expect([...code.objects]).toEqual(['Account']);
+    });
+    it('VF single and double quoted standardController', () => {
+      expect([
+        ...run('ApexPage', 'P', { content: "<apex:page standardController='Account'>{!Account.Name}</apex:page>" }).code
+          .objects
+      ]).toEqual(['Account']);
+      expect([...run('ApexPage', 'P', { content: '<apex:page standardController="Account"/>' }).code.objects]).toEqual([
+        'Account'
+      ]);
+    });
+    it('Flow start filters and $Record__Prior', () => {
+      const r = recorder();
+      scanFlow(
+        '<Flow><start><object>Case</object><filters><field>Origin</field></filters></start><formulas><expression>{!$Record__Prior.Status} {!$Record.Account.Name}</expression></formulas></Flow>',
+        r
+      );
+      expect(fieldsOf(r, 'Case')).toEqual(['Origin', 'Status']);
+    });
+    it('ReportType multi-segment paths skip fields', () => {
+      const one = run('ReportType', 'RT', {
+        xml: '<columns><table>Car__c</table><field>Name</field></columns>'
+      }).metadata;
+      expect(fieldsOf(one, 'Car__c')).toEqual(['Name']);
+      for (const t of ['Account.Contacts', 'Car__c.Parts__r']) {
+        const m = run('ReportType', 'RT', {
+          xml: `<columns><table>${t}</table><field>Email</field></columns>`
+        }).metadata;
+        expect(m.objects.size).toBe(1);
+        expect(m.fields.size).toBe(0);
+      }
     });
   });
 });

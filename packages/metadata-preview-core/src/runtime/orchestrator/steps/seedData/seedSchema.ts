@@ -1,7 +1,9 @@
 import { Connection } from '@salesforce/core';
 import { ILogger } from '../../../../sdk/logger';
+import { decodeBase64 } from './decodeBase64';
 import { SeedField, SeedFieldKind, SeedObject, SeedReference } from './seedTypes';
 import { ProjectUsage, seedObjectKind } from './seedUsage';
+import { LocalFieldDef } from './seedUsageExtractors';
 
 /** The slice of a describe field result the seeder reads. */
 export interface DescribeFieldLike {
@@ -23,6 +25,8 @@ export interface DescribeFieldLike {
   externalId?: boolean;
   length?: number;
   precision?: number;
+  /** Digit limit on int fields; describe leaves `precision` at 0 for them. */
+  digits?: number;
   scale?: number;
   referenceTo?: string[];
   /** `validFor`: base64 bitmap over the controller's values, set on dependent picklists. */
@@ -64,11 +68,9 @@ const IDENTITY_FIELDS = new Set(['name', 'firstname', 'lastname', 'subject', 'ti
 /** Compound parents (`BillingAddress`, `Location__c`); their parts are separate fields. */
 const COMPOUND_TYPES = new Set(['address', 'location']);
 
-/** Bit `i` of a describe `validFor` bitmap (most significant bit first). */
-const validForBit = (bitmap: string, i: number): boolean => {
-  const bytes = Buffer.from(bitmap, 'base64');
-  return i >> 3 < bytes.length && (bytes[i >> 3] & (0x80 >> (i % 8))) !== 0;
-};
+/** Bit `i` of a decoded `validFor` bitmap (most significant bit first). */
+const bitSet = (bytes: Uint8Array, i: number): boolean =>
+  i >> 3 < bytes.length && (bytes[i >> 3] & (0x80 >> (i & 7))) !== 0;
 
 /**
  * Dependent picklist rules: value -> controller values it's valid for. Bits
@@ -85,7 +87,9 @@ function dependency(
     controller.type === 'boolean' ? ['false', 'true'] : (controller.picklistValues ?? []).map(p => p.value);
   const rules: Record<string, string[]> = {};
   for (const p of f.picklistValues ?? []) {
-    if (p.active) rules[p.value] = p.validFor ? controllerValues.filter((_, i) => validForBit(p.validFor!, i)) : [];
+    if (!p.active) continue;
+    const bytes = p.validFor ? decodeBase64(p.validFor) : undefined;
+    rules[p.value] = bytes ? controllerValues.filter((_, i) => bitSet(bytes, i)) : [];
   }
   return rules;
 }
@@ -113,9 +117,28 @@ const messageOf = (e: unknown): string => (e instanceof Error ? e.message : Stri
 const DESCRIBE_CONCURRENCY = 5;
 
 /**
+ * Describe calls allowed per `maxObjects`. `maxObjects` caps objects seeded;
+ * this caps every attempted describe (failed, skipped and non-createable ones
+ * included) so a project full of unusable objects cannot eat the step timeout.
+ */
+export const DESCRIBE_BUDGET_FACTOR = 3;
+
+/**
+ * The one rule for which target a lookup uses, shared by {@link toSeedObject}
+ * and {@link requiredParents}: the first `referenceTo` target already in
+ * `present`, else the first that is seedable (could be pulled in), else
+ * `referenceTo[0]`. Names come back lowercased. Undefined when there are none.
+ */
+export function lookupTarget(referenceTo: string[] | undefined, present: ReadonlySet<string>): string | undefined {
+  const targets = (referenceTo ?? []).map(t => t.toLowerCase());
+  return targets.find(t => present.has(t)) ?? targets.find(t => seedObjectKind(t) !== 'excluded') ?? targets[0];
+}
+
+/**
  * Map a describe to a {@link SeedObject}. Keeps only fields the user can set on
- * insert. A reference is kept only when it points at an object in `seedSet`
- * (polymorphic lookups use the first target that is in the set). User lookups
+ * insert. A reference is kept when it points at an object in `seedSet`
+ * (polymorphic lookups: see {@link lookupTarget}); a required one to an object
+ * outside the set is kept too, so the planner drops this object. User lookups
  * and assignable record types are kept separately: they resolve per org at
  * write time, never through the generator.
  *
@@ -144,10 +167,15 @@ export function toSeedObject(
     if (fieldsInUse && !required && !fieldsInUse.has(lower) && !IDENTITY_FIELDS.has(lower)) continue;
 
     if (f.type === 'reference') {
-      const target = (f.referenceTo ?? []).find(t => seedSet.has(t));
-      if (target) references.push({ field: f.name, target, required });
+      const target = lookupTarget(f.referenceTo, seedSet);
+      if (target && seedSet.has(target)) references.push({ field: f.name, target, required });
       // OwnerId defaults to the running user; other User lookups point at the preview user.
-      else if (f.referenceTo?.includes('User') && f.name !== 'OwnerId') userReferences.push(f.name);
+      else if (f.referenceTo?.some(t => t.toLowerCase() === 'user') && f.name !== 'OwnerId')
+        userReferences.push(f.name);
+      // A required lookup to a target that is not seeded can never insert: keep the edge
+      // so the planner drops this object (and its dependents) instead of ignoring it.
+      else if (required && target && f.name !== 'OwnerId' && f.name !== 'RecordTypeId')
+        references.push({ field: f.name, target, required });
       continue;
     }
 
@@ -156,7 +184,8 @@ export function toSeedObject(
 
     const field: SeedField = { name: f.name, label: f.label, kind, required };
     if (f.length) field.length = f.length;
-    if (f.precision) field.precision = f.precision;
+    const precision = kind === 'int' ? f.digits || f.precision : f.precision;
+    if (precision) field.precision = precision;
     if (f.scale !== undefined && (kind === 'double' || kind === 'currency' || kind === 'percent')) {
       field.scale = f.scale;
     }
@@ -175,7 +204,14 @@ export function toSeedObject(
   const recordTypeIds = (describe.recordTypeInfos ?? [])
     .filter(rt => rt.available && !rt.master && rt.active !== false)
     .map(rt => rt.recordTypeId);
-  return { name: describe.name, label: describe.label, fields, references, userReferences, recordTypeIds };
+  return {
+    name: describe.name.toLowerCase(),
+    label: describe.label,
+    fields,
+    references,
+    userReferences,
+    recordTypeIds
+  };
 }
 
 /**
@@ -187,17 +223,18 @@ export function toSeedObject(
  * - setup objects (User, Group, ...) are never pulled; a child needing one
  *   reports "No User records" instead;
  * - parents of parents are followed only while each link is required;
- * - every pulled parent counts toward the `maxObjects` cap.
+ * - pulled parents count toward the describe budget but not the `maxObjects` cap
+ *   (without them the child could not be seeded at all).
  * A custom parent the org cannot describe falls back to the schema built from
  * project source (see {@link localSeedObject}).
  */
-function requiredParents(describe: DescribeSObjectLike): string[] {
+function requiredParents(describe: DescribeSObjectLike, present: ReadonlySet<string>): string[] {
   const out: string[] = [];
   for (const f of describe.fields) {
     if (f.type !== 'reference' || !f.createable) continue;
     const required = !f.nillable && !f.defaultedOnCreate;
-    const target = f.referenceTo?.[0];
-    if (!required || !target) continue;
+    const target = lookupTarget(f.referenceTo, present);
+    if (!required || !target || f.name === 'OwnerId') continue;
     if (seedObjectKind(target) !== 'excluded') out.push(target);
   }
   return out;
@@ -213,16 +250,22 @@ const LOCAL_TEXT_LENGTH = 255;
  * source, with no further org calls: a required `Name` plus the custom fields
  * the project references, as plain text. No lookups: their targets are unknown.
  */
-export function localSeedObject(name: string, fieldsInUse: ReadonlySet<string> = new Set()): SeedObject {
+export function localSeedObject(
+  name: string,
+  fieldsInUse: ReadonlySet<string> = new Set(),
+  localFields: ReadonlyMap<string, LocalFieldDef> = new Map()
+): SeedObject {
   const fields: SeedField[] = [
     { name: 'Name', label: 'Name', kind: 'string', required: true, length: LOCAL_NAME_LENGTH }
   ];
   for (const lower of [...fieldsInUse].sort()) {
     // Lowercased in `fieldsInUse`; only custom fields are safe to write blind.
     if (!lower.endsWith('__c')) continue;
-    fields.push({ name: lower, label: lower, kind: 'string', required: false, length: LOCAL_TEXT_LENGTH });
+    const def = localFields.get(lower);
+    if (def) fields.push({ name: lower, label: lower, required: false, ...def });
+    else fields.push({ name: lower, label: lower, kind: 'string', required: false, length: LOCAL_TEXT_LENGTH });
   }
-  return { name, label: name, fields, references: [] };
+  return { name: name.toLowerCase(), label: name, fields, references: [] };
 }
 
 /**
@@ -242,19 +285,42 @@ export function localSeedObject(name: string, fieldsInUse: ReadonlySet<string> =
  */
 export async function buildSeedObjects(
   connection: Connection,
-  usage: Pick<ProjectUsage, 'customObjects' | 'standardObjects' | 'definedObjects' | 'fieldsInUse'>,
+  usage: Pick<ProjectUsage, 'customObjects' | 'standardObjects' | 'definedObjects' | 'fieldsInUse'> &
+    Partial<Pick<ProjectUsage, 'localFields'>>,
   maxObjects: number,
   logger: ILogger
 ): Promise<SeedObject[]> {
-  const defined = new Set(usage.definedObjects);
+  const lowered = (names: string[]): string[] => names.map(n => n.toLowerCase());
+  const defined = new Set(lowered(usage.definedObjects));
   const describes = new Map<string, DescribeSObjectLike>();
   const local = new Map<string, SeedObject>();
   const tried = new Set<string>();
-  let queue = [...new Set([...usage.customObjects, ...usage.standardObjects])];
+  let queue = [...new Set(lowered([...usage.customObjects, ...usage.standardObjects]))];
+  const projectObjects = new Set(queue);
   const built = (): number => describes.size + local.size;
+  // Required parents pulled in from the org: exempt from `maxObjects`, still bounded by the describe budget.
+  const pulled = new Set<string>();
+  const budget = Math.ceil(maxObjects * DESCRIBE_BUDGET_FACTOR);
+  let budgetHit = false;
 
-  while (queue.length > 0 && built() < maxObjects) {
-    const wave = queue.filter(n => !tried.has(n)).slice(0, Math.min(DESCRIBE_CONCURRENCY, maxObjects - built()));
+  while (queue.length > 0) {
+    const pending = queue.filter(n => !tried.has(n));
+    if (pending.length === 0) break;
+    if (tried.size >= budget) {
+      budgetHit = true;
+      break;
+    }
+    let room = maxObjects - built();
+    const wave: string[] = [];
+    for (const n of pending) {
+      if (wave.length >= Math.min(DESCRIBE_CONCURRENCY, budget - tried.size)) break;
+      if (pulled.has(n)) wave.push(n);
+      else if (room > 0) {
+        wave.push(n);
+        room--;
+      }
+    }
+    if (wave.length === 0) break;
     queue = queue.filter(n => !wave.includes(n) && !tried.has(n));
     wave.forEach(n => tried.add(n));
     const results = await Promise.allSettled(
@@ -267,7 +333,7 @@ export async function buildSeedObjects(
           logger.warn(
             `Describe failed for ${name} (${messageOf(result.reason)}); using a schema built from project source`
           );
-          local.set(name, localSeedObject(name, fieldsFor(usage.fieldsInUse, name)));
+          local.set(name, localSeedObject(name, fieldsFor(usage.fieldsInUse, name), localFor(usage.localFields, name)));
         } else {
           logger.warn(`Skipping ${name}: describe failed: ${messageOf(result.reason)}`);
         }
@@ -278,23 +344,45 @@ export async function buildSeedObjects(
         return;
       }
       describes.set(name, result.value);
-      for (const parent of requiredParents(result.value)) {
-        if (!tried.has(parent) && !queue.includes(parent)) queue.push(parent);
+      const present = new Set([...describes.keys(), ...local.keys(), ...queue]);
+      for (const parent of requiredParents(result.value, present)) {
+        if (tried.has(parent)) continue;
+        if (queue.includes(parent)) continue;
+        queue.push(parent);
+        if (!projectObjects.has(parent)) pulled.add(parent);
       }
     });
   }
-  if (queue.length > 0) {
-    logger.warn(`Seed object cap (${maxObjects}) reached; not seeding: ${queue.join(', ')}`);
+  if (budgetHit) {
+    logger.warn(
+      `Seed describe budget (${budget} = ${DESCRIBE_BUDGET_FACTOR} x maxObjects ${maxObjects}) reached after ${tried.size} describes; not describing: ${queue.filter(n => !tried.has(n)).join(', ')}`
+    );
+  } else {
+    const left = queue.filter(n => !tried.has(n));
+    if (left.length > 0) logger.warn(`Seed object cap (${maxObjects}) reached; not seeding: ${left.join(', ')}`);
   }
 
   const seedSet = new Set([...describes.keys(), ...local.keys()]);
-  const described = [...describes.values()].map(d => {
+  const described = [...describes].map(([key, d]) => {
     // Objects the project defines keep every field; the rest only what the project uses.
-    const all = seedObjectKind(d.name) === 'custom' && defined.has(d.name);
-    return toSeedObject(d, seedSet, all ? undefined : fieldsFor(usage.fieldsInUse, d.name));
+    const all = seedObjectKind(d.name) === 'custom' && defined.has(key);
+    return toSeedObject(d, seedSet, all ? undefined : fieldsFor(usage.fieldsInUse, key));
   });
   return [...described, ...local.values()];
 }
 
-const fieldsFor = (map: ReadonlyMap<string, ReadonlySet<string>>, name: string): ReadonlySet<string> =>
-  map.get(name) ?? new Set();
+const fieldsFor = (map: ReadonlyMap<string, ReadonlySet<string>>, name: string): ReadonlySet<string> => {
+  const out = new Set<string>();
+  for (const [key, fields] of map) {
+    if (key.toLowerCase() === name) fields.forEach(f => out.add(f.toLowerCase()));
+  }
+  return out;
+};
+
+const localFor = (
+  map: ReadonlyMap<string, ReadonlyMap<string, LocalFieldDef>> | undefined,
+  name: string
+): ReadonlyMap<string, LocalFieldDef> | undefined => {
+  for (const [key, fields] of map ?? []) if (key.toLowerCase() === name) return fields;
+  return undefined;
+};

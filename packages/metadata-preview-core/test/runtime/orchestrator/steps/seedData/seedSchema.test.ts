@@ -1,10 +1,13 @@
 import { Connection } from '@salesforce/core';
 import {
   DescribeSObjectLike,
+  DESCRIBE_BUDGET_FACTOR,
   buildSeedObjects,
   localSeedObject,
+  lookupTarget,
   toSeedObject
 } from '../../../../../src/runtime/orchestrator/steps/seedData/seedSchema';
+import { planSeedOrder } from '../../../../../src/runtime/orchestrator/steps/seedData/seedPlanner';
 import { createStubLogger } from '../../../../helpers/loggerTestUtils';
 
 describe('toSeedObject', () => {
@@ -83,16 +86,16 @@ describe('toSeedObject', () => {
   };
 
   it('keeps settable fields, drops system/calculated, and keeps only in-set references', () => {
-    const o = toSeedObject(describe_, new Set(['Child__c', 'Parent__c']));
+    const o = toSeedObject(describe_, new Set(['child__c', 'parent__c']));
     expect(o.fields.map(f => f.name)).toEqual(['Name', 'Stage__c', 'Active__c']);
     expect(o.fields[0]).toMatchObject({ required: true, length: 80 });
     expect(o.fields[1].picklistValues).toEqual(['Open']);
     expect(o.fields[2].required).toBe(false); // defaulted on create
-    expect(o.references).toEqual([{ field: 'Parent__c', target: 'Parent__c', required: true }]);
+    expect(o.references).toEqual([{ field: 'Parent__c', target: 'parent__c', required: true }]);
   });
 
   it('with fieldsInUse, keeps only used, required, and identity fields', () => {
-    const o = toSeedObject(describe_, new Set(['Child__c', 'Parent__c']), new Set(['active__c']));
+    const o = toSeedObject(describe_, new Set(['child__c', 'parent__c']), new Set(['active__c']));
     expect(o.fields.map(f => f.name)).toEqual(['Name', 'Active__c']);
     expect(o.references.map(r => r.field)).toEqual(['Parent__c']); // required, so kept
   });
@@ -129,6 +132,18 @@ describe('buildSeedObjects', () => {
         ref('Lot__c', 'Lot__c', true)
       ]
     },
+    Deal__c: {
+      name: 'Deal__c',
+      label: 'Deal',
+      createable: true,
+      fields: [text('Name'), ref('Account__c', 'Account', true)]
+    },
+    Account: {
+      name: 'Account',
+      label: 'Account',
+      createable: true,
+      fields: [{ ...text('Name'), nillable: false }, text('Fax')]
+    },
     Lot__c: { name: 'Lot__c', label: 'Lot', createable: true, fields: [text('Name')] },
     Contact: {
       name: 'Contact',
@@ -137,6 +152,9 @@ describe('buildSeedObjects', () => {
       fields: [{ ...text('LastName'), nillable: false }, text('Email'), text('Fax'), text('Title')]
     }
   };
+
+  const lookup = (name: string): DescribeSObjectLike | undefined =>
+    describes[Object.keys(describes).find(k => k.toLowerCase() === name.toLowerCase()) ?? ''];
 
   const usage = (
     customObjects: string[],
@@ -151,41 +169,68 @@ describe('buildSeedObjects', () => {
   });
 
   it('describes referenced objects and required parents, skips setup objects, trims objects the project does not define', async () => {
-    const describe = jest.fn(async (name: string) => describes[name]);
+    const describe = jest.fn(async (name: string) => lookup(name));
     const objects = await buildSeedObjects(
       { describe } as unknown as Connection,
-      usage(['Car__c'], ['Contact'], ['Car__c'], { Contact: ['email'] }),
+      usage(['car__c'], ['contact'], ['car__c'], { contact: ['email'] }),
       200,
       createStubLogger()
     );
-    expect(describe.mock.calls.map(c => c[0]).sort()).toEqual(['Car__c', 'Contact', 'Lot__c']);
+    expect(describe.mock.calls.map(c => c[0]).sort()).toEqual(['car__c', 'contact', 'lot__c']);
     const byName = new Map(objects.map(o => [o.name, o]));
     // Defined in the project: all fields. Lookup to Contact is seeded because Contact is referenced.
-    expect(byName.get('Car__c')!.fields.map(f => f.name)).toEqual(['Name', 'Notes__c']);
-    expect(byName.get('Car__c')!.references.map(r => r.target)).toEqual(['Contact', 'Lot__c']);
+    expect(byName.get('car__c')!.fields.map(f => f.name)).toEqual(['Name', 'Notes__c']);
+    expect(byName.get('car__c')!.references.map(r => r.target)).toEqual(['contact', 'lot__c']);
     // Not defined in the project: only used + required + identity fields.
-    expect(byName.get('Contact')!.fields.map(f => f.name)).toEqual(['LastName', 'Email', 'Title']);
+    expect(byName.get('contact')!.fields.map(f => f.name)).toEqual(['LastName', 'Email', 'Title']);
     // Lot__c is a required parent, not defined in the project: identity field Name only.
-    expect(byName.get('Lot__c')!.fields.map(f => f.name)).toEqual(['Name']);
+    expect(byName.get('lot__c')!.fields.map(f => f.name)).toEqual(['Name']);
   });
 
   it('does not describe an optional standard lookup target the project never references', async () => {
-    const describe = jest.fn(async (name: string) => describes[name]);
+    const describe = jest.fn(async (name: string) => lookup(name));
     await buildSeedObjects(
       { describe } as unknown as Connection,
-      usage(['Car__c'], [], ['Car__c']),
+      usage(['car__c'], [], ['car__c']),
       200,
       createStubLogger()
     );
-    expect(describe.mock.calls.map(c => c[0]).sort()).toEqual(['Car__c', 'Lot__c']);
+    expect(describe.mock.calls.map(c => c[0]).sort()).toEqual(['car__c', 'lot__c']);
+  });
+
+  it('resolves a code-only lowercase name against referenceTo and seeds the object once', async () => {
+    const describe = jest.fn(async (name: string) => lookup(name));
+    const objects = await buildSeedObjects(
+      { describe } as unknown as Connection,
+      usage(['deal__c'], ['account'], [], { account: ['fax'] }),
+      200,
+      createStubLogger()
+    );
+    expect(describe.mock.calls.map(c => c[0]).sort()).toEqual(['account', 'deal__c']);
+    expect(objects.filter(o => o.name === 'account')).toHaveLength(1);
+    expect(objects.find(o => o.name === 'deal__c')!.references).toEqual([
+      { field: 'Account__c', target: 'account', required: true }
+    ]);
+    expect(objects.find(o => o.name === 'account')!.fields.map(f => f.name)).toEqual(['Name', 'Fax']);
+  });
+
+  it('collapses mixed-case duplicates into one describe', async () => {
+    const describe = jest.fn(async (name: string) => lookup(name));
+    await buildSeedObjects(
+      { describe } as unknown as Connection,
+      usage(['Car__c', 'car__c'], ['Contact', 'contact']),
+      200,
+      createStubLogger()
+    );
+    expect(describe.mock.calls.map(c => c[0]).sort()).toEqual(['car__c', 'contact', 'lot__c']);
   });
 
   it('never enumerates org objects', async () => {
-    const describe = jest.fn(async (name: string) => describes[name]);
+    const describe = jest.fn(async (name: string) => lookup(name));
     const describeGlobal = jest.fn();
     await buildSeedObjects(
       { describe, describeGlobal } as unknown as Connection,
-      usage(['Car__c']),
+      usage(['car__c']),
       200,
       createStubLogger()
     );
@@ -194,45 +239,165 @@ describe('buildSeedObjects', () => {
 
   it('honors the object cap', async () => {
     const capped = await buildSeedObjects(
-      { describe: jest.fn(async (name: string) => describes[name]) } as unknown as Connection,
-      usage(['Car__c'], ['Contact']),
+      { describe: jest.fn(async (name: string) => lookup(name)) } as unknown as Connection,
+      usage(['car__c'], ['contact']),
       2,
       createStubLogger()
     );
-    expect(capped.map(o => o.name)).toEqual(['Car__c', 'Contact']);
+    // Car__c's required parent Lot__c is pulled in beyond the cap of 2: 3 objects.
+    expect(capped.map(o => o.name).sort()).toEqual(['car__c', 'contact', 'lot__c']);
+  });
+
+  it('pulls required parents transitively, beyond the cap', async () => {
+    const chain: Record<string, DescribeSObjectLike> = {
+      a__c: { name: 'A__c', label: 'A', createable: true, fields: [text('Name'), ref('B__c', 'B__c', true)] },
+      b__c: { name: 'B__c', label: 'B', createable: true, fields: [text('Name'), ref('C__c', 'C__c', true)] },
+      c__c: { name: 'C__c', label: 'C', createable: true, fields: [text('Name')] }
+    };
+    const objects = await buildSeedObjects(
+      { describe: jest.fn(async (n: string) => chain[n]) } as unknown as Connection,
+      usage(['a__c']),
+      1,
+      createStubLogger()
+    );
+    expect(objects.map(o => o.name).sort()).toEqual(['a__c', 'b__c', 'c__c']);
+  });
+
+  it('handles a cycle of required parents without hanging', async () => {
+    const cyc: Record<string, DescribeSObjectLike> = {
+      a__c: { name: 'A__c', label: 'A', createable: true, fields: [text('Name'), ref('B__c', 'B__c', true)] },
+      b__c: { name: 'B__c', label: 'B', createable: true, fields: [text('Name'), ref('A__c', 'A__c', true)] }
+    };
+    const describe = jest.fn(async (n: string) => cyc[n]);
+    const objects = await buildSeedObjects(
+      { describe } as unknown as Connection,
+      usage(['a__c']),
+      200,
+      createStubLogger()
+    );
+    expect(describe).toHaveBeenCalledTimes(2);
+    expect(objects).toHaveLength(2);
+    expect(planSeedOrder(objects).dropped).toEqual(['a__c', 'b__c']);
+  });
+
+  it('drops a child whose required parent is not createable, with its dependents, in plan.dropped', async () => {
+    const d: Record<string, DescribeSObjectLike> = {
+      kid__c: { name: 'Kid__c', label: 'K', createable: true, fields: [text('Name'), ref('P__c', 'Par__c', true)] },
+      gk__c: { name: 'Gk__c', label: 'G', createable: true, fields: [text('Name'), ref('K__c', 'Kid__c', true)] },
+      par__c: { name: 'Par__c', label: 'P', createable: false, fields: [text('Name')] }
+    };
+    const objects = await buildSeedObjects(
+      { describe: jest.fn(async (n: string) => d[n]) } as unknown as Connection,
+      usage(['kid__c', 'gk__c']),
+      200,
+      createStubLogger()
+    );
+    const plan = planSeedOrder(objects);
+    expect(plan.dropped).toEqual(['gk__c', 'kid__c']);
+    expect(plan.order).toEqual([]);
+  });
+
+  it('does not pull an excluded required target (user) and drops the child', async () => {
+    const d: Record<string, DescribeSObjectLike> = {
+      x__c: { name: 'X__c', label: 'X', createable: true, fields: [text('Name'), ref('U__c', 'Group', true)] }
+    };
+    const describe = jest.fn(async (n: string) => d[n]);
+    const objects = await buildSeedObjects(
+      { describe } as unknown as Connection,
+      usage(['x__c']),
+      200,
+      createStubLogger()
+    );
+    expect(describe.mock.calls.map(c => c[0])).toEqual(['x__c']);
+    expect(planSeedOrder(objects).dropped).toEqual(['x__c']);
+  });
+
+  it('uses one polymorphic rule in toSeedObject and requiredParents', async () => {
+    const poly = (referenceTo: string[]) => ({ ...ref('W__c', 'x', true), referenceTo });
+    const d: Record<string, DescribeSObjectLike> = {
+      w__c: {
+        name: 'W__c',
+        label: 'W',
+        createable: true,
+        fields: [text('Name'), poly(['Group', 'Lot__c', 'Account'])]
+      },
+      lot__c: describes.Lot__c
+    };
+    const describe = jest.fn(async (n: string) => d[n]);
+    const objects = await buildSeedObjects(
+      { describe } as unknown as Connection,
+      usage(['w__c']),
+      200,
+      createStubLogger()
+    );
+    // Group is excluded, so the first seedable target (Lot__c) is pulled and wired.
+    expect(describe.mock.calls.map(c => c[0]).sort()).toEqual(['lot__c', 'w__c']);
+    expect(objects.find(o => o.name === 'w__c')!.references).toEqual([
+      { field: 'W__c', target: 'lot__c', required: true }
+    ]);
+    expect(lookupTarget(['Group', 'Lot__c', 'Account'], new Set())).toBe('lot__c');
+    expect(lookupTarget(['Lot__c', 'Account'], new Set(['account']))).toBe('account');
+    expect(lookupTarget(['Group'], new Set())).toBe('group');
+  });
+
+  describe('describe budget', () => {
+    const failing = (names: string[]) =>
+      jest.fn(async (n: string) => {
+        if (names.includes(n)) throw new Error('boom');
+        return { name: n, label: n, createable: false, fields: [] } as DescribeSObjectLike;
+      });
+    const many = Array.from({ length: 12 }, (_, i) => `o${String(i).padStart(2, '0')}__c`);
+
+    it('stops describing at 3 x maxObjects and warns once; failed and non-createable count', async () => {
+      const logger = createStubLogger();
+      const describe = failing([]);
+      await buildSeedObjects({ describe } as unknown as Connection, usage(many), 2, logger);
+      expect(DESCRIBE_BUDGET_FACTOR).toBe(3);
+      expect(describe).toHaveBeenCalledTimes(6);
+      const budgetWarns = (logger.warn as jest.Mock).mock.calls.filter(c => String(c[0]).includes('describe budget'));
+      expect(budgetWarns).toHaveLength(1);
+      expect(budgetWarns[0][0]).toContain('6');
+    });
+
+    it('does not change behavior below the budget', async () => {
+      const logger = createStubLogger();
+      const describe = jest.fn(async (n: string) => lookup(n));
+      await buildSeedObjects({ describe } as unknown as Connection, usage(['car__c']), 200, logger);
+      expect((logger.warn as jest.Mock).mock.calls.filter(c => String(c[0]).includes('budget'))).toHaveLength(0);
+    });
   });
 
   it('falls back to a source-built schema for a custom object describe cannot find, and skips a standard one', async () => {
     const logger = createStubLogger();
     const describe = jest.fn(async (name: string) => {
-      if (name === 'Ghost__c' || name === 'Contact') throw new Error('NOT_FOUND');
-      return describes[name];
+      if (name === 'ghost__c' || name === 'contact') throw new Error('NOT_FOUND');
+      return lookup(name);
     });
     const objects = await buildSeedObjects(
       { describe } as unknown as Connection,
-      usage(['Ghost__c'], ['Contact'], [], { Ghost__c: ['color__c', 'name', 'standardthing'] }),
+      usage(['ghost__c'], ['contact'], [], { ghost__c: ['color__c', 'name', 'standardthing'] }),
       200,
       logger
     );
-    expect(objects.map(o => o.name)).toEqual(['Ghost__c']);
+    expect(objects.map(o => o.name)).toEqual(['ghost__c']);
     expect(objects[0].fields.map(f => f.name)).toEqual(['Name', 'color__c']);
-    expect(logger.warn).toHaveBeenCalledWith('Skipping Contact: describe failed: NOT_FOUND');
+    expect(logger.warn).toHaveBeenCalledWith('Skipping contact: describe failed: NOT_FOUND');
   });
 
   it('wires a lookup to a source-built object', async () => {
     const describe = jest.fn(async (name: string) => {
-      if (name === 'Lot__c') throw new Error('NOT_FOUND');
-      return describes[name];
+      if (name === 'lot__c') throw new Error('NOT_FOUND');
+      return lookup(name);
     });
     const objects = await buildSeedObjects(
       { describe } as unknown as Connection,
-      usage(['Car__c']),
+      usage(['car__c']),
       200,
       createStubLogger()
     );
-    const car = objects.find(o => o.name === 'Car__c')!;
-    expect(car.references.map(r => r.target)).toContain('Lot__c');
-    expect(objects.map(o => o.name)).toContain('Lot__c');
+    const car = objects.find(o => o.name === 'car__c')!;
+    expect(car.references.map(r => r.target)).toContain('lot__c');
+    expect(objects.map(o => o.name)).toContain('lot__c');
   });
 
   it('logs a failed standard describe as text, not an error object', async () => {
@@ -240,8 +405,8 @@ describe('buildSeedObjects', () => {
     const describe = jest.fn(async () => {
       throw new Error('no access');
     });
-    await buildSeedObjects({ describe } as unknown as Connection, usage([], ['Contact']), 200, logger);
-    expect(logger.warn).toHaveBeenCalledWith('Skipping Contact: describe failed: no access');
+    await buildSeedObjects({ describe } as unknown as Connection, usage([], ['contact']), 200, logger);
+    expect(logger.warn).toHaveBeenCalledWith('Skipping contact: describe failed: no access');
   });
 });
 
@@ -251,6 +416,24 @@ describe('localSeedObject', () => {
     expect(o.fields.map(f => f.name)).toEqual(['Name', 'color__c']);
     expect(o.fields[0].required).toBe(true);
     expect(o.references).toEqual([]);
+  });
+
+  it('uses local typed definitions and falls back to 255 text otherwise', () => {
+    const o = localSeedObject(
+      'Ghost__c',
+      new Set(['qty__c', 'day__c', 'txt__c', 'pick__c', 'none__c']),
+      new Map([
+        ['qty__c', { kind: 'double' as const, precision: 8, scale: 2 }],
+        ['day__c', { kind: 'date' as const }],
+        ['txt__c', { kind: 'string' as const, length: 40 }]
+      ])
+    );
+    const by = (n: string) => o.fields.find(f => f.name === n);
+    expect(by('qty__c')).toMatchObject({ kind: 'double', precision: 8, scale: 2, required: false });
+    expect(by('day__c')?.kind).toBe('date');
+    expect(by('txt__c')).toMatchObject({ kind: 'string', length: 40 });
+    expect(by('pick__c')).toMatchObject({ kind: 'string', length: 255 });
+    expect(by('none__c')).toMatchObject({ kind: 'string', length: 255 });
   });
 });
 
@@ -361,5 +544,29 @@ describe('fields the seeder cannot or may not write', () => {
       validFor: { NY: ['US'], ON: ['CA'] }
     });
     expect(byName.get('Tier__c')!.validFor).toEqual({ Gold: ['true'], None: ['false'] });
+  });
+});
+
+describe('int digits', () => {
+  const run = (type: string, extra: Record<string, unknown>) =>
+    toSeedObject(
+      {
+        name: 'X__c',
+        label: 'X',
+        createable: true,
+        fields: [
+          { name: 'N__c', label: 'N', type, createable: true, nillable: true, defaultedOnCreate: false, ...extra }
+        ]
+      },
+      new Set()
+    ).fields[0];
+  it('uses digits for int when precision is 0', () => {
+    expect(run('int', { digits: 9, precision: 0 }).precision).toBe(9);
+  });
+  it('keeps precision for int without digits', () => {
+    expect(run('int', { precision: 7 }).precision).toBe(7);
+  });
+  it('leaves double alone', () => {
+    expect(run('double', { digits: 9, precision: 18, scale: 2 }).precision).toBe(18);
   });
 });

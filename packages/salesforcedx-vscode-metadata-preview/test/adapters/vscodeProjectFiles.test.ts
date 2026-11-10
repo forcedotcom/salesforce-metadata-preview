@@ -8,7 +8,7 @@ jest.mock('fs', () => ({
   readdirSync: jest.fn(),
   readFileSync: jest.fn(),
   realpathSync: jest.fn(),
-  promises: { readFile: jest.fn() }
+  promises: { readFile: jest.fn(), realpath: jest.fn(), readdir: jest.fn(), stat: jest.fn() }
 }));
 
 // Workspace root for every fixture. path.resolve makes it absolute on BOTH OSes ('/workspace'
@@ -599,6 +599,70 @@ describe('VSCodeProjectFiles', () => {
       (fs.promises.readFile as jest.Mock).mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
       const files = new VSCodeProjectFiles();
       await expect(files.readFile('/nope.xml')).rejects.toThrow('ENOENT');
+    });
+  });
+
+  describe('listFiles', () => {
+    const D = (name: string, extra: Record<string, boolean> = {}) => ({
+      name,
+      isDirectory: () => true,
+      isFile: () => false,
+      isSymbolicLink: () => false,
+      ...extra
+    });
+    const F = (name: string) => ({
+      name,
+      isDirectory: () => false,
+      isFile: () => true,
+      isSymbolicLink: () => false
+    });
+    const L = (name: string) => ({
+      name,
+      isDirectory: () => false,
+      isFile: () => false,
+      isSymbolicLink: () => true
+    });
+    const tree = (t: Record<string, unknown[]>, real: Record<string, string> = {}): void => {
+      (fs.promises.realpath as jest.Mock).mockImplementation(async (p: string) => real[p] ?? p);
+      (fs.promises.readdir as jest.Mock).mockImplementation(async (p: string) => {
+        const e = t[p];
+        if (!e) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+        return e;
+      });
+      (fs.promises.stat as jest.Mock).mockImplementation(async (p: string) => ({
+        isDirectory: () => p in t,
+        isFile: () => !(p in t)
+      }));
+    };
+    const root = path.join(WORKSPACE, 'force-app');
+
+    it('lists files recursively and skips node_modules and .git', async () => {
+      tree({
+        [root]: [F('a.cls'), D('sub'), D('node_modules'), D('.git')],
+        [path.join(root, 'sub')]: [F('b.xml')]
+      });
+      const result = await new VSCodeProjectFiles().listFiles([root]);
+      expect(result.sort()).toEqual([path.join(root, 'a.cls'), path.join(root, 'sub', 'b.xml')].sort());
+    });
+
+    it('does not follow a symlink whose real path escapes the workspace', async () => {
+      const evil = path.join(root, 'evil');
+      tree({ [root]: [F('a.cls'), L('evil')], [evil]: [F('secret')] }, { [evil]: path.resolve('/etc') });
+      const result = await new VSCodeProjectFiles().listFiles([root]);
+      expect(result).toEqual([path.join(root, 'a.cls')]);
+    });
+
+    it('terminates on a symlink loop', async () => {
+      const loop = path.join(root, 'loop');
+      tree({ [root]: [F('a.cls'), L('loop')], [loop]: [F('x')] }, { [loop]: root });
+      const result = await new VSCodeProjectFiles().listFiles([root]);
+      expect(result).toEqual([path.join(root, 'a.cls')]);
+    });
+
+    it('skips an unreadable directory', async () => {
+      tree({ [root]: [D('gone'), F('a.cls')] });
+      const result = await new VSCodeProjectFiles().listFiles([root]);
+      expect(result).toEqual([path.join(root, 'a.cls')]);
     });
   });
 });
