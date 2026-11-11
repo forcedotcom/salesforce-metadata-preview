@@ -1,0 +1,73 @@
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
+import * as vscode from 'vscode';
+import { VSCodeProjectFiles } from '../../src/adapters/vscodeProjectFiles';
+
+// Real filesystem, no fs mocking (the sibling vscodeProjectFiles.test.ts mocks `fs` file-wide).
+describe('VSCodeProjectFiles.writeFile on a real temp dir', () => {
+  let root: string;
+  const leftovers = (dir: string) => fs.readdirSync(dir).filter(n => n.endsWith('.tmp'));
+
+  beforeEach(() => {
+    root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'vscode-pf-')));
+    (vscode.workspace as any).workspaceFolders = [{ uri: { fsPath: root } }];
+  });
+  afterEach(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  it('writes the content (creating folders), with mode 0o600 and no leftover temp file', async () => {
+    const target = path.join(root, '.seed-plan', 'Account.json');
+    await new VSCodeProjectFiles().writeFile(target, '{"a":1}');
+    expect(fs.readFileSync(target, 'utf8')).toBe('{"a":1}');
+    if (process.platform !== 'win32') expect(fs.statSync(target).mode & 0o777).toBe(0o600);
+    expect(fs.readdirSync(path.dirname(target))).toEqual(['Account.json']);
+  });
+
+  it('overwrites an existing file atomically', async () => {
+    const target = path.join(root, 'a.json');
+    const files = new VSCodeProjectFiles();
+    await files.writeFile(target, 'one');
+    await files.writeFile(target, 'two');
+    expect(fs.readFileSync(target, 'utf8')).toBe('two');
+    expect(fs.readdirSync(root)).toEqual(['a.json']);
+  });
+
+  it('leaves no temp file after a forced failure (final path is a directory)', async () => {
+    const target = path.join(root, 'blocked');
+    fs.mkdirSync(target);
+    await expect(new VSCodeProjectFiles().writeFile(target, 'x')).rejects.toThrow();
+    expect(leftovers(root)).toEqual([]);
+    expect(fs.readdirSync(root)).toEqual(['blocked']);
+    expect(fs.statSync(target).isDirectory()).toBe(true);
+  });
+
+  it('accepts a workspace folder opened through a symlink (root itself may be a symlink)', async () => {
+    const link = path.join(os.tmpdir(), `vscode-pf-link-${process.pid}-${Date.now()}`);
+    fs.symlinkSync(root, link);
+    try {
+      // The folder is opened by its symlink path; the target is built from the real path, as the SDK does.
+      (vscode.workspace as any).workspaceFolders = [{ uri: { fsPath: link } }];
+      const target = path.join(fs.realpathSync(link), '.seed-plan', 'Account.json');
+      await new VSCodeProjectFiles().writeFile(target, '{"a":1}');
+      expect(fs.readFileSync(path.join(root, '.seed-plan', 'Account.json'), 'utf8')).toBe('{"a":1}');
+    } finally {
+      fs.rmSync(link, { force: true });
+    }
+  });
+
+  it('still refuses a symlinked directory below a symlinked workspace root', async () => {
+    const outside = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'vscode-pf-out-')));
+    const link = path.join(os.tmpdir(), `vscode-pf-link2-${process.pid}-${Date.now()}`);
+    fs.symlinkSync(root, link);
+    try {
+      fs.symlinkSync(outside, path.join(root, '.seed-plan'));
+      (vscode.workspace as any).workspaceFolders = [{ uri: { fsPath: link } }];
+      const target = path.join(fs.realpathSync(link), '.seed-plan', 'Account.json');
+      await expect(new VSCodeProjectFiles().writeFile(target, 'x')).rejects.toThrow();
+      expect(fs.readdirSync(outside)).toEqual([]);
+    } finally {
+      fs.rmSync(link, { force: true });
+      fs.rmSync(outside, { recursive: true, force: true });
+    }
+  });
+});

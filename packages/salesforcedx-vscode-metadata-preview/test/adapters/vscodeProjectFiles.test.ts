@@ -968,19 +968,179 @@ describe('VSCodeProjectFiles', () => {
   });
 
   describe('writeFile', () => {
-    it('creates the folder, writes a temp file, then renames it into place', async () => {
-      const target = path.join(WORKSPACE, 'seed-plan', 'Account.json');
-      await new VSCodeProjectFiles().writeFile(target, '{}');
-      expect(fs.promises.mkdir).toHaveBeenCalledWith(path.dirname(target), { recursive: true });
-      const temp = (fs.promises.writeFile as jest.Mock).mock.calls[0][0] as string;
+    const enoent = () => Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+    const dirStat = { isSymbolicLink: () => false, isDirectory: () => true, isFile: () => false };
+    const fileStat = { isSymbolicLink: () => false, isDirectory: () => false, isFile: () => true };
+    const linkStat = { isSymbolicLink: () => true, isDirectory: () => false, isFile: () => false };
+    const target = path.join(WORKSPACE, '.seed-plan', 'Account.json');
+    const logger = () => ({ warn: jest.fn(), info: jest.fn(), error: jest.fn(), debug: jest.fn() }) as any;
+    const sleep = jest.fn().mockResolvedValue(undefined);
+    const make = (platform: NodeJS.Platform = 'linux', l = logger()) => ({
+      l,
+      files: new VSCodeProjectFiles(l, { platform, sleep })
+    });
+
+    beforeEach(() => {
+      sleep.mockClear();
+      (fs.promises.realpath as jest.Mock).mockImplementation(async (p: string) => p);
+      // Dirs exist; the final path does not.
+      (fs.promises.lstat as jest.Mock).mockImplementation(async (p: string) => {
+        if (p === target) throw enoent();
+        return dirStat;
+      });
+      (fs.promises.mkdir as jest.Mock).mockResolvedValue(undefined);
+      (fs.promises.writeFile as jest.Mock).mockResolvedValue(undefined);
+      (fs.promises.rename as jest.Mock).mockResolvedValue(undefined);
+      (fs.promises.rm as jest.Mock).mockResolvedValue(undefined);
+    });
+
+    it('creates dir 0o700, writes temp 0o600 with wx, then renames into place', async () => {
+      await make().files.writeFile(target, '{}');
+      expect(fs.promises.mkdir).toHaveBeenCalledWith(path.dirname(target), { recursive: true, mode: 0o700 });
+      const [temp, , opts] = (fs.promises.writeFile as jest.Mock).mock.calls[0];
       expect(path.dirname(temp)).toBe(path.dirname(target));
       expect(temp).toMatch(/\.tmp$/);
+      expect(opts).toEqual({ encoding: 'utf-8', flag: 'wx', mode: 0o600 });
       expect(fs.promises.rename).toHaveBeenCalledWith(temp, target);
+    });
+
+    it('rejects a path outside the workspace and warns', async () => {
+      const { l, files } = make();
+      await expect(files.writeFile(path.resolve('/etc/passwd'), 'x')).rejects.toThrow('outside the workspace');
+      expect(fs.promises.mkdir).not.toHaveBeenCalled();
+      expect(fs.promises.writeFile).not.toHaveBeenCalled();
+      expect(l.warn).toHaveBeenCalledWith(expect.stringContaining('lexical-containment'));
+    });
+
+    it('accepts a target under the real path of a workspace folder opened through a symlink', async () => {
+      const real = path.resolve('/real-ws');
+      const realTarget = path.join(real, '.seed-plan', 'Account.json');
+      (fs.promises.realpath as jest.Mock).mockImplementation(async (p: string) => (p === WORKSPACE ? real : p));
+      (fs.promises.lstat as jest.Mock).mockImplementation(async (p: string) => {
+        if (p === realTarget) throw enoent();
+        return dirStat;
+      });
+      await make().files.writeFile(realTarget, '{}');
+      expect(fs.promises.rename).toHaveBeenCalledWith(expect.stringMatching(/\.tmp$/), realTarget);
+    });
+
+    it('still rejects a path outside both the typed and the real workspace path', async () => {
+      const real = path.resolve('/real-ws');
+      (fs.promises.realpath as jest.Mock).mockImplementation(async (p: string) => (p === WORKSPACE ? real : p));
+      await expect(make().files.writeFile(path.resolve('/real-ws-evil/x.json'), 'x')).rejects.toThrow(
+        'outside the workspace'
+      );
+    });
+
+    it('rejects a sibling-prefix path', async () => {
+      await expect(make().files.writeFile(`${WORKSPACE}-evil/x.json`, 'x')).rejects.toThrow('outside the workspace');
+    });
+
+    it('rejects a .. escape', async () => {
+      await expect(make().files.writeFile(path.join(WORKSPACE, '..', 'etc', 'x'), 'x')).rejects.toThrow(
+        'outside the workspace'
+      );
+      expect(fs.promises.mkdir).not.toHaveBeenCalled();
+    });
+
+    it('rejects when no workspace folder is open', async () => {
+      (vscode.workspace as any).workspaceFolders = undefined;
+      await expect(make().files.writeFile(target, 'x')).rejects.toThrow('outside the workspace');
+    });
+
+    it('rejects a symlinked existing ancestor that resolves outside, before mkdir', async () => {
+      (fs.promises.realpath as jest.Mock).mockImplementation(async (p: string) =>
+        p === path.dirname(target) ? path.resolve('/outside') : p
+      );
+      const { l, files } = make();
+      await expect(files.writeFile(target, 'x')).rejects.toThrow('resolves outside');
+      expect(fs.promises.mkdir).not.toHaveBeenCalled();
+      expect(l.warn).toHaveBeenCalledWith(expect.stringContaining('ancestor-realpath-containment'));
+    });
+
+    it('rejects a symlinked parent dir even if it stays inside the workspace', async () => {
+      (fs.promises.lstat as jest.Mock).mockImplementation(async (p: string) => {
+        if (p === target) throw enoent();
+        return p === path.dirname(target) ? linkStat : dirStat;
+      });
+      await expect(make().files.writeFile(target, 'x')).rejects.toThrow('symlink');
+      expect(fs.promises.writeFile).not.toHaveBeenCalled();
+    });
+
+    it('does not follow a symlink at the final path, and cleans up the temp', async () => {
+      (fs.promises.lstat as jest.Mock).mockImplementation(async (p: string) => (p === target ? linkStat : dirStat));
+      const { l, files } = make();
+      await expect(files.writeFile(target, 'x')).rejects.toThrow('not a regular file');
+      expect(fs.promises.rename).not.toHaveBeenCalled();
+      expect(fs.promises.rm).toHaveBeenCalled();
+      expect(l.warn).toHaveBeenCalledWith(expect.stringContaining('final-path-not-regular-file'));
+    });
+
+    it('replaces an existing regular file', async () => {
+      (fs.promises.lstat as jest.Mock).mockImplementation(async (p: string) => (p === target ? fileStat : dirStat));
+      await make().files.writeFile(target, 'x');
+      expect(fs.promises.rename).toHaveBeenCalledTimes(1);
+    });
+
+    it('refuses when the parent is swapped to an outside symlink just before rename', async () => {
+      let calls = 0;
+      (fs.promises.realpath as jest.Mock).mockImplementation(async (p: string) => {
+        if (p === path.dirname(target) && ++calls >= 3) return path.resolve('/outside');
+        return p;
+      });
+      const { l, files } = make();
+      await expect(files.writeFile(target, 'x')).rejects.toThrow('resolves outside');
+      expect(fs.promises.rename).not.toHaveBeenCalled();
+      expect(fs.promises.rm).toHaveBeenCalled();
+      expect(l.warn).toHaveBeenCalledWith(expect.stringContaining('before-rename'));
+    });
+
+    it.each(['EPERM', 'EBUSY'])('retries rename once after %s then succeeds', async code => {
+      (fs.promises.rename as jest.Mock)
+        .mockRejectedValueOnce(Object.assign(new Error(code), { code }))
+        .mockResolvedValueOnce(undefined);
+      const { l, files } = make();
+      await files.writeFile(target, 'x');
+      expect(fs.promises.rename).toHaveBeenCalledTimes(2);
+      expect(sleep).toHaveBeenCalledWith(50);
+      expect(l.warn).toHaveBeenCalledWith(expect.stringContaining(code));
+    });
+
+    it.each(['EPERM', 'EBUSY'])('surfaces a second %s failure and cleans up', async code => {
+      (fs.promises.rename as jest.Mock).mockRejectedValue(Object.assign(new Error(code), { code }));
+      await expect(make().files.writeFile(target, 'x')).rejects.toThrow(code);
+      expect(fs.promises.rename).toHaveBeenCalledTimes(2);
+      expect(fs.promises.rm).toHaveBeenCalled();
+    });
+
+    it('does not retry other rename errors', async () => {
+      (fs.promises.rename as jest.Mock).mockRejectedValue(Object.assign(new Error('EACCES'), { code: 'EACCES' }));
+      await expect(make().files.writeFile(target, 'x')).rejects.toThrow('EACCES');
+      expect(fs.promises.rename).toHaveBeenCalledTimes(1);
+    });
+
+    describe('case-different realpath', () => {
+      const upper = (p: string) => (p === path.dirname(target) ? p.toUpperCase() : p);
+      beforeEach(() => {
+        (fs.promises.realpath as jest.Mock).mockImplementation(async (p: string) => upper(p));
+      });
+
+      it.each(['win32', 'darwin'] as const)('is accepted on %s', async platform => {
+        await make(platform).files.writeFile(target, 'x');
+        expect(fs.promises.rename).toHaveBeenCalled();
+      });
+
+      it('is refused on linux with a warning', async () => {
+        const { l, files } = make('linux');
+        await expect(files.writeFile(target, 'x')).rejects.toThrow();
+        expect(fs.promises.rename).not.toHaveBeenCalled();
+        expect(l.warn).toHaveBeenCalledWith(expect.stringContaining('check:'));
+      });
     });
 
     it('propagates a write failure and cleans up the temp file', async () => {
       (fs.promises.writeFile as jest.Mock).mockRejectedValueOnce(new Error('EACCES'));
-      await expect(new VSCodeProjectFiles().writeFile(path.join(WORKSPACE, 'x.json'), '{}')).rejects.toThrow('EACCES');
+      await expect(make().files.writeFile(path.join(WORKSPACE, 'x.json'), '{}')).rejects.toThrow('EACCES');
       expect(fs.promises.rm).toHaveBeenCalled();
     });
   });
@@ -1008,6 +1168,18 @@ describe('VSCodeProjectFiles', () => {
       expect(await new VSCodeProjectFiles().statPath('/x')).toBeUndefined();
       (fs.promises.lstat as jest.Mock).mockRejectedValueOnce(Object.assign(new Error('x'), { code: 'EACCES' }));
       await expect(new VSCodeProjectFiles().statPath('/x')).rejects.toThrow('x');
+    });
+  });
+
+  describe('getProjectRoot', () => {
+    it('is the first workspace folder (never above the workspace)', async () => {
+      (vscode.workspace as any).workspaceFolders = [{ uri: { fsPath: WORKSPACE } }, { uri: { fsPath: '/other' } }];
+      expect(await new VSCodeProjectFiles().getProjectRoot()).toBe(WORKSPACE);
+    });
+
+    it('is undefined with no workspace folder', async () => {
+      (vscode.workspace as any).workspaceFolders = undefined;
+      expect(await new VSCodeProjectFiles().getProjectRoot()).toBeUndefined();
     });
   });
 

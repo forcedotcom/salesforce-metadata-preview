@@ -11,6 +11,7 @@ const deleteAllMock = jest.fn();
 const hasValidPreviewOrgMock = jest.fn();
 
 jest.mock('@salesforce/metadata-preview-core', () => ({
+  SEED_PLAN_DIR: '.seed-plan',
   PreviewEngine: jest.fn().mockImplementation(() => ({
     preview: previewMock,
     findPlugin: findPluginMock,
@@ -33,7 +34,8 @@ jest.mock('../src/adapters/vscodePreviewStorage', () => ({
 }));
 jest.mock('../src/adapters/vscodeProjectFiles', () => ({
   VSCodeProjectFiles: jest.fn().mockImplementation(() => ({})),
-  getPackageDirectories: jest.fn().mockReturnValue(['force-app/main/default'])
+  getPackageDirectories: jest.fn().mockReturnValue(['force-app/main/default']),
+  getProjectRoot: jest.fn(() => '/workspace')
 }));
 jest.mock('../src/adapters/vscodeLogger', () => ({
   VSCodeLogger: jest.fn().mockImplementation(() => ({}))
@@ -188,7 +190,7 @@ describe('extension', () => {
     expect(vscode.commands.executeCommand).toHaveBeenCalledWith('setContext', 'sf.metadata.previewSupported', false);
   });
 
-  it('ignores watcher events under seed-plan/ but marks dirty for other files', () => {
+  it('ignores watcher events under .seed-plan/ but marks dirty for other files', () => {
     const channel = { appendLine: jest.fn(), show: jest.fn(), dispose: jest.fn() };
     const watcher = { onDidChange: jest.fn(), onDidCreate: jest.fn(), onDidDelete: jest.fn(), dispose: jest.fn() };
     (vscode.window.createOutputChannel as jest.Mock).mockReturnValue(channel);
@@ -198,10 +200,14 @@ describe('extension', () => {
     activate(createContext());
     markDirtyMock.mockClear();
     const onChange = watcher.onDidChange.mock.calls[0][0];
-    onChange({ fsPath: '/workspace/seed-plan/Account.json' });
+    onChange({ fsPath: '/workspace/.seed-plan/Account.json' });
     expect(markDirtyMock).not.toHaveBeenCalled();
     onChange({ fsPath: '/workspace/force-app/main/default/classes/A.cls' });
     expect(markDirtyMock).toHaveBeenCalledTimes(1);
+    onChange({ fsPath: '/workspace/force-app/main/default/staticresources/.seed-plan/x' });
+    expect(markDirtyMock).toHaveBeenCalledTimes(2);
+    onChange({ fsPath: '/workspace-other/.seed-plan/x' });
+    expect(markDirtyMock).toHaveBeenCalledTimes(3);
   });
 
   it('registers a workspace file watcher when a workspace folder is open', () => {

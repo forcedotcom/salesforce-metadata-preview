@@ -10,7 +10,7 @@ import {
   type ITelemetry
 } from '@salesforce/metadata-preview-core';
 import { VSCodePreviewStorage } from './adapters/vscodePreviewStorage';
-import { VSCodeProjectFiles, getPackageDirectories } from './adapters/vscodeProjectFiles';
+import { VSCodeProjectFiles, getPackageDirectories, getProjectRoot } from './adapters/vscodeProjectFiles';
 import { VSCodeLogger } from './adapters/vscodeLogger';
 import { VSCodeUIService } from './adapters/vscodeUIService';
 import { PreviewLoadingPanel } from './webview/previewLoadingPanel';
@@ -28,6 +28,7 @@ import { CONFIG_SECTION, FIX_WITH_VIBES_SETTING } from './constants/constants';
 import { CoreExtensionService } from './services/coreExtensionService';
 import { VSCodeTelemetryProvider } from './telemetry/vscodeTelemetryProvider';
 import { TelemetryEvent } from './telemetry/sanitize';
+import { isSeedPlanPath } from './seedPlanPath';
 
 let outputChannel: vscode.OutputChannel | undefined;
 let isExecuting = false;
@@ -61,9 +62,6 @@ const isFixWithVibesEnabled = (): boolean =>
  * used to scope preview-org reuse to `(sourceOrgId, projectId)`. `undefined`
  * when no folder is open.
  */
-/** True for a file under a `seed-plan/` folder; the previewer writes these itself, so they must not mark the org dirty. */
-const isSeedPlanPath = (fsPath?: string): boolean => fsPath?.split(/[\\/]/).includes('seed-plan') === true;
-
 const computeProjectId = (): string | undefined => {
   const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
   return workspaceRoot ? createHash('sha256').update(workspaceRoot).digest('hex') : undefined;
@@ -83,7 +81,7 @@ const buildVSCodeContext = (
 ): PreviewContext => {
   const logger = new VSCodeLogger(channel);
   return {
-    storage: new VSCodePreviewStorage(),
+    storage: new VSCodePreviewStorage(logger),
     projectFiles: new VSCodeProjectFiles(logger),
     getSourceConnection: async () => (await Org.create()).getConnection(),
     ui,
@@ -692,16 +690,19 @@ export function activate(context: vscode.ExtensionContext): void {
       const glob = dir === '.' ? '**/*' : `${dir}/**/*`;
       const pattern = new vscode.RelativePattern(folder, glob);
       const watcher = vscode.workspace.createFileSystemWatcher(pattern);
+      const isSeedPlan = (fsPath?: string): boolean => {
+        return isSeedPlanPath(fsPath, getProjectRoot());
+      };
       watcher.onDidChange(uri => {
-        if (isSeedPlanPath(uri?.fsPath)) return;
+        if (isSeedPlan(uri?.fsPath)) return;
         void engine.markDirty();
       });
       watcher.onDidCreate(uri => {
-        if (isSeedPlanPath(uri?.fsPath)) return;
+        if (isSeedPlan(uri?.fsPath)) return;
         void engine.markDirty();
       });
       watcher.onDidDelete(uri => {
-        if (isSeedPlanPath(uri?.fsPath)) return;
+        if (isSeedPlan(uri?.fsPath)) return;
         void (async () => {
           try {
             // A delete tears down the reusable preview org(s); record it only

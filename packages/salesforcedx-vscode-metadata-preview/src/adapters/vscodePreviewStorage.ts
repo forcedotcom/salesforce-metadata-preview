@@ -1,9 +1,12 @@
 import { readdir } from 'node:fs/promises';
 import { Global } from '@salesforce/core';
-import { IPreviewStorage, PreviewOrgRecord } from '@salesforce/metadata-preview-core';
+import { ILogger, IPreviewStorage, PreviewOrgRecord } from '@salesforce/metadata-preview-core';
 import { PreviewOrgConfig } from './previewOrgConfig';
 
 const CONFIG_SUFFIX = '.preview.json';
+
+/** A Salesforce org id (15 or 18 chars). The id becomes a file name under `~/.sfdx/`, so nothing else is accepted. */
+const ORG_ID_RE = /^00D(?:[a-zA-Z0-9]{12}|[a-zA-Z0-9]{15})$/;
 
 /**
  * VS Code host implementation of {@link IPreviewStorage}. Persists only
@@ -13,6 +16,15 @@ const CONFIG_SUFFIX = '.preview.json';
  * holds zero credentials and never touches `AuthInfo`.
  */
 export class VSCodePreviewStorage implements IPreviewStorage {
+  constructor(private readonly logger?: ILogger) {}
+
+  /** True for a valid org id; otherwise warns (once per call) and returns false. */
+  private validOrgId(orgId: unknown, where: string): orgId is string {
+    if (typeof orgId === 'string' && ORG_ID_RE.test(orgId)) return true;
+    this.logger?.warn(`Ignoring invalid org id in preview storage (${where})`);
+    return false;
+  }
+
   async list(): Promise<PreviewOrgRecord[]> {
     let entries: string[];
     try {
@@ -23,7 +35,8 @@ export class VSCodePreviewStorage implements IPreviewStorage {
 
     const orgIds = entries
       .filter(name => name.endsWith(CONFIG_SUFFIX))
-      .map(name => name.slice(0, -CONFIG_SUFFIX.length));
+      .map(name => name.slice(0, -CONFIG_SUFFIX.length))
+      .filter(orgId => this.validOrgId(orgId, 'list'));
 
     const records: PreviewOrgRecord[] = [];
     for (const orgId of orgIds) {
@@ -34,10 +47,13 @@ export class VSCodePreviewStorage implements IPreviewStorage {
   }
 
   async get(orgId: string): Promise<PreviewOrgRecord | undefined> {
+    if (!this.validOrgId(orgId, 'get')) return undefined;
     return this.loadRecord(orgId);
   }
 
   async save(record: PreviewOrgRecord): Promise<void> {
+    // Throw (not a silent return) so the caller never believes an invalid record was persisted.
+    if (!this.validOrgId(record.orgId, 'save')) throw new Error('Refusing to save preview record: invalid org id');
     const config = await PreviewOrgConfig.create(PreviewOrgConfig.getOptions(record.orgId));
     config.set('orgId', record.orgId);
     config.set('username', record.username);
@@ -53,11 +69,11 @@ export class VSCodePreviewStorage implements IPreviewStorage {
     if (record.isPermsetAssignmentDone !== undefined) {
       config.set('isPermsetAssignmentDone', record.isPermsetAssignmentDone);
     }
-    if (record.isSeedDone !== undefined) config.set('isSeedDone', record.isSeedDone);
     await config.write();
   }
 
   async delete(orgId: string): Promise<void> {
+    if (!this.validOrgId(orgId, 'delete')) return;
     const config = await PreviewOrgConfig.create(PreviewOrgConfig.getOptions(orgId));
     if (await config.exists()) {
       await config.unlink();
@@ -77,8 +93,12 @@ export class VSCodePreviewStorage implements IPreviewStorage {
     const instanceUrl = config.get('instanceUrl');
     if (!username || !instanceUrl) return undefined;
 
+    // The stored orgId is read from disk; a tampered value must not reach the plan files.
+    const storedOrgId = config.get('orgId') ?? orgId;
+    if (!this.validOrgId(storedOrgId, 'load')) return undefined;
+
     return {
-      orgId: config.get('orgId') ?? orgId,
+      orgId: storedOrgId,
       username,
       recordId,
       instanceUrl,
@@ -89,8 +109,7 @@ export class VSCodePreviewStorage implements IPreviewStorage {
       createdAt: config.get('createdAt'),
       expiresAt: config.get('expiresAt'),
       isDeploymentDone: config.get('isDeploymentDone'),
-      isPermsetAssignmentDone: config.get('isPermsetAssignmentDone'),
-      isSeedDone: config.get('isSeedDone')
+      isPermsetAssignmentDone: config.get('isPermsetAssignmentDone')
     };
   }
 }
