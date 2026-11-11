@@ -256,6 +256,15 @@ export function toSeedObject(
     fields.push(field);
   }
 
+  // A controller that ended up not kept (e.g. no active values) leaves its dependents unconstrained.
+  const kept = new Set(fields.map(f => f.name));
+  for (const field of fields) {
+    if (field.controller && !kept.has(field.controller)) {
+      delete field.controller;
+      delete field.validFor;
+    }
+  }
+
   const recordTypeIds = (describe.recordTypeInfos ?? [])
     .filter(rt => rt.available && !rt.master && rt.active !== false)
     .map(rt => rt.recordTypeId);
@@ -450,11 +459,39 @@ export async function buildSeedObjects(
   }
 
   const seedSet = new Set(describes.keys());
-  return [...describes].map(([key, d]) => {
+  const described: SeedObject[] = [];
+  for (const [key, d] of describes) {
     // Objects the project defines keep every field; the rest only what the project uses.
     const all = seedObjectKind(d.name) === 'custom' && defined.has(key);
-    return toSeedObject(d, seedSet, all ? undefined : fieldsFor(usage.fieldsInUse, key), logger);
-  });
+    const obj = toSeedObject(d, seedSet, all ? undefined : fieldsFor(usage.fieldsInUse, key), logger);
+    if (key === 'account' && d.fields.some(f => f.name === 'PersonEmail')) {
+      obj.recordTypeIds = await withoutPersonTypes(connection, obj.recordTypeIds ?? [], logger);
+    }
+    described.push(obj);
+  }
+  return described;
+}
+
+/** 15-char form of an id, so 15 and 18-char ids compare equal. */
+const id15 = (id: string): string => id.slice(0, 15);
+
+/**
+ * With Person Accounts on, some Account record types are person types; business
+ * rows built with them fail (they need LastName, not Name). Describe has no flag
+ * for it, so ask RecordType. On failure keep the list as is.
+ */
+async function withoutPersonTypes(connection: Connection, ids: string[], logger: ILogger): Promise<string[]> {
+  if (ids.length === 0) return ids;
+  try {
+    const res = await connection.query<{ Id: string }>(
+      "SELECT Id FROM RecordType WHERE SobjectType = 'Account' AND IsPersonType = true"
+    );
+    const person = new Set(res.records.map(r => id15(r.Id)));
+    return ids.filter(id => !person.has(id15(id)));
+  } catch (e) {
+    logger.warn(`Could not look up Person Account record types (${messageOf(e)}); keeping all record types`);
+    return ids;
+  }
 }
 
 const fieldsFor = (map: ReadonlyMap<string, ReadonlySet<string>>, name: string): ReadonlySet<string> => {

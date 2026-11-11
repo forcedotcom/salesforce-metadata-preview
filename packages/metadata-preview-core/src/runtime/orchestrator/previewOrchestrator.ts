@@ -7,14 +7,13 @@ import { PreviewOrgRecord } from '../../sdk/previewStorage';
 import { IProjectFiles } from '../../sdk/projectFiles';
 import { OrgManager } from '../orgManager/orgManager';
 import { SetupStepRegistry } from './setupStepRegistry';
-import { SetupContext, SetupStepResult } from './contracts/setupContext';
+import { SetupContext, SetupStepResult, isStepOutcome } from './contracts/setupContext';
 import { StepConfigMap } from './contracts/setupStepConfig';
 import { StepName } from './steps/stepNameEnum';
 import { GetOrCreateOrgStep } from './steps/getOrCreateOrg';
 import { DeployMetadataStep } from './steps/deployMetadata';
 import { AssignPermissionsStep } from './steps/assignPermissions';
 import { SeedDataStep } from './steps/seedData';
-import { isSeedStatus } from './steps/seedData/seedTypes';
 import { StagePlanner } from './stagePlanner';
 import { messageOf } from '../utils/utils';
 
@@ -226,15 +225,18 @@ export class PreviewOrchestrator {
       // look successful. Org IDs are computed once and reused for the deploy-scale
       // event and the failure return below.
       const orgIds = this.orgIds(context);
+      const status = result.success ? 'success' : 'failed';
+      // `outcome` (the step's own finer result, success/partial/failed/skipped) is
+      // resolved here so the orchestrator stays step-agnostic, but it is
+      // intentionally NOT emitted yet. Telemetry wiring (e.g. adding `outcome` to
+      // preview.setupStep) lands in a follow-up.
+      const outcome = isStepOutcome(result.telemetry?.outcome) ? result.telemetry.outcome : status;
+      this.logger.debug(`Step ${step.name} finished: status=${status} outcome=${outcome}`);
       const stepProperties: TelemetryProperties = {
         step: step.name,
-        status: result.success ? 'success' : 'failed',
+        status,
         ...orgIds
       };
-      // Seed data never fails the step, so report its real outcome instead.
-      if (step.name === StepName.SeedData && isSeedStatus(result.data?.status)) {
-        stepProperties.status = result.data.status;
-      }
       // Create-vs-reuse: the org step reports whether an existing warm org was
       // reused (near-instant) or a fresh one was created (the slow provisioning
       // path). A boolean string only — never an org id, url, or username.

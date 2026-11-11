@@ -27,11 +27,6 @@ export type PreviewOrgRecord = {
   expiresAt?: string;
   isDeploymentDone?: boolean;
   isPermsetAssignmentDone?: boolean;
-  /**
-   * Set once sample data was written. Reset together with `isDeploymentDone` when the org is marked dirty,
-   * so a redeploy re-seeds (until ID reuse lands, that adds another set of records on every redeploy).
-   */
-  isSeedDone?: boolean;
 };
 
 /**

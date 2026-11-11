@@ -1,10 +1,11 @@
-import * as path from 'node:path';
 import { ILogger } from '../../../../sdk/logger';
 import { IProjectFiles, ProjectFileStat } from '../../../../sdk/projectFiles';
 import { InsertedRecord } from './seedWriter';
 
 /** Folder in the user's project root that holds the seed plan files. */
-export const SEED_PLAN_DIR = 'seed-plan';
+export const SEED_PLAN_DIR = '.seed-plan';
+/** Content of the folder's own `.gitignore`: ignore everything, itself included, so plans are never committed. */
+const GITIGNORE_CONTENT = '*\n';
 /** Top-level marker that says a file was written by the previewer and may be rewritten. */
 export const SEED_PLAN_TAG = 'preview-generated-seed-plan';
 /** `Account`, `Car__c`, `ns__Car__c`. No separators, dots or empties. */
@@ -21,6 +22,30 @@ export interface SeedPlanFile {
   object: string;
   /** One entry per inserted record: its id and the generated field values. */
   records: Array<Record<string, unknown>>;
+  /** Optional lookups set in a second pass, by name only (no ids). Absent when there are none. */
+  deferredReferences?: Array<{ field: string; target: string }>;
+}
+
+/** Separator used by a path: backslash only for a Windows-style path with no forward slash. */
+const sepOf = (p: string): string => (p.includes('\\') && !p.includes('/') ? '\\' : '/');
+/** Join a folder and one child name (host-agnostic, no node deps). */
+const joinPath = (dir: string, name: string): string => {
+  const sep = sepOf(dir);
+  return dir.endsWith(sep) ? dir + name : dir + sep + name;
+};
+
+/**
+ * Write `<dir>/.gitignore` (`*`) so seed files are never committed. Called only
+ * when we are about to create `.seed-plan/`. Never overwrites an existing file.
+ * Returns false when it cannot be written.
+ */
+async function writeGitignore(projectFiles: IProjectFiles, dir: string): Promise<boolean> {
+  const { writeFile, statPath } = projectFiles;
+  if (!writeFile || !statPath) return false;
+  const file = joinPath(dir, '.gitignore');
+  if (await statPath(file)) return true;
+  await writeFile(file, GITIGNORE_CONTENT);
+  return true;
 }
 
 const messageOf = (error: unknown): string => (error instanceof Error ? error.message : String(error));
@@ -37,20 +62,23 @@ async function isOurFile(projectFiles: IProjectFiles, file: string, size: number
 }
 
 /**
- * Write (or update) `<projectRoot>/seed-plan/<ObjectApiName>.json` after an
+ * Write (or update) `<projectRoot>/.seed-plan/<ObjectApiName>.json` after an
  * object's records were inserted. Returns true when the file was written.
  *
- * This is the only filesystem write the seed step does, so it is strict. Core
- * never writes with `node:fs`: the write goes through `projectFiles.writeFile`
- * (skipped when the host does not provide it). Core only does read-only checks
- * (`statPath`/`realPath`, also host-provided) before handing the write to the host:
+ * This is the only filesystem write the seed step does, so it is strict. All
+ * file IO goes through `IProjectFiles`: the write is `projectFiles.writeFile`
+ * (skipped when the host does not provide it), and the checks use
+ * `statPath`/`realPath` before the write:
  *
  * - the object name must be a plain API name (no separators, `..`, absolute paths);
- * - the resolved target must sit directly inside `<projectRoot>/seed-plan/`;
- * - `seed-plan` and the target are never symlinks (checked with lstat), and the
- *   real path of `seed-plan` must stay under the real project root;
+ * - the resolved target must sit directly inside `<projectRoot>/.seed-plan/`;
+ * - `.seed-plan` and the target are never symlinks (checked with lstat), and the
+ *   real path of `.seed-plan` must stay under the real project root;
  * - an existing target is replaced only if it parses as JSON and has the tag;
  *   anything else is left alone with a warning;
+ * - `.seed-plan/.gitignore` (content `*`) is written only when `.seed-plan/` did
+ *   not exist yet (we created it). An existing file is never overwritten and a
+ *   later write never rewrites it; if ours cannot be written the plan is not written;
  * - the host creates missing folders and should write atomically (temp + rename).
  *
  * Never throws; a refusal or failure is logged and returns false.
@@ -61,7 +89,8 @@ export async function writeSeedPlanFile(
   orgId: string,
   object: string,
   records: readonly InsertedRecord[],
-  logger: ILogger
+  logger: ILogger,
+  deferred: ReadonlyArray<{ field: string; target: string }> = []
 ): Promise<boolean> {
   try {
     const { writeFile, statPath, realPath } = projectFiles;
@@ -77,7 +106,7 @@ export async function writeSeedPlanFile(
       return false;
     }
     const realRoot = await realPath(projectRoot);
-    const dir = path.resolve(realRoot, SEED_PLAN_DIR);
+    const dir = joinPath(realRoot, SEED_PLAN_DIR);
 
     const dirStat = await statPath(dir);
     if (dirStat?.isSymbolicLink || (dirStat && !dirStat.isDirectory)) {
@@ -89,11 +118,9 @@ export async function writeSeedPlanFile(
       return false;
     }
 
-    const target = path.resolve(dir, `${object}.json`);
-    if (!target.startsWith(dir + path.sep) || path.dirname(target) !== dir) {
-      logger.warn(`Not writing a seed plan file: ${object} resolves outside ${SEED_PLAN_DIR}`);
-      return false;
-    }
+    if (!dirStat && !(await writeGitignore(projectFiles, dir))) return false;
+
+    const target = joinPath(dir, `${object}.json`);
 
     const existing: ProjectFileStat | undefined = await statPath(target);
     if (existing) {
@@ -111,38 +138,13 @@ export async function writeSeedPlanFile(
       [SEED_PLAN_TAG]: true,
       orgId,
       object,
-      records: records.map(r => ({ id: r.id, ...r.values }))
+      records: records.map(r => ({ id: r.id, ...r.values })),
+      ...(deferred.length > 0 && { deferredReferences: deferred.map(({ field, target }) => ({ field, target })) })
     };
     await writeFile(target, `${JSON.stringify(body, null, 2)}\n`);
     return true;
   } catch (error) {
     logger.warn(`Could not write seed plan file for ${object}: ${messageOf(error)}`);
     return false;
-  }
-}
-
-/**
- * Find the project root: the closest folder at or above the first source path
- * that holds `sfdx-project.json`. Read-only, through `projectFiles.statPath`.
- * Undefined when there is none (or the host has no `statPath`), in which case
- * no plan files are written.
- */
-export async function findProjectRoot(
-  projectFiles: IProjectFiles,
-  fsPaths: readonly string[]
-): Promise<string | undefined> {
-  const start = fsPaths[0];
-  if (!start || !projectFiles.statPath) return undefined;
-  let dir = path.resolve(start);
-  for (;;) {
-    try {
-      const stat = await projectFiles.statPath(path.join(dir, 'sfdx-project.json'));
-      if (stat?.isFile) return dir;
-    } catch {
-      // not here, keep climbing
-    }
-    const parent = path.dirname(dir);
-    if (parent === dir) return undefined;
-    dir = parent;
   }
 }

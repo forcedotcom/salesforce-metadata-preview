@@ -10,7 +10,14 @@ export const createNodeProjectFiles = (overrides: Partial<IProjectFiles> = {}): 
   readFile: p => fs.promises.readFile(p, 'utf8'),
   writeFile: async (p, c) => {
     fs.mkdirSync(path.dirname(p), { recursive: true });
-    fs.writeFileSync(p, c);
+    // Atomic like the real hosts: temp file, then rename; never leave the temp behind.
+    const temp = path.join(path.dirname(p), `.${path.basename(p)}.${process.pid}.${Date.now()}.tmp`);
+    try {
+      fs.writeFileSync(temp, c);
+      fs.renameSync(temp, p);
+    } finally {
+      fs.rmSync(temp, { force: true });
+    }
   },
   statPath: async p => {
     try {

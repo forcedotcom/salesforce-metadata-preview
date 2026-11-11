@@ -5,7 +5,7 @@
  * implement it without faking a full filesystem.
  *
  * Required: `getSourcePaths`, `listPermissionSets`.
- * Optional: `readFile`, `writeFile`, `statPath`, `realPath`, `listFiles`. The SDK
+ * Optional: `readFile`, `writeFile`, `statPath`, `realPath`, `listFiles`, `getProjectRoot`. The SDK
  * degrades when one is absent (skips the step or falls back) and never fails on it.
  */
 /** Result of {@link IProjectFiles.statPath}. Describes the entry itself (symlinks are not followed). */
@@ -45,13 +45,15 @@ export interface IProjectFiles {
    * Write one project text file (UTF-8), creating missing parent folders. Hosts
    * should make the write atomic (temp file + rename). Used for the seed-plan
    * files. Optional: when absent, the SDK skips the write. Rejects on failure.
+   * Hosts must confine writes to the workspace and refuse symlinks; the SDK's
+   * own path guards are not a substitute for the host's.
    */
   writeFile?(path: string, content: string): Promise<void>;
   /**
    * Stat one path WITHOUT following a final symlink (lstat semantics). Resolves
    * `undefined` when the path does not exist; rejects on any other failure.
-   * Optional: used by the seed-plan guards. When absent, the SDK skips writing
-   * seed-plan files.
+   * Optional: used by the `.seed-plan` guards. When absent, the SDK skips writing
+   * `.seed-plan` files.
    */
   statPath?(path: string): Promise<ProjectFileStat | undefined>;
   /**
@@ -77,4 +79,11 @@ export interface IProjectFiles {
    * through node fs.
    */
   listFiles?(roots: string[], limit?: number): Promise<string[]>;
+  /**
+   * Absolute path of the project root (the folder holding `sfdx-project.json`,
+   * within the workspace). The host defines it in one place; the SDK places
+   * `.seed-plan/` there. Optional: when absent or it resolves `undefined` (or
+   * rejects), the SDK writes no seed-plan files and logs a warning.
+   */
+  getProjectRoot?(): Promise<string | undefined>;
 }

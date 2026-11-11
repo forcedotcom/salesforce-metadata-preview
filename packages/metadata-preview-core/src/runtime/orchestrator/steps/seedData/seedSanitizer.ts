@@ -7,32 +7,13 @@ type Coerced = unknown | typeof INVALID;
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const TIME_RE = /^(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?Z?$/;
 
-/**
- * Parse a number from text in any common locale: full-width digits, currency
- * symbols and spaces are dropped; when both `.` and `,` appear, the last one is
- * the decimal mark (`1.234,56` and `1,234.56`); a lone `,` followed by one or
- * two digits is a decimal comma (`3,5`), otherwise a thousands mark.
- */
-function parseLocaleNumber(value: unknown): number {
-  if (typeof value === 'number') return value;
-  let text = String(value)
-    .normalize('NFKC')
-    .replace(/[^\d.,+-]/g, '');
-  const lastDot = text.lastIndexOf('.');
-  const lastComma = text.lastIndexOf(',');
-  if (lastDot >= 0 && lastComma >= 0) {
-    const decimal = lastDot > lastComma ? '.' : ',';
-    const thousands = decimal === '.' ? ',' : '.';
-    text = text.split(thousands).join('').replace(decimal, '.');
-  } else if (lastComma >= 0) {
-    text =
-      /,\d{1,2}$/.test(text) && text.indexOf(',') === lastComma ? text.replace(',', '.') : text.split(',').join('');
-  }
-  return text === '' ? NaN : Number(text);
-}
+// Locale-aware parsing (locale numbers like '1.234,56 EUR', full-width digits,
+// localized yes/no words, case-insensitive picklist labels) was removed in the
+// PR 78 review: the generator emits typed values. Restore it from git history
+// if non-generated inputs ever need it.
 
 function coerceNumber(value: unknown, field: SeedField): Coerced {
-  const n = parseLocaleNumber(value);
+  const n = Number(value);
   // Past 2^53, JSON.parse already rounded it, so distinct values may have collapsed.
   if (!Number.isFinite(n) || !Number.isSafeInteger(Math.trunc(n))) return INVALID;
   if (field.kind === 'int') return Math.round(n);
@@ -40,50 +21,15 @@ function coerceNumber(value: unknown, field: SeedField): Coerced {
   const rounded = Number(n.toFixed(scale));
   if (field.precision !== undefined) {
     const maxIntDigits = field.precision - scale;
-    if (Math.trunc(Math.abs(rounded)).toString().length > maxIntDigits) return INVALID;
+    // |v| < 1 has no integer digits (so Number(p,p) accepts it), not the '0' that toString gives.
+    const whole = Math.trunc(Math.abs(rounded));
+    const intDigits = whole === 0 ? 0 : String(whole).length;
+    if (intDigits > maxIntDigits) return INVALID;
   }
   return rounded;
 }
 
-const fold = (s: string): string => s.normalize('NFKC').trim().toLowerCase();
-
-function matchPicklist(value: string, allowed: string[]): string | undefined {
-  return allowed.find(a => a === value) ?? allowed.find(a => fold(a) === fold(value));
-}
-
-/** Words for yes/no in common languages. Booleans from the generator are real booleans; this covers text from elsewhere. */
-const TRUE_WORDS = new Set([
-  'true',
-  't',
-  'yes',
-  'y',
-  '1',
-  'ja',
-  'oui',
-  'si',
-  'sí',
-  'sim',
-  'sì',
-  'はい',
-  '真',
-  '是',
-  '예'
-]);
-const FALSE_WORDS = new Set([
-  'false',
-  'f',
-  'no',
-  'n',
-  '0',
-  'nein',
-  'non',
-  'nao',
-  'não',
-  'いいえ',
-  '偽',
-  '否',
-  '아니요'
-]);
+const matchPicklist = (value: string, allowed: string[]): string | undefined => allowed.find(a => a === value);
 
 /** Coerce one generated value to what the REST API accepts for the field. */
 export function coerceValue(value: unknown, field: SeedField): Coerced {
@@ -116,9 +62,8 @@ export function coerceValue(value: unknown, field: SeedField): Coerced {
     }
     case 'boolean':
       if (typeof value === 'boolean') return value;
-      if (typeof value === 'number') return value === 1 ? true : value === 0 ? false : INVALID;
-      if (TRUE_WORDS.has(fold(text))) return true;
-      if (FALSE_WORDS.has(fold(text))) return false;
+      if (text === 'true') return true;
+      if (text === 'false') return false;
       return INVALID;
     case 'int':
     case 'double':
@@ -143,22 +88,50 @@ export function coerceValue(value: unknown, field: SeedField): Coerced {
   }
 }
 
+/** Deterministic default random source (mulberry32), so sanitizing is repeatable without an injected one. */
+function defaultRandom(): () => number {
+  let a = 0x9e3779b9;
+  return () => {
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
 /**
  * Keep a dependent picklist value only where its controller's value allows it.
- * An invalid one is swapped for the first value valid under the controller, or
- * dropped (also when the controller is unset). Multi-select keeps the valid subset.
+ * An invalid one is swapped for a random value valid under the controller
+ * (from `random`), or dropped (also when the controller is unset). Multi-select
+ * keeps the valid subset. Passes repeat until stable, so a chain A -> B -> C
+ * ends consistent whatever the describe order; each pass fixes at least one
+ * more link, so the number of dependent fields bounds the passes.
  */
-function fixDependents(clean: SeedRecord, fields: SeedField[]): void {
-  for (const field of fields) {
-    if (!field.controller || !field.validFor || clean[field.name] === undefined) continue;
-    const control = clean[field.controller];
-    const allowed = (value: string): boolean =>
-      control !== undefined && (field.validFor![value] ?? []).includes(String(control));
-    const picked = String(clean[field.name]).split(';').filter(allowed);
-    const fallback = (field.picklistValues ?? []).find(allowed);
-    if (picked.length > 0) clean[field.name] = picked.join(';');
-    else if (fallback !== undefined) clean[field.name] = fallback;
-    else delete clean[field.name];
+function fixDependents(clean: SeedRecord, fields: SeedField[], random: () => number): void {
+  const dependents = fields.filter(f => f.controller && f.validFor);
+  for (let pass = 0; pass <= dependents.length; pass++) {
+    let changed = false;
+    for (const field of dependents) {
+      if (clean[field.name] === undefined) continue;
+      const control = clean[field.controller!];
+      const allowed = (value: string): boolean =>
+        control !== undefined && (field.validFor![value] ?? []).includes(String(control));
+      const current = String(clean[field.name]);
+      const picked = current.split(';').filter(allowed);
+      if (picked.length > 0) {
+        const next = picked.join(';');
+        if (next !== current) {
+          clean[field.name] = next;
+          changed = true;
+        }
+        continue;
+      }
+      const candidates = (field.picklistValues ?? []).filter(allowed);
+      if (candidates.length > 0) clean[field.name] = candidates[Math.floor(random() * candidates.length)];
+      else delete clean[field.name];
+      changed = true;
+    }
+    if (!changed) return;
   }
 }
 
@@ -173,11 +146,18 @@ function requiredFallback(field: SeedField): Coerced {
  * Turn raw generated records into insertable ones: drop unknown keys (incl. any
  * lookup or Id), coerce each value, keep dependent picklists valid under
  * their controller, and drop a record that still misses a required field. Then dedupe on unique fields plus Name, like
- * data-seed's `duplicateCheck`. `seenKeys` carries across batches.
+ * data-seed's `duplicateCheck`. `seenKeys` carries across batches. `random` picks dependent picklist fallbacks.
  */
-export function sanitizeRecords(object: SeedObject, raw: SeedRecord[], seenKeys = new Set<string>()): SeedRecord[] {
+export function sanitizeRecords(
+  object: SeedObject,
+  raw: SeedRecord[],
+  seenKeys = new Set<string>(),
+  random: () => number = defaultRandom()
+): SeedRecord[] {
   const byName = new Map(object.fields.map(f => [f.name.toLowerCase(), f]));
   const dedupeFields = object.fields.filter(f => f.unique || f.name === 'Name').map(f => f.name);
+  // Junction and lookup-only objects have no scalars to generate; the writer fills their references.
+  const hasReferences = object.references.length > 0 || (object.userReferences?.length ?? 0) > 0;
   const out: SeedRecord[] = [];
 
   for (const record of raw) {
@@ -194,9 +174,9 @@ export function sanitizeRecords(object: SeedObject, raw: SeedRecord[], seenKeys 
       const fallback = requiredFallback(field);
       if (fallback !== INVALID) clean[field.name] = fallback;
     }
-    fixDependents(clean, object.fields);
+    fixDependents(clean, object.fields, random);
     const complete = object.fields.every(f => !f.required || f.name in clean);
-    if (!complete || Object.keys(clean).length === 0) continue;
+    if (!complete || (Object.keys(clean).length === 0 && !hasReferences)) continue;
 
     const keys = dedupeFields.filter(f => clean[f] !== undefined).map(f => `${f}=${String(clean[f]).toLowerCase()}`);
     if (keys.some(k => seenKeys.has(k))) continue;

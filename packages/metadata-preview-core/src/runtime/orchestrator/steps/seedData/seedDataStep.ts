@@ -1,11 +1,11 @@
 import { BaseSetupStep } from '../../base/baseSetupStep';
-import { SetupContext, SetupStepResult } from '../../contracts/setupContext';
+import { SetupContext, SetupStepResult, StepOutcome } from '../../contracts/setupContext';
 import { BaseStepConfig, SeedDataConfig } from '../../contracts/setupStepConfig';
 import { StepName } from '../stepNameEnum';
 import { messageOf } from '../../../utils/utils';
-import { generateSeedRecords } from './seedGenerator';
+import { createFaker, generateSeedRecords, regeneratePicklists } from './seedGenerator';
 import { planSeedOrder } from './seedPlanner';
-import { findProjectRoot, writeSeedPlanFile } from './seedPlanWriter';
+import { writeSeedPlanFile } from './seedPlanWriter';
 import { buildSeedObjects } from './seedSchema';
 import { DEFAULT_MAX_OBJECTS, RECORDS_PER_OBJECT, SeedStatus } from './seedTypes';
 import { scanProjectUsage } from './seedUsage';
@@ -15,18 +15,27 @@ type SeedSettings = Required<Omit<SeedDataConfig, keyof BaseStepConfig>>;
 
 const DEFAULTS: SeedSettings = { maxObjects: DEFAULT_MAX_OBJECTS };
 
-/** Seeding runs before the preview URL is minted, so it is capped. */
+/**
+ * Seeding runs before the preview URL is minted, so it is capped. The base
+ * class aborts the step's signal when this fires. A timeout of 0 would disable
+ * the cap, and then the signal never fires.
+ */
 const SEED_TIMEOUT_MS = 5 * 60 * 1000;
 
-/** Supplies the Salesforce locale (`de_DE`) the sample data is generated in. */
+/**
+ * Supplies the Salesforce locale (`de_DE`) the sample data is generated in.
+ * Planned, not yet effective: only the default locale is seeded today.
+ */
 export type SeedLocaleProvider = (context: SetupContext) => string | Promise<string>;
 
 export interface SeedDataStepDeps {
+  /** Locale injection point for planned localization; currently has no effect on the generated data. */
   localeProvider?: SeedLocaleProvider;
 }
 
-// The locale is fixed to en_US for now. Localizing the sample data from the
-// preview user's locale will be added later, through the injected provider.
+// Locale support is a planned goal, to be picked up later. For now the provider is
+// plumbing only: `resolveFakerLocale` ignores its input, so only the default locale
+// (en_US) is seeded whatever a provider returns.
 const defaultLocaleProvider: SeedLocaleProvider = () => 'en_US';
 
 /**
@@ -39,35 +48,35 @@ const defaultLocaleProvider: SeedLocaleProvider = () => 'en_US';
  *
  *   scan project source -> describe (preview org) -> plan parents-first
  *   -> generate (faker, in the injected locale) -> wire lookups + write
- *   -> seed-plan/<Object>.json per inserted object
+ *   -> .seed-plan/<Object>.json per inserted object
  *
  * Runs last, so the project's permission sets are already assigned. Best-effort:
- * it never fails the preview. Skips once the record is marked `isSeedDone`
- * (set only after a seeded or partial run; reset when the org is marked dirty).
+ * it never fails the preview.
  *
- * Cancellation: each run owns an AbortController. It is aborted when the step
- * times out (5 minutes) and when a newer seed run starts on this step instance
- * (a new preview), so the old writer stops between objects and chunks.
+ * Cancellation: the base class passes a per-attempt `signal` to `doExecute`
+ * and aborts it when the step times out (5 minutes). The timeout alone only
+ * rejects the race; it does not stop in-flight scan, describe or writes, whose
+ * late effects would hit the org after the step moved on. So the signal is
+ * checked between phases (after scan, schema, project-root lookup, and before
+ * writing) and passed to the writer, which stops between objects and chunks.
+ * `onObjectWritten` still fires for chunks already inserted, so seed-plan files
+ * stay accurate. With `timeout: 0` (no timeout) the signal never fires. Each
+ * run has its own signal and shares no state with other runs on the same step instance, so a
+ * newer run never aborts an older one. A run-wide cancel signal can be combined in via
+ * `AbortSignal.any` without changing this step.
  *
  * Known and accepted: a timed-out or aborted seed run is left half done. Some
- * records are inserted, some seed-plan files may be written, and `isSeedDone`
- * is NOT set. The next preview seeds again. An insert call already in flight
+ * records are inserted and some seed plan files may be written. An insert call already in flight
  * is not interrupted.
  */
 export class SeedDataStep extends BaseSetupStep {
   readonly name = StepName.SeedData;
 
   private readonly localeProvider: SeedLocaleProvider;
-  /** The in-flight run's controller; aborted by a newer run or by the timeout. */
-  private current?: AbortController;
 
   constructor(config?: SeedDataConfig, deps: SeedDataStepDeps = {}) {
     super('SeedDataStep', { timeout: SEED_TIMEOUT_MS, ...config });
     this.localeProvider = deps.localeProvider ?? defaultLocaleProvider;
-  }
-
-  protected onTimeout(): void {
-    this.current?.abort();
   }
 
   shouldExecute(context: SetupContext): boolean {
@@ -78,49 +87,71 @@ export class SeedDataStep extends BaseSetupStep {
       return false;
     }
 
-    if (context.record.isSeedDone === true) {
-      this.log(context).info('Skipping data seeding - already done for this org');
-      return false;
-    }
-
     return true;
   }
 
-  protected async doExecute(context: SetupContext): Promise<SetupStepResult> {
+  protected async doExecute(context: SetupContext, signal: AbortSignal): Promise<SetupStepResult> {
     const validationError = this.requireConnection(context);
     if (validationError) return validationError;
 
     const log = this.log(context);
-    this.current?.abort();
-    const controller = new AbortController();
-    this.current = controller;
     const config = this.mergeConfig<SeedDataConfig & SeedSettings>(DEFAULTS, context);
     const connection = context.connection!;
     const record = context.record!;
 
     const { fsPaths } = await context.projectFiles.getSourcePaths();
     const usage = await scanProjectUsage(fsPaths, context.projectFiles, log);
+    if (signal.aborted) return this.stopped(log, 0, 0);
     if (usage.customObjects.length + usage.standardObjects.length === 0) {
-      return this.createSuccessResult('No objects to seed', { status: 'skipped', inserted: 0 });
+      return this.createSuccessResult(
+        'No objects to seed',
+        { status: 'skipped', inserted: 0 },
+        { outcome: outcomeOf('skipped') }
+      );
     }
 
-    const objects = await buildSeedObjects(connection, usage, config.maxObjects, context.logger);
+    const objects = await buildSeedObjects(connection, usage, config.maxObjects, log);
+    if (signal.aborted) return this.stopped(log, 0, 0);
     if (objects.length === 0) {
-      return this.createSuccessResult('No seedable objects', { status: 'skipped', inserted: 0 });
+      return this.createSuccessResult(
+        'No seedable objects',
+        { status: 'skipped', inserted: 0 },
+        { outcome: outcomeOf('skipped') }
+      );
     }
 
     const plan = planSeedOrder(objects);
     if (plan.dropped.length > 0)
       log.warn(`Not seeding ${plan.dropped.length} object(s) with a required lookup cycle: ${plan.dropped.join(', ')}`);
-    const counts = new Map(objects.map(o => [o.name, RECORDS_PER_OBJECT]));
+    // Only planned objects get records; dropped ones are counted once, below.
+    const counts = new Map(plan.order.map(name => [name, RECORDS_PER_OBJECT]));
     log.info(`Seeding ${plan.order.length} object(s), ${RECORDS_PER_OBJECT} record(s) each: ${plan.order.join(', ')}`);
 
-    const projectRoot = await findProjectRoot(context.projectFiles, fsPaths);
-    if (!projectRoot) log.warn('No sfdx-project.json found above the source paths; not writing seed-plan files');
+    let projectRoot: string | undefined;
+    try {
+      projectRoot = await context.projectFiles.getProjectRoot?.();
+    } catch {
+      projectRoot = undefined;
+    }
+    if (!projectRoot) log.warn('The host gave no project root; not writing seed plan files');
+    if (signal.aborted) return this.stopped(log, 0, 0);
 
     const locale = await this.localeProvider(context);
+    if (signal.aborted) return this.stopped(log, 0, 0);
+    const retryFaker = createFaker(undefined, locale);
+    let shortfall = 0;
     const results = await context.uiService.withProgress('Adding sample data...', async () => {
-      const generated = generateSeedRecords(objects, counts, context.logger, { locale });
+      const generated = generateSeedRecords(
+        objects.filter(o => counts.has(o.name)),
+        counts,
+        log,
+        {
+          locale,
+          onShortfall: (_name, requested, produced) => {
+            shortfall += requested - produced;
+          }
+        }
+      );
       return writeSeedRecords(
         connection,
         plan,
@@ -128,7 +159,8 @@ export class SeedDataStep extends BaseSetupStep {
         generated,
         {
           userId: record.userId,
-          signal: controller.signal,
+          signal,
+          regenerate: (object, row, fields) => regeneratePicklists(retryFaker, object, row, fields),
           onObjectWritten: async written => {
             if (projectRoot)
               await writeSeedPlanFile(
@@ -137,55 +169,51 @@ export class SeedDataStep extends BaseSetupStep {
                 record.orgId,
                 written.object,
                 written.records,
-                context.logger
+                log,
+                plan.deferred.filter(d => d.object === written.object)
               );
           }
         },
-        context.logger
+        log
       );
     });
 
     const inserted = results.reduce((n, r) => n + r.inserted, 0);
-    const failed = results.reduce((n, r) => n + r.failed, 0);
-    if (controller.signal.aborted) {
-      // Half done on purpose: reported as failed so `isSeedDone` stays unset.
-      log.warn(`Data seeding was stopped early; left half done (${inserted} inserted)`);
-      return this.createSuccessResult(`Seeding stopped early: ${inserted} record(s) inserted`, {
-        status: 'failed' satisfies SeedStatus,
-        inserted,
-        failed
-      });
-    }
+    // Records lost to sanitizing, plus whole objects dropped for a required lookup cycle.
+    const failed = results.reduce((n, r) => n + r.failed, 0) + shortfall + plan.dropped.length * RECORDS_PER_OBJECT;
+    const linked = results.reduce((n, r) => n + (r.linked ?? 0), 0);
+    const linkFailed = results.reduce((n, r) => n + (r.linkFailed ?? 0), 0);
+    if (linked > 0 || linkFailed > 0)
+      log.info(`Deferred lookups: ${linked} row update(s) succeeded, ${linkFailed} failed`);
+    if (signal.aborted) return this.stopped(log, inserted, failed);
     const status = statusOf(inserted, failed);
-    return this.createSuccessResult(`Seeded ${inserted} record(s), ${failed} failed`, { status, inserted, failed });
+    const linkNote = linked > 0 || linkFailed > 0 ? `, ${linked} link update(s) applied, ${linkFailed} failed` : '';
+    return this.createSuccessResult(
+      `Seeded ${inserted} record(s), ${failed} failed${linkNote}`,
+      { status, inserted, failed, ...(linkNote && { linked, linkFailed }) },
+      { outcome: outcomeOf(status) }
+    );
   }
 
-  /**
-   * Mark the record `isSeedDone` after a run that inserted data (seeded or
-   * partial), so the next preview doesn't insert the same data again. Never
-   * marked on `skipped` (nothing to seed, or nothing written) or on `failed`
-   * (retried next time).
-   */
-  protected async afterExecute(context: SetupContext, result: SetupStepResult): Promise<void> {
-    if (!result.success || !context.record || !isDone(result)) {
-      return;
-    }
-
-    try {
-      const updated = { ...context.record, isSeedDone: true };
-      await context.storage.save(updated);
-      context.record = updated;
-      this.log(context).debug('Updated data seeding status in storage');
-    } catch (err) {
-      this.log(context).warn(`Failed to update data seeding status in storage: ${messageOf(err)}`);
-    }
+  /** Half done on purpose: reported as failed. */
+  private stopped(log: ReturnType<SeedDataStep['log']>, inserted: number, failed: number): SetupStepResult {
+    log.warn(`Data seeding was stopped early; left half done (${inserted} inserted)`);
+    return this.createSuccessResult(
+      `Seeding stopped early: ${inserted} record(s) inserted`,
+      { status: 'failed' satisfies SeedStatus, inserted, failed },
+      { outcome: outcomeOf('failed') }
+    );
   }
 
   /** Never fails the run: the reason goes to the log and the step reports success. */
   protected handleError(error: unknown, context: SetupContext, duration: number): SetupStepResult {
     const reason = messageOf(error);
     this.log(context).warn(`Data seeding failed; continuing without sample data: ${reason} (${duration}ms)`);
-    return this.createSuccessResult(`Data seeding failed: ${reason}`, { status: 'failed' satisfies SeedStatus });
+    return this.createSuccessResult(
+      `Data seeding failed: ${reason}`,
+      { status: 'failed' satisfies SeedStatus },
+      { outcome: outcomeOf('failed') }
+    );
   }
 }
 
@@ -195,7 +223,5 @@ const statusOf = (inserted: number, failed: number): SeedStatus => {
   return failed > 0 ? 'failed' : 'skipped';
 };
 
-const isDone = (result: SetupStepResult): boolean => {
-  const status = result.data?.status;
-  return status === 'seeded' || status === 'partial';
-};
+/** Maps the seed status to the shared step outcome. Only `seeded` is renamed. */
+const outcomeOf = (status: SeedStatus): StepOutcome => (status === 'seeded' ? 'success' : status);

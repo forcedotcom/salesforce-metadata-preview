@@ -22,9 +22,10 @@ const SHORT_TEXT_LENGTH = 5;
 // ---------------------------------------------------------------------------
 
 /**
- * Pick a faker locale for a Salesforce locale. Localization has not landed yet,
- * so every locale falls back to English. Only faker's `en` and `base` locales
- * are bundled; widen this when localization is added.
+ * Pick a faker locale for a Salesforce locale. Locale support is a planned goal, to be
+ * picked up later: the input is ignored and every locale falls back to English, so only
+ * the default locale is seeded. Only faker's `en` and `base` locales are bundled; widen
+ * this when localization is added.
  */
 export function resolveFakerLocale(_userLocale?: string): string {
   return 'en_US';
@@ -322,6 +323,33 @@ function objectNameGen(object: SeedObject): NameGen {
   return row?.generate ?? GENERIC_NAME;
 }
 
+// --- Safe third-party-free values ------------------------------------------
+
+/** Reserved example domain (RFC 2606). Generated emails, urls and domains never leave it. */
+export const SEED_EMAIL_DOMAIN = 'example.com';
+export const SEED_URL_HOST = `www.${SEED_EMAIL_DOMAIN}`;
+
+const asciiLower = (s: string): string =>
+  s
+    .normalize('NFD')
+    .replace(/[^a-zA-Z0-9]/g, '')
+    .toLowerCase();
+
+export const safeEmail = (f: Faker, p: Persona): string =>
+  `${asciiLower(p.firstName) || 'user'}.${asciiLower(p.lastName) || 'seed'}.${f.string.numeric({ length: 4, allowLeadingZeros: true })}@${SEED_EMAIL_DOMAIN}`;
+
+export const safeUrl = (f: Faker): string =>
+  `https://${SEED_URL_HOST}/${f.string.alphanumeric({ length: 8, casing: 'lower' })}`;
+
+export const safeImageUrl = (f: Faker): string => `${safeUrl(f)}.png`;
+
+export const safeDomain = (f: Faker): string =>
+  `${f.string.alpha({ length: 8, casing: 'lower' })}.${SEED_EMAIL_DOMAIN}`;
+
+/** `(NXX) 555-01NN`: the 555-01xx block is reserved for fictional use. */
+export const safePhone = (f: Faker): string =>
+  `(${f.number.int({ min: 201, max: 989 })}) 555-01${f.string.numeric({ length: 2, allowLeadingZeros: true })}`;
+
 // --- Text -----------------------------------------------------------------
 
 type TextGen = (faker: Faker, persona: Persona) => string;
@@ -334,7 +362,7 @@ const PARAGRAPH: TextGen = f =>
 const IMAGE_ROW: HintRow<TextGen> = {
   id: 'image',
   keywords: ['picture', 'image', 'photo', 'logo', 'thumbnail', 'avatar'],
-  generate: f => f.image.url()
+  generate: f => safeImageUrl(f)
 };
 
 const TEXT_ROWS: readonly HintRow<TextGen>[] = [
@@ -353,7 +381,6 @@ const TEXT_ROWS: readonly HintRow<TextGen>[] = [
   { id: 'middleName', standard: ['middlename'], keywords: ['middle name'], generate: f => f.person.middleName() },
   {
     id: 'fullName',
-    standard: ['name'],
     keywords: ['full name', 'display name', 'owner name', 'manager name', ...withName(PERSON_WORDS)],
     generate: (_f, p) => fullName(p)
   },
@@ -401,7 +428,7 @@ const TEXT_ROWS: readonly HintRow<TextGen>[] = [
     keywords: ['username', 'login', 'handle', 'nickname', 'alias'],
     generate: f => f.internet.username()
   },
-  { id: 'domain', keywords: ['domain', 'hostname'], generate: f => f.internet.domainName() },
+  { id: 'domain', keywords: ['domain', 'hostname'], generate: f => safeDomain(f) },
   { id: 'iban', keywords: ['iban'], generate: f => f.finance.iban() },
   { id: 'routing', keywords: ['routing number'], generate: f => f.finance.routingNumber() },
   { id: 'bic', keywords: ['swift', 'bic'], generate: f => f.finance.bic() },
@@ -414,7 +441,7 @@ const TEXT_ROWS: readonly HintRow<TextGen>[] = [
   { id: 'color', keywords: ['color', 'colour'], generate: f => f.color.human() },
   {
     id: 'identifier',
-    standard: ['accountnumber', 'sic', 'tickersymbol', 'fax'],
+    standard: ['accountnumber', 'sic', 'tickersymbol'],
     keywords: ['code', 'sku', 'number', 'reference', 'ref', 'serial', 'identifier', 'id'],
     generate: CODE
   },
@@ -426,7 +453,7 @@ const TEXT_ROWS: readonly HintRow<TextGen>[] = [
   },
   {
     id: 'shortText',
-    standard: ['subject', 'industry', 'site'],
+    standard: ['subject', 'site'],
     keywords: ['subject', 'headline', 'topic'],
     generate: PHRASE
   }
@@ -518,6 +545,11 @@ function numberRange(field: SeedField, refYear: number): NumberRange {
   const scale = field.kind === 'int' ? 0 : (field.scale ?? 2);
   const intDigits = Math.min((field.precision ?? 18) - scale, SAFE_INTEGER_DIGITS);
   const limit = intDigits > 0 ? 10 ** intDigits - 1 : 0;
+  // No integer digits (precision == scale): fractions only, strictly below 1.
+  if (intDigits <= 0 && scale > 0) {
+    const digits = Math.min(scale, MAX_FRACTION_DIGITS);
+    return { min: 0, max: 1 - 10 ** -digits, scale };
+  }
 
   let [min, max] = [1, 10_000];
   if (LATITUDE_RE.test(field.name)) [min, max] = [-90, 90];
@@ -547,7 +579,7 @@ const DATE_ROWS: readonly HintRow<DateKind>[] = [
   { id: 'birth', standard: ['birthdate'], keywords: ['birth', 'dob', 'birthday'], generate: 'birth' },
   {
     id: 'past',
-    standard: ['createddate', 'startdate'],
+    standard: ['startdate'],
     keywords: [
       'created',
       'opened',
@@ -616,11 +648,11 @@ export function fakeValue(
         ? objectNameGen(object)(faker, persona, object)
         : textGen(field, object)(faker, persona);
     case 'email':
-      return faker.internet.email({ firstName: persona.firstName, lastName: persona.lastName }).toLowerCase();
+      return safeEmail(faker, persona);
     case 'phone':
-      return faker.phone.number({ style: 'national' });
+      return safePhone(faker);
     case 'url':
-      return isImageField(field) ? faker.image.url() : faker.internet.url();
+      return isImageField(field) ? safeImageUrl(faker) : safeUrl(faker);
     case 'picklist':
       return picklist.length > 0 ? faker.helpers.arrayElement(picklist) : undefined;
     case 'multipicklist':
@@ -653,11 +685,37 @@ export function fakeRecord(faker: Faker, object: SeedObject): SeedRecord {
   return record;
 }
 
+/**
+ * New values for some picklist fields of a row the org rejected. Draws again
+ * (a few times) if a value comes out the same; dependent picklists stay valid
+ * under their controller. Only picklist fields are returned.
+ */
+export function regeneratePicklists(faker: Faker, object: SeedObject, row: SeedRecord, fields: string[]): SeedRecord {
+  const picklists = object.fields.filter(
+    f => fields.includes(f.name) && (f.kind === 'picklist' || f.kind === 'multipicklist')
+  );
+  let next: SeedRecord = {};
+  for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
+    const draft: SeedRecord = { ...row };
+    for (const f of picklists) {
+      const value = fakeValue(faker, f, object);
+      if (value !== undefined) draft[f.name] = value as SeedRecord[string];
+    }
+    const [clean] = sanitizeRecords(object, [draft], new Set(), () => faker.number.float());
+    next = {};
+    for (const f of picklists) if (clean?.[f.name] !== undefined) next[f.name] = clean[f.name];
+    if (picklists.some(f => next[f.name] !== row[f.name])) break;
+  }
+  return next;
+}
+
 export interface GenerateOptions {
   /** Repeatable output (tests). */
   seed?: number;
   /** Salesforce locale to generate in, e.g. `de_DE`. Supplied by the caller. Falls back to English. */
   locale?: string;
+  /** Called for each object that ends with fewer records than requested. */
+  onShortfall?: (objectName: string, requested: number, produced: number) => void;
 }
 
 /**
@@ -682,14 +740,17 @@ export function generateSeedRecords(
     const out: SeedRecord[] = [];
     for (let i = 0; i < count; i++) {
       for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
-        const [clean] = sanitizeRecords(object, [fakeRecord(faker, object)], seenKeys);
+        const [clean] = sanitizeRecords(object, [fakeRecord(faker, object)], seenKeys, () => faker.number.float());
         if (clean) {
           out.push(clean);
           break;
         }
       }
     }
-    if (out.length < count) logger.debug(`${object.name}: generated ${out.length}/${count}`);
+    if (out.length < count) {
+      logger.warn(`${object.name}: generated ${out.length} of ${count} requested record(s)`);
+      options.onShortfall?.(object.name, count, out.length);
+    }
     records.set(object.name, out);
   }
   logger.info(`Generated sample data for ${records.size} object(s) (locale ${resolveFakerLocale(options.locale)})`);

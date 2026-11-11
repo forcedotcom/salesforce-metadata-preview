@@ -3,7 +3,9 @@ import {
   createPersona,
   fakeValue,
   generateSeedRecords,
-  resolveFakerLocale
+  resolveFakerLocale,
+  SEED_EMAIL_DOMAIN,
+  SEED_URL_HOST
 } from '../../../../../src/runtime/orchestrator/steps/seedData/seedGenerator';
 import { SeedField, SeedObject } from '../../../../../src/runtime/orchestrator/steps/seedData/seedTypes';
 import { createStubLogger } from '../../../../helpers/loggerTestUtils';
@@ -45,6 +47,10 @@ describe('generateSeedRecords', () => {
   it('makes the asked count of records with values drawn from the metadata', () => {
     const records = generateSeedRecords([vendor], counts(40), createStubLogger(), { seed: 1 }).get('Vendor__c')!;
     expect(records).toHaveLength(40);
+    // Optionals are blank ~10% of the time: per-record checks only when present, plus a
+    // whole-sample check (fixed seed) that each kind of optional value shows up at least once.
+    expect(records.some(r => r.Price__c !== undefined)).toBe(true);
+    expect(records.some(r => r.Email__c !== undefined)).toBe(true);
     for (const r of records) {
       expect(['Active', 'Inactive']).toContain(r.Status__c);
       if (r.Price__c !== undefined) expect(Math.abs(r.Price__c as number)).toBeLessThan(1000);
@@ -215,6 +221,54 @@ describe('generateSeedRecords sanitizing', () => {
     const records = generateSeedRecords([o], new Map([['T__c', 5]]), createStubLogger(), { seed: 4 }).get('T__c')!;
     for (const r of records) expect(String(r.Name).length).toBeLessThanOrEqual(5);
   });
+
+  it('keeps records for required and optional Number(5,5) fields', () => {
+    const o = obj('Ratio__c', [
+      field({ name: 'Name', kind: 'string', required: true }),
+      field({ name: 'Req__c', kind: 'double', required: true, precision: 5, scale: 5 }),
+      field({ name: 'Opt__c', kind: 'double', precision: 5, scale: 5 })
+    ]);
+    // Optional fields may be blank by design; only check them when present, and require
+    // that some were generated across the whole sample (fixed seeds).
+    let optionalSeen = 0;
+    for (let seed = 1; seed <= 20; seed++) {
+      const shortfalls: number[] = [];
+      const records = generateSeedRecords([o], new Map([['Ratio__c', 25]]), createStubLogger(), {
+        seed,
+        onShortfall: (_n, _req, produced) => shortfalls.push(produced)
+      }).get('Ratio__c')!;
+      expect(shortfalls).toEqual([]);
+      expect(records).toHaveLength(25);
+      for (const r of records) {
+        expect(r.Req__c).toBeGreaterThanOrEqual(0);
+        expect(r.Req__c).toBeLessThan(1);
+        if (r.Opt__c === undefined) continue;
+        optionalSeen++;
+        expect(r.Opt__c).toBeGreaterThanOrEqual(0);
+        expect(r.Opt__c).toBeLessThan(1);
+      }
+    }
+    expect(optionalSeen).toBeGreaterThan(0);
+  });
+
+  it('generates varied fractions for Number(5,5)', () => {
+    const o = obj('Frac__c', [
+      field({ name: 'Name', kind: 'string', required: true }),
+      field({ name: 'Req__c', kind: 'double', required: true, precision: 5, scale: 5 })
+    ]);
+    const run = (): number[] =>
+      generateSeedRecords([o], new Map([['Frac__c', 20]]), createStubLogger(), { seed: 9 })
+        .get('Frac__c')!
+        .map(r => r.Req__c as number);
+    const values = run();
+    expect(new Set(values).size).toBeGreaterThan(10);
+    for (const v of values) {
+      expect(v).toBeGreaterThanOrEqual(0);
+      expect(v).toBeLessThan(1);
+      expect(String(v).split('.')[1]?.length ?? 0).toBeLessThanOrEqual(5);
+    }
+    expect(run()).toEqual(values);
+  });
 });
 
 describe('fakeValue branches', () => {
@@ -355,8 +409,8 @@ describe('fakeValue branches', () => {
       ['Account_Number__c', /^[A-Z0-9]{8}$/],
       ['Account_Id__c', /^[A-Z0-9]{8}$/],
       ['AccountNumber', /^[A-Z0-9]{8}$/],
-      ['Logo__c', /^https?:\/\//],
-      ['Avatar__c', /^https?:\/\//],
+      ['Logo__c', /^https:\/\/www\.example\.com\/[a-z0-9]{8}\.png$/],
+      ['Avatar__c', /^https:\/\/www\.example\.com\/[a-z0-9]{8}\.png$/],
       ['Username__c', /^\S+$/],
       ['Alias', /^\S+$/],
       ['Domain__c', /\./],
@@ -441,7 +495,7 @@ describe('fakeValue branches', () => {
     });
 
     it('Image-named text fields get a URL', () => {
-      expect(text('Logo__c')).toMatch(/^https?:\/\//);
+      expect(text('Logo__c')).toMatch(/^https:\/\/www\.example\.com\//);
     });
 
     it('ignores a namespace prefix', () => {
@@ -489,9 +543,13 @@ describe('fakeValue branches', () => {
 
   describe('other kinds', () => {
     it('phone, url, image url', () => {
-      expect(String(fakeValue(faker, field({ name: 'P__c', kind: 'phone' }), obj('X__c')))).toMatch(/\d/);
-      expect(String(fakeValue(faker, field({ name: 'U__c', kind: 'url' }), obj('X__c')))).toMatch(/^https?:\/\//);
-      expect(String(fakeValue(faker, field({ name: 'Photo__c', kind: 'url' }), obj('X__c')))).toMatch(/^https?:\/\//);
+      expect(String(fakeValue(faker, field({ name: 'P__c', kind: 'phone' }), obj('X__c')))).toMatch(
+        /^\(\d{3}\) 555-01\d{2}$/
+      );
+      expect(String(fakeValue(faker, field({ name: 'U__c', kind: 'url' }), obj('X__c')))).toMatch(
+        /^https:\/\/www\.example\.com\/[a-z0-9]{8}$/
+      );
+      expect(String(fakeValue(faker, field({ name: 'Photo__c', kind: 'url' }), obj('X__c')))).toMatch(/\.png$/);
     });
 
     it('multipicklist joins 1-3 values with semicolons; without values it is empty', () => {
@@ -557,6 +615,7 @@ describe('fakeValue branches', () => {
     it('email follows the persona', () => {
       const email = String(fakeValue(faker, field({ name: 'E__c', kind: 'email' }), obj('X__c'), persona));
       expect(email).toBe(email.toLowerCase());
+      expect(email.endsWith(`@${SEED_EMAIL_DOMAIN}`)).toBe(true);
     });
   });
 
@@ -620,7 +679,9 @@ describe('fakeValue branches', () => {
     });
 
     it('handles a field with no integer digits', () => {
-      expect(num('Frac__c', { precision: 2, scale: 2 })).toBe(0);
+      const v = num('Frac__c', { precision: 2, scale: 2 });
+      expect(v).toBeGreaterThanOrEqual(0);
+      expect(v).toBeLessThan(1);
     });
 
     it('int fields produce whole numbers', () => {
@@ -638,7 +699,7 @@ describe('generateSeedRecords retries and logging', () => {
     ]);
     const records = generateSeedRecords([tiny], new Map([['Tiny__c', 4]]), logger, { seed: 9 }).get('Tiny__c')!;
     expect(records).toHaveLength(1);
-    expect(logger.debug).toHaveBeenCalledWith('Tiny__c: generated 1/4');
+    expect(logger.warn).toHaveBeenCalledWith('Tiny__c: generated 1 of 4 requested record(s)');
     expect(logger.info).toHaveBeenCalledWith(expect.stringContaining('locale en_US'));
   });
 
@@ -654,5 +715,88 @@ describe('generateSeedRecords retries and logging', () => {
 
   it('createFaker without a seed still returns a working faker', () => {
     expect(createFaker().person.firstName().length).toBeGreaterThan(0);
+  });
+});
+
+describe('third-party safety', () => {
+  const objects = ['Account', 'Contact', 'Lead', 'Vendor__c'].map(n =>
+    obj(n, [
+      field({ name: 'Email__c', kind: 'email', length: 80 }),
+      field({ name: 'Phone__c', kind: 'phone', length: 40 }),
+      field({ name: 'Website__c', kind: 'url' }),
+      field({ name: 'Logo__c', kind: 'url' }),
+      field({ name: 'Domain__c', kind: 'string' }),
+      field({ name: 'Hostname__c', kind: 'string' })
+    ])
+  );
+
+  it('uses only allowlisted emails, urls, domains and phones', () => {
+    // Optionals may be blank (~10%), so each check is per present value; the seen counts
+    // assert that every kind of value was actually generated somewhere in the fixed-seed sample.
+    const seen = { email: 0, phone: 0, url: 0, domain: 0 };
+    for (const seed of [1, 2, 3, 42, 1234]) {
+      const out = generateSeedRecords(objects, new Map(objects.map(o => [o.name, 25])), createStubLogger(), { seed });
+      for (const records of out.values()) {
+        for (const r of records) {
+          if (r.Email__c !== undefined) {
+            seen.email++;
+            expect(String(r.Email__c)).toMatch(/^[a-z0-9.]+@example\.com$/);
+          }
+          if (r.Phone__c !== undefined) {
+            seen.phone++;
+            expect(String(r.Phone__c)).toMatch(/^\(\d{3}\) 555-01\d{2}$/);
+          }
+          for (const k of ['Website__c', 'Logo__c']) {
+            if (r[k] === undefined) continue;
+            seen.url++;
+            expect(new URL(String(r[k])).host).toBe(SEED_URL_HOST);
+          }
+          for (const k of ['Domain__c', 'Hostname__c']) {
+            if (r[k] === undefined) continue;
+            seen.domain++;
+            expect(String(r[k])).toMatch(/^[a-z]+\.example\.com$/);
+          }
+        }
+      }
+    }
+    expect(seen.email).toBeGreaterThan(0);
+    expect(seen.phone).toBeGreaterThan(0);
+    expect(seen.url).toBeGreaterThan(0);
+    expect(seen.domain).toBeGreaterThan(0);
+  });
+
+  it('phone area codes never start with 0 or 1', () => {
+    const faker = createFaker(5);
+    for (let i = 0; i < 200; i++) {
+      const v = String(fakeValue(faker, field({ name: 'P__c', kind: 'phone' }), obj('X__c')));
+      expect(v).toMatch(/^\([2-9]\d{2}\)/);
+    }
+  });
+});
+
+describe('regeneratePicklists', () => {
+  const { regeneratePicklists, createFaker } = jest.requireActual(
+    '../../../../../src/runtime/orchestrator/steps/seedData/seedGenerator'
+  );
+  const object = {
+    name: 'Case',
+    label: 'Case',
+    references: [],
+    fields: [
+      { name: 'Name', label: 'Name', kind: 'string', required: false },
+      { name: 'Status', label: 'Status', kind: 'picklist', picklistValues: ['A', 'B', 'C', 'D'] }
+    ]
+  };
+
+  it('returns only new picklist values from the allowed list', () => {
+    const faker = createFaker(7);
+    const next = regeneratePicklists(faker, object, { Name: 'x', Status: 'A' }, ['Status']);
+    expect(Object.keys(next)).toEqual(['Status']);
+    expect(['A', 'B', 'C', 'D']).toContain(next.Status);
+  });
+
+  it('ignores non-picklist and unnamed fields', () => {
+    const faker = createFaker(7);
+    expect(regeneratePicklists(faker, object, { Name: 'x' }, ['Name'])).toEqual({});
   });
 });

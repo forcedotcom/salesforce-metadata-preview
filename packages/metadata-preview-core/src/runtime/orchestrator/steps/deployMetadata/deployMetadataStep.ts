@@ -74,7 +74,7 @@ export class DeployMetadataStep extends BaseSetupStep {
     return true;
   }
 
-  protected async doExecute(context: SetupContext): Promise<SetupStepResult> {
+  protected async doExecute(context: SetupContext, _signal: AbortSignal): Promise<SetupStepResult> {
     const log = this.log(context);
 
     const validationError = this.requireConnection(context);

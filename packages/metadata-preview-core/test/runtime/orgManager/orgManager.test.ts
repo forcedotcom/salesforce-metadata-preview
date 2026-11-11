@@ -1170,7 +1170,7 @@ describe('OrgManager', () => {
   });
 
   it('marks preview org dirty when matching record exists', async () => {
-    const record = baseRecord({ isDeploymentDone: true, isPermsetAssignmentDone: true, isSeedDone: true });
+    const record = baseRecord({ isDeploymentDone: true, isPermsetAssignmentDone: true });
     const storage = createStorage([record]);
     const { conn } = createSourceConnection();
 
@@ -1181,8 +1181,7 @@ describe('OrgManager', () => {
       expect.objectContaining({
         orgId: record.orgId,
         isDeploymentDone: false,
-        isPermsetAssignmentDone: false,
-        isSeedDone: false
+        isPermsetAssignmentDone: false
       })
     );
   });

@@ -17,9 +17,7 @@ export const CoreTelemetryEvent = {
    * One per EXECUTED setup step (skipped steps emit nothing). Carries the fixed
    * step name and outcome as properties `{ step, status }`, the org identifiers
    * `{ sourceOrgId?, orgId? }` once an org exists, and the step's wall-clock cost
-   * as measurement `{ durationMs }`. `status` is `success` / `failed`, except for
-   * the seedData step, which reports its own outcome (`seeded` / `partial` /
-   * `failed` / `skipped`) because it never fails the preview. The deploy step's `durationMs` is the
+   * as measurement `{ durationMs }`. The deploy step's `durationMs` is the
    * deploy's own start-to-end time.
    */
   SetupStep: 'preview.setupStep',

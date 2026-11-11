@@ -6,7 +6,8 @@ import { SeedObject, SeedRecord } from './seedTypes';
 /** sObject Collections ceiling per call. */
 const CHUNK_SIZE = 200;
 
-type SaveResultLike = { success: boolean; id?: string; errors?: Array<{ message?: string } | string> };
+type SaveError = { statusCode?: string; errorCode?: string; message?: string; fields?: string[] };
+type SaveResultLike = { success: boolean; id?: string; errors?: Array<SaveError | string> };
 
 /** Share of records that get an optional lookup set. */
 export const OPTIONAL_LOOKUP_FILL_RATIO = 0.7;
@@ -28,6 +29,14 @@ export interface SeedWriteResult {
   records: InsertedRecord[];
   /** First failure text, for the log. */
   firstError?: string;
+  /**
+   * Successful row UPDATES in the second pass: one per record per deferred field, so an object
+   * with two deferred fields and 10 records counts up to 20. Not distinct lookups or rows.
+   * Absent when the pass did nothing for this object.
+   */
+  linked?: number;
+  /** Failed row UPDATES in the second pass (same unit as `linked`). Not counted in `failed`. */
+  linkFailed?: number;
 }
 
 export interface WriteOptions {
@@ -39,17 +48,54 @@ export interface WriteOptions {
   onObjectWritten?: (result: SeedWriteResult) => void | Promise<void>;
   /** Checked before each object and each chunk; on abort the writer stops and returns the partial results. */
   signal?: AbortSignal;
+  /**
+   * Fresh values for the named picklist fields of one row, used to retry rows the org rejected with
+   * INVALID_OR_NULL_FOR_RESTRICTED_PICKLIST. Without it, those rows are not retried.
+   */
+  regenerate?: (object: SeedObject, row: SeedRecord, fields: string[]) => SeedRecord;
   /** Injectable for tests. */
   random?: () => number;
 }
 
+/** Retries per row for a rejected restricted picklist value. */
+export const MAX_PICKLIST_RETRIES = 2;
+const PICKLIST_ERROR = 'INVALID_OR_NULL_FOR_RESTRICTED_PICKLIST';
+
 function errorText(result: SaveResultLike): string {
   const first = result.errors?.[0];
   if (!first) return 'unknown error';
-  return typeof first === 'string' ? first : (first.message ?? 'unknown error');
+  if (typeof first === 'string') return first;
+  const code = first.statusCode ?? first.errorCode;
+  const fields = first.fields?.length ? ` [${first.fields.join(', ')}]` : '';
+  return `${code ? `${code}: ` : ''}${first.message ?? 'unknown error'}${fields}`;
+}
+
+const isPicklistError = (result: SaveResultLike): boolean =>
+  result.errors?.some(e => typeof e !== 'string' && (e.statusCode ?? e.errorCode) === PICKLIST_ERROR) ?? false;
+
+/** The picklist fields the org named in the error, kept to ones the object has; all of its picklists if none named. */
+function picklistFields(result: SaveResultLike, object: SeedObject): string[] {
+  const picklists = object.fields.filter(f => f.kind === 'picklist' || f.kind === 'multipicklist').map(f => f.name);
+  const named = result.errors?.flatMap(e => (typeof e === 'string' ? [] : (e.fields ?? []))) ?? [];
+  const hit = picklists.filter(n => named.includes(n));
+  return hit.length > 0 ? hit : picklists;
+}
+
+async function update(
+  connection: Connection,
+  name: string,
+  rows: Array<SeedRecord & { Id: string }>
+): Promise<SaveResultLike[]> {
+  const res = (await connection.sobject(name).update(rows, { allOrNone: false })) as unknown;
+  return Array.isArray(res) ? (res as SaveResultLike[]) : [res as SaveResultLike];
 }
 
 const messageOf = (error: unknown): string => (error instanceof Error ? error.message : String(error));
+
+async function create(connection: Connection, name: string, rows: SeedRecord[]): Promise<SaveResultLike[]> {
+  const res = (await connection.sobject(name).create(rows, { allOrNone: false })) as unknown;
+  return Array.isArray(res) ? (res as SaveResultLike[]) : [res as SaveResultLike];
+}
 
 /**
  * Insert every object's records into the preview org, in plan order so each
@@ -61,11 +107,15 @@ const messageOf = (error: unknown): string => (error instanceof Error ? error.me
  * - User lookups get the preview user; record types round-robin over the
  *   assignable ones.
  * - Rows are saved with `allOrNone: false`, so one bad row doesn't sink the rest.
+ * - A row rejected for a restricted picklist value is retried up to {@link MAX_PICKLIST_RETRIES}
+ *   times with fresh values from `options.regenerate`; only that row is resent.
+ *
+ * After the inserts, the optional lookups the planner deferred are set by updating the created rows.
  *
  * Returns, per object, the inserted ids and the records with the values sent.
  * Logs one line per object, and its first error as text.
  *
- * `options.signal` stops the run between objects and chunks; the partial
+ * `options.signal` stops the run between objects, chunks and retries; the partial
  * results so far are returned (an in-flight insert call is not interrupted).
  */
 export async function writeSeedRecords(
@@ -95,40 +145,73 @@ export async function writeSeedRecords(
     const recordTypes = object.recordTypeIds ?? [];
     const rows: SeedRecord[] = [];
 
-    for (const [i, values] of generated.entries()) {
-      const row: SeedRecord = { ...values };
-      for (const field of object.userReferences ?? []) if (options.userId) row[field] = options.userId;
-      if (recordTypes.length > 0) row.RecordTypeId = recordTypes[i % recordTypes.length];
-      const missing = (plan.insertReferences.get(name) ?? []).find(ref => {
-        const parents = ids.get(ref.target) ?? [];
-        if (parents.length > 0) {
+    const refs = plan.insertReferences.get(name) ?? [];
+    // Does not depend on the row: a required parent with no ids fails every row once.
+    const missing = refs.find(ref => ref.required && (ids.get(ref.target) ?? []).length === 0);
+    if (missing) {
+      for (let i = 0; i < generated.length; i++) fail(`No ${missing.target} record to link ${missing.field} to`);
+    } else {
+      for (const [i, values] of generated.entries()) {
+        const row: SeedRecord = { ...values };
+        for (const field of object.userReferences ?? []) if (options.userId) row[field] = options.userId;
+        // Record type and required-parent rotation both use i % n, so they move in lockstep
+        // (with 2 record types and 2 parents, each parent only pairs with one type). Accepted
+        // for preview data: plain round-robin guarantees every parent gets children.
+        // Revisit if the combinations matter.
+        if (recordTypes.length > 0) row.RecordTypeId = recordTypes[i % recordTypes.length];
+        for (const ref of refs) {
+          const parents = ids.get(ref.target) ?? [];
+          if (parents.length === 0) continue;
           if (ref.required) row[ref.field] = parents[i % parents.length];
-          else if (random() < fillRatio) {
-            row[ref.field] = parents[Math.floor(random() * parents.length)];
-          }
+          else if (random() < fillRatio) row[ref.field] = parents[Math.floor(random() * parents.length)];
         }
-        return ref.required && parents.length === 0;
-      });
-      if (missing) fail(`No ${missing.target} record to link ${missing.field} to`);
-      else rows.push(row);
+        rows.push(row);
+      }
     }
 
     for (let start = 0; start < rows.length; start += CHUNK_SIZE) {
       if (options.signal?.aborted) break;
       const chunk = rows.slice(start, start + CHUNK_SIZE);
+      const accept = (id: string, values: SeedRecord): void => {
+        result.inserted++;
+        result.ids.push(id);
+        result.records.push({ id, values });
+      };
+      // Rows rejected for a restricted picklist value, with the result that said so.
+      let pending: Array<{ row: SeedRecord; error: SaveResultLike }> = [];
       try {
-        const res = (await connection.sobject(name).create(chunk, { allOrNone: false })) as unknown;
-        const saved = Array.isArray(res) ? (res as SaveResultLike[]) : [res as SaveResultLike];
+        const saved = await create(connection, name, chunk);
         saved.forEach((r, i) => {
-          if (r.success && r.id) {
-            result.inserted++;
-            result.ids.push(r.id);
-            result.records.push({ id: r.id, values: chunk[i] });
-          } else fail(errorText(r));
+          if (r.success && r.id) accept(r.id, chunk[i]);
+          else if (options.regenerate && isPicklistError(r)) pending.push({ row: chunk[i], error: r });
+          else fail(errorText(r));
         });
       } catch (error) {
         for (let i = 0; i < chunk.length; i++) fail(messageOf(error));
       }
+
+      // Retry only the rejected rows, each time with newly generated picklist values.
+      // Rows the org accepted are never resent, so nothing is created twice.
+      for (let attempt = 0; attempt < MAX_PICKLIST_RETRIES && pending.length > 0; attempt++) {
+        if (options.signal?.aborted) break;
+        const retry = pending.map(({ row, error }) => ({
+          ...row,
+          ...options.regenerate!(object, row, picklistFields(error, object))
+        }));
+        const before = pending;
+        pending = [];
+        try {
+          const saved = await create(connection, name, retry);
+          saved.forEach((r, i) => {
+            if (r.success && r.id) accept(r.id, retry[i]);
+            else if (isPicklistError(r)) pending.push({ row: retry[i], error: r });
+            else fail(errorText(r));
+          });
+        } catch (error) {
+          for (let i = 0; i < before.length; i++) fail(messageOf(error));
+        }
+      }
+      for (const { error } of pending) fail(errorText(error));
     }
 
     ids.set(name, result.ids);
@@ -144,5 +227,58 @@ export async function writeSeedRecords(
     if (result.firstError) logger.warn(`Seed ${name} first error: ${result.firstError}`);
   }
 
+  await linkDeferred(connection, plan, ids, results, options, logger);
   return results;
+}
+
+/**
+ * Second pass: set the optional lookups the planner deferred (they closed a cycle). Runs after all
+ * inserts. Each created record gets a target id picked from `ids` by name, rotating over the target's
+ * ids; a self lookup chains record i to record i+1 and leaves the last record unset (no wrap-around,
+ * so no record points at itself and the chain has no cycle). Best-effort: a missing target is skipped silently,
+ * update failures are logged and counted in `linkFailed` (never in `failed`), and nothing throws.
+ * Only rows that were created are updated, in chunks of {@link CHUNK_SIZE}, and the run stops on abort.
+ */
+async function linkDeferred(
+  connection: Connection,
+  plan: SeedPlan,
+  ids: ReadonlyMap<string, string[]>,
+  results: SeedWriteResult[],
+  options: WriteOptions,
+  logger: ILogger
+): Promise<void> {
+  for (const result of results) {
+    const own = ids.get(result.object) ?? [];
+    for (const ref of plan.deferred.filter(d => d.object === result.object)) {
+      if (options.signal?.aborted) return;
+      const targets = ids.get(ref.target) ?? [];
+      const self = ref.target === ref.object;
+      if (own.length === 0 || targets.length === 0 || (self && targets.length < 2)) continue;
+      // Self lookup: a chain i -> i+1; the last row has nothing to point at and is not updated.
+      const rows = (self ? own.slice(0, -1) : own).map((id, i) => ({
+        Id: id,
+        [ref.field]: self ? targets[i + 1] : targets[i % targets.length]
+      }));
+      let firstError: string | undefined;
+      for (let start = 0; start < rows.length; start += CHUNK_SIZE) {
+        if (options.signal?.aborted) return;
+        const chunk = rows.slice(start, start + CHUNK_SIZE);
+        try {
+          const saved = await update(connection, ref.object, chunk);
+          for (const r of saved) {
+            if (r.success) result.linked = (result.linked ?? 0) + 1;
+            else {
+              result.linkFailed = (result.linkFailed ?? 0) + 1;
+              firstError ??= errorText(r);
+            }
+          }
+        } catch (error) {
+          result.linkFailed = (result.linkFailed ?? 0) + chunk.length;
+          firstError ??= messageOf(error);
+        }
+      }
+      logger.info(`Linked ${ref.object}.${ref.field} to ${ref.target}`);
+      if (firstError) logger.warn(`Seed link ${ref.object}.${ref.field} first error: ${firstError}`);
+    }
+  }
 }

@@ -89,6 +89,3 @@ export const DEFAULT_MAX_OBJECTS = 200;
  *   skipped - nothing to seed (or nothing was written)
  */
 export type SeedStatus = 'seeded' | 'partial' | 'failed' | 'skipped';
-
-export const isSeedStatus = (value: unknown): value is SeedStatus =>
-  value === 'seeded' || value === 'partial' || value === 'failed' || value === 'skipped';

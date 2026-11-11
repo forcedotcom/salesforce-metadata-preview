@@ -786,3 +786,135 @@ describe('int digits', () => {
     expect(run('double', { digits: 9, precision: 18, scale: 2 }).precision).toBe(18);
   });
 });
+
+describe('buildSeedObjects person account record types', () => {
+  const field = (name: string) => ({
+    name,
+    label: name,
+    type: 'string',
+    createable: true,
+    nillable: true,
+    defaultedOnCreate: false
+  });
+  const rt = (recordTypeId: string) => ({ recordTypeId, available: true, master: false, active: true });
+  const usage = {
+    customObjects: [],
+    standardObjects: ['Account'],
+    definedObjects: [],
+    fieldsInUse: new Map<string, Set<string>>()
+  };
+  const account = (withPerson: boolean): DescribeSObjectLike => ({
+    name: 'Account',
+    label: 'Account',
+    createable: true,
+    fields: [field('Name'), ...(withPerson ? [field('PersonEmail')] : [])],
+    recordTypeInfos: [rt('012000000000001AAA'), rt('012000000000002AAA')]
+  });
+  const run = async (d: DescribeSObjectLike, query: jest.Mock) => {
+    const logger = createStubLogger();
+    const warn = jest.spyOn(logger, 'warn');
+    const [obj] = await buildSeedObjects(
+      { describe: jest.fn(async () => d), query } as unknown as Connection,
+      usage,
+      200,
+      logger
+    );
+    return { obj, warn };
+  };
+
+  it('excludes person-type record types', async () => {
+    const query = jest.fn(async () => ({ records: [{ Id: '012000000000002AAA' }] }));
+    const { obj } = await run(account(true), query);
+    expect(query).toHaveBeenCalledWith(expect.stringContaining('IsPersonType = true'));
+    expect(obj.recordTypeIds).toEqual(['012000000000001AAA']);
+  });
+
+  it('does not query without PersonEmail', async () => {
+    const query = jest.fn();
+    const { obj } = await run(account(false), query);
+    expect(query).not.toHaveBeenCalled();
+    expect(obj.recordTypeIds).toHaveLength(2);
+  });
+
+  it('keeps the unfiltered list and warns when the query fails', async () => {
+    const query = jest.fn(async () => {
+      throw new Error('boom');
+    });
+    const { obj, warn } = await run(account(true), query);
+    expect(obj.recordTypeIds).toHaveLength(2);
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('boom'));
+  });
+
+  it('leaves no record types when all are person types', async () => {
+    const query = jest.fn(async () => ({
+      records: [{ Id: '012000000000001AAA' }, { Id: '012000000000002AAA' }]
+    }));
+    const { obj } = await run(account(true), query);
+    expect(obj.recordTypeIds).toEqual([]);
+  });
+
+  it('matches 15-char ids against 18-char describe ids', async () => {
+    const query = jest.fn(async () => ({ records: [{ Id: '012000000000002' }] }));
+    const { obj } = await run(account(true), query);
+    expect(obj.recordTypeIds).toEqual(['012000000000001AAA']);
+  });
+});
+
+describe('dependent picklist controllers', () => {
+  const f = (name: string, type: string, extra: Record<string, unknown> = {}) => ({
+    name,
+    label: name,
+    type,
+    createable: true,
+    nillable: true,
+    defaultedOnCreate: false,
+    ...extra
+  });
+  const dependent = (extra: Record<string, unknown> = {}) =>
+    f('Tier__c', 'picklist', {
+      dependentPicklist: true,
+      controllerName: 'Region__c',
+      picklistValues: [
+        { value: 'Gold', active: true, validFor: 'gA==' },
+        { value: 'Basic', active: true, validFor: 'QA==' }
+      ],
+      ...extra
+    });
+  const region = (extra: Record<string, unknown> = {}) =>
+    f('Region__c', 'picklist', {
+      picklistValues: [
+        { value: 'East', active: true },
+        { value: 'West', active: true }
+      ],
+      ...extra
+    });
+  const build = (fields: DescribeSObjectLike['fields'], inUse: string[]) =>
+    toSeedObject({ name: 'Acc__c', label: 'Acc', createable: true, fields }, new Set(), new Set(inUse));
+
+  it('keeps the controller of a kept dependent even when the project does not use it', () => {
+    const o = build([region(), dependent()], ['tier__c']);
+    expect(o.fields.map(x => x.name)).toEqual(['Region__c', 'Tier__c']);
+    expect(o.fields.find(x => x.name === 'Tier__c')).toMatchObject({
+      controller: 'Region__c',
+      validFor: { Gold: ['East'], Basic: ['West'] }
+    });
+  });
+
+  it('keeps a required dependent and its unused controller', () => {
+    const o = build([region(), dependent({ nillable: false })], []);
+    expect(o.fields.map(x => x.name)).toEqual(['Region__c', 'Tier__c']);
+  });
+
+  it('does not keep the controller when the dependent itself is filtered out', () => {
+    const o = build([region(), dependent()], []);
+    expect(o.fields.map(x => x.name)).toEqual([]);
+  });
+
+  it('drops the dependency, not the dependent, when the controller is not createable', () => {
+    const o = build([region({ createable: false }), dependent({ nillable: false })], []);
+    const tier = o.fields.find(x => x.name === 'Tier__c')!;
+    expect(o.fields.map(x => x.name)).toEqual(['Tier__c']);
+    expect(tier.controller).toBeUndefined();
+    expect(tier.validFor).toBeUndefined();
+  });
+});
