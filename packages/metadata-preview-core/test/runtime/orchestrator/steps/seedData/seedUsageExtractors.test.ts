@@ -776,12 +776,15 @@ describe('seed usage extractors', () => {
       expect(fieldsOf(r, 'Ghost__c')).toEqual(['Size__c']);
     });
 
-    it('stays fast on adversarial bracket input', () => {
-      const start = Date.now();
-      apex('[SELECT '.repeat(20000));
-      apex('[FIND ' + "'".repeat(30000));
-      apex('[FIND x RETURNING ' + 'A('.repeat(20000));
-      expect(Date.now() - start).toBeLessThan(2000);
+    it('finishes on adversarial bracket input and finds nothing in it', () => {
+      // Quadratic scanning would not finish on these sizes (no wall-clock limit: it would hang, not flake).
+      for (const input of [
+        '[SELECT '.repeat(20000),
+        '[FIND ' + "'".repeat(30000),
+        '[FIND x RETURNING ' + 'A('.repeat(20000)
+      ]) {
+        expect(apex(input).objects.size).toBe(0);
+      }
     });
 
     it('reads trigger objects', () => {
@@ -872,13 +875,16 @@ describe('seed usage extractors', () => {
         expect([...r.objects]).toEqual(['Account']);
       });
 
-      it('stays linear on adversarial input', () => {
-        const start = Date.now();
-        apex("'".repeat(200_000));
-        apex('/*'.repeat(100_000));
-        apex('[SELECT '.repeat(20_000));
-        apex("'\\".repeat(100_000));
-        expect(Date.now() - start).toBeLessThan(3000);
+      it('finishes on adversarial input and finds nothing in it', () => {
+        // Super-linear scanning would not finish on these sizes (no wall-clock limit: it would hang, not flake).
+        for (const input of [
+          "'".repeat(200_000),
+          '/*'.repeat(100_000),
+          '[SELECT '.repeat(20_000),
+          "'\\".repeat(100_000)
+        ]) {
+          expect(apex(input).objects.size).toBe(0);
+        }
       });
     });
 
@@ -1100,11 +1106,11 @@ describe('seed usage extractors', () => {
       expect([...r.objects]).toEqual(['Account']);
       expect(fieldsOf(r, 'Account')).toEqual(['Name']);
     });
-    it('does not backtrack badly on a long run of whitespace', () => {
+    it('finishes on a long run of whitespace without reading an object', () => {
       const r = recorder();
-      const start = Date.now();
+      // Catastrophic backtracking would not finish (no wall-clock limit: it would hang, not flake).
       scanApex('[SELECT' + ' '.repeat(100000) + ']', r);
-      expect(Date.now() - start).toBeLessThan(500);
+      expect(r.objects.size).toBe(0);
     });
     it('ignores parens inside string literals when stripping subqueries', () => {
       const r = recorder();

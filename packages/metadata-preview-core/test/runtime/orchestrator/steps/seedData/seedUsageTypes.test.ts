@@ -75,6 +75,20 @@ describe('scanProjectUsage metadata types', () => {
     for (const k of ['mail__c', 'pick__c', 'flag__c', 'auto__c', 'calc__c']) expect(defs.has(k)).toBe(false);
   });
 
+  it('reads the Name field type from the CustomObject', async () => {
+    write(
+      'objects/Car__c/Car__c.object-meta.xml',
+      xml('CustomObject', '<label>Car</label><nameField><label>Car No</label><type>AutoNumber</type></nameField>')
+    );
+    write(
+      'objects/Van__c/Van__c.object-meta.xml',
+      xml('CustomObject', '<label>Van</label><nameField><label>Name</label><type>Text</type></nameField>')
+    );
+    const usage = await scan();
+    expect(usage.localNameTypes.get('car__c')).toBe('AutoNumber');
+    expect(usage.localNameTypes.get('van__c')).toBe('Text');
+  });
+
   it('reports objects defined in the project separately from referenced ones', async () => {
     write('objects/Car__c/Car__c.object-meta.xml', xml('CustomObject', '<label>Car</label>'));
     write('triggers/T.trigger', 'trigger T on Ghost__c (before insert) {}');

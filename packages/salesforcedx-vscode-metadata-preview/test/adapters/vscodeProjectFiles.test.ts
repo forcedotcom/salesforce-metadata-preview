@@ -1,14 +1,24 @@
 import * as path from 'path';
 import * as fs from 'fs';
 import * as vscode from 'vscode';
+import type { IProjectFiles } from '@salesforce/metadata-preview-core';
 import { VSCodeProjectFiles, getPackageDirectories } from '../../src/adapters/vscodeProjectFiles';
+
+// The real core index pulls in SDR (needs a full Node env); the adapter only needs the pure helper.
+// `path` is required at call time so the tests that swap in `path.win32` (isolateModules + doMock) are honored.
+jest.mock('@salesforce/metadata-preview-core', () => ({
+  isPathInside: (root: string, file: string) =>
+    jest
+      .requireActual('../../../metadata-preview-core/src/sdk/pathContainment')
+      .isPathInside(root, file, require('path'))
+}));
 
 jest.mock('fs', () => ({
   existsSync: jest.fn(),
   readdirSync: jest.fn(),
   readFileSync: jest.fn(),
   realpathSync: jest.fn(),
-  promises: { readFile: jest.fn(), realpath: jest.fn(), readdir: jest.fn(), stat: jest.fn() }
+  promises: { readFile: jest.fn(), realpath: jest.fn(), readdir: jest.fn(), stat: jest.fn(), lstat: jest.fn() }
 }));
 
 // Workspace root for every fixture. path.resolve makes it absolute on BOTH OSes ('/workspace'
@@ -602,6 +612,63 @@ describe('VSCodeProjectFiles', () => {
     });
   });
 
+  describe('statPath', () => {
+    const lstat = (kind: 'file' | 'dir' | 'link', size: number) => ({
+      isFile: () => kind === 'file',
+      isDirectory: () => kind === 'dir',
+      isSymbolicLink: () => kind === 'link',
+      size
+    });
+
+    it('describes a file', async () => {
+      (fs.promises.lstat as jest.Mock).mockResolvedValue(lstat('file', 12));
+      expect(await new VSCodeProjectFiles().statPath('/w/a.cls')).toEqual({
+        isFile: true,
+        isDirectory: false,
+        isSymbolicLink: false,
+        size: 12
+      });
+    });
+
+    it('describes a directory', async () => {
+      (fs.promises.lstat as jest.Mock).mockResolvedValue(lstat('dir', 64));
+      expect(await new VSCodeProjectFiles().statPath('/w/d')).toEqual(
+        expect.objectContaining({ isFile: false, isDirectory: true, isSymbolicLink: false })
+      );
+    });
+
+    it('reports a symlink itself (lstat, not followed)', async () => {
+      (fs.promises.lstat as jest.Mock).mockResolvedValue(lstat('link', 9));
+      expect(await new VSCodeProjectFiles().statPath('/w/link')).toEqual(
+        expect.objectContaining({ isSymbolicLink: true, isFile: false, size: 9 })
+      );
+      expect(fs.promises.stat).not.toHaveBeenCalled();
+    });
+
+    it('resolves undefined for a missing path', async () => {
+      (fs.promises.lstat as jest.Mock).mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
+      expect(await new VSCodeProjectFiles().statPath('/w/nope')).toBeUndefined();
+    });
+
+    it('rethrows any other error', async () => {
+      (fs.promises.lstat as jest.Mock).mockRejectedValue(Object.assign(new Error('EACCES'), { code: 'EACCES' }));
+      await expect(new VSCodeProjectFiles().statPath('/w/locked')).rejects.toThrow('EACCES');
+    });
+  });
+
+  describe('realPath', () => {
+    it('returns the resolved real path', async () => {
+      (fs.promises.realpath as jest.Mock).mockResolvedValue('/real/big.bin');
+      expect(await new VSCodeProjectFiles().realPath('/w/link')).toBe('/real/big.bin');
+      expect(fs.promises.realpath).toHaveBeenCalledWith('/w/link');
+    });
+
+    it('propagates a resolution failure', async () => {
+      (fs.promises.realpath as jest.Mock).mockRejectedValue(new Error('ELOOP'));
+      await expect(new VSCodeProjectFiles().realPath('/w/loop')).rejects.toThrow('ELOOP');
+    });
+  });
+
   describe('listFiles', () => {
     const D = (name: string, extra: Record<string, boolean> = {}) => ({
       name,
@@ -659,10 +726,129 @@ describe('VSCodeProjectFiles', () => {
       expect(result).toEqual([path.join(root, 'a.cls')]);
     });
 
+    it('never reads more than 8 directories at once and keeps a stable order', async () => {
+      const dirs = Array.from({ length: 20 }, (_, i) => `d${String(i).padStart(2, '0')}`);
+      const t: Record<string, unknown[]> = { [root]: dirs.map(d => D(d)) };
+      for (const d of dirs) t[path.join(root, d)] = [F(`${d}.cls`)];
+      tree(t);
+      let active = 0;
+      let peak = 0;
+      const waiting: Array<() => void> = [];
+      const readdir = (fs.promises.readdir as jest.Mock).getMockImplementation()!;
+      // Each read parks until released, so the walk saturates its concurrency limit.
+      (fs.promises.readdir as jest.Mock).mockImplementation(async (p: string) => {
+        active++;
+        peak = Math.max(peak, active);
+        await new Promise<void>(r => waiting.push(r));
+        active--;
+        return readdir(p);
+      });
+      const pending = new VSCodeProjectFiles().listFiles([root]);
+      let done = false;
+      void pending.then(() => {
+        done = true;
+      });
+      while (!done) {
+        await new Promise(r => setImmediate(r));
+        while (waiting.length > 0) waiting.shift()!();
+      }
+      const result = await pending;
+      expect(result).toEqual(dirs.map(d => path.join(root, d, `${d}.cls`)));
+      expect(peak).toBe(8);
+    });
+
+    it('stops collecting at the limit, in a deterministic breadth-first, name-sorted order', async () => {
+      const readCalls: string[] = [];
+      tree({
+        [root]: [D('z'), F('b.cls'), D('a'), F('a.cls')],
+        [path.join(root, 'a')]: [F('1.xml'), F('2.xml')],
+        [path.join(root, 'z')]: [F('3.xml')]
+      });
+      const inner = (fs.promises.readdir as jest.Mock).getMockImplementation()!;
+      (fs.promises.readdir as jest.Mock).mockImplementation(async (p: string) => {
+        readCalls.push(p);
+        return inner(p);
+      });
+      const all = await new VSCodeProjectFiles().listFiles([root]);
+      // Root files first (sorted), then the sorted subdirectories.
+      expect(all).toEqual(
+        ['a.cls', 'b.cls']
+          .map(f => path.join(root, f))
+          .concat(
+            [
+              ['a', '1.xml'],
+              ['a', '2.xml'],
+              ['z', '3.xml']
+            ].map(([d, f]) => path.join(root, d, f))
+          )
+      );
+      readCalls.length = 0;
+      const capped = await new VSCodeProjectFiles().listFiles([root], 2);
+      expect(capped).toEqual(all.slice(0, 2));
+      // The cap was reached on the first level, so no subdirectory is read.
+      expect(readCalls).toEqual([root]);
+    });
+
     it('skips an unreadable directory', async () => {
       tree({ [root]: [D('gone'), F('a.cls')] });
       const result = await new VSCodeProjectFiles().listFiles([root]);
       expect(result).toEqual([path.join(root, 'a.cls')]);
+    });
+  });
+
+  describe('IProjectFiles contract', () => {
+    const dirent = (name: string, kind: 'file' | 'dir' | 'link') => ({
+      name,
+      isDirectory: () => kind === 'dir',
+      isFile: () => kind === 'file',
+      isSymbolicLink: () => kind === 'link'
+    });
+    const mockTree = (t: Record<string, unknown[]>, real: Record<string, string> = {}): void => {
+      (fs.promises.realpath as jest.Mock).mockImplementation(async (p: string) => real[p] ?? p);
+      (fs.promises.readdir as jest.Mock).mockImplementation(async (p: string) => {
+        if (!t[p]) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+        return t[p];
+      });
+      (fs.promises.stat as jest.Mock).mockImplementation(async (p: string) => ({
+        isDirectory: () => p in t,
+        isFile: () => !(p in t)
+      }));
+    };
+
+    it('refuses a symlink that escapes the workspace and keeps the files next to it', async () => {
+      const root = path.join(WORKSPACE, 'force-app');
+      const outside = path.resolve('/outside');
+      mockTree(
+        { [root]: [dirent('a.cls', 'file'), dirent('evil', 'link')], [path.join(root, 'evil')]: [dirent('s', 'file')] },
+        { [path.join(root, 'evil')]: outside }
+      );
+      const files: IProjectFiles = new VSCodeProjectFiles();
+      expect(await files.listFiles!([root])).toEqual([path.join(root, 'a.cls')]);
+    });
+
+    it('lists nothing for a root outside the workspace', async () => {
+      const outsideRoot = path.resolve('/elsewhere');
+      mockTree({ [outsideRoot]: [dirent('x.cls', 'file')] });
+      expect(await new VSCodeProjectFiles().listFiles([outsideRoot])).toEqual([]);
+    });
+
+    it('lists only files, never directories or skipped folders, as absolute paths', async () => {
+      const root = path.join(WORKSPACE, 'force-app');
+      (fs.promises.realpath as jest.Mock).mockImplementation(async (p: string) => p);
+      (fs.promises.readdir as jest.Mock).mockImplementation(async (p: string) => {
+        if (p === root) {
+          return [
+            { name: 'a.cls', isDirectory: () => false, isFile: () => true, isSymbolicLink: () => false },
+            { name: 'sub', isDirectory: () => true, isFile: () => false, isSymbolicLink: () => false },
+            { name: 'node_modules', isDirectory: () => true, isFile: () => false, isSymbolicLink: () => false },
+            { name: '.git', isDirectory: () => true, isFile: () => false, isSymbolicLink: () => false }
+          ];
+        }
+        return [];
+      });
+      const result = await new VSCodeProjectFiles().listFiles([root]);
+      expect(result).toEqual([path.join(root, 'a.cls')]);
+      expect(result.every(p => path.isAbsolute(p))).toBe(true);
     });
   });
 });

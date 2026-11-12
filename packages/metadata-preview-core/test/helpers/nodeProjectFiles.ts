@@ -1,5 +1,6 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { isPathInside } from '../../src/sdk/pathContainment';
 import { IProjectFiles } from '../../src/sdk/projectFiles';
 
 /** Test-only IProjectFiles backed by node:fs (stands in for a Node host). */
@@ -21,28 +22,45 @@ export const createNodeProjectFiles = (overrides: Partial<IProjectFiles> = {}): 
     }
   },
   realPath: async p => fs.realpathSync(p),
-  listFiles: async roots => {
+  // Mirrors the IProjectFiles.listFiles contract: files only, skips node_modules and .git, stays inside
+  // each root (a symlink whose real target leaves the root is refused), survives loops, honors `limit`.
+  listFiles: async (roots, limit = Infinity) => {
     const out: string[] = [];
     const visited = new Set<string>();
-    const walk = (dir: string): void => {
+    const walk = (dir: string, realRoot: string): void => {
       let real: string;
       try {
         real = fs.realpathSync(dir);
       } catch {
         return;
       }
-      if (visited.has(real)) return;
+      if (!isPathInside(realRoot, real) || visited.has(real)) return;
       visited.add(real);
-      for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+      const entries = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : 1));
+      for (const e of entries) {
+        if (out.length >= limit) return;
         if (e.name === 'node_modules' || e.name === '.git') continue;
         const p = path.join(dir, e.name);
         const st = e.isSymbolicLink() ? fs.statSync(p, { throwIfNoEntry: false }) : e;
-        if (st?.isDirectory()) walk(p);
-        else if (st?.isFile()) out.push(p);
+        if (st?.isDirectory()) walk(p, realRoot);
+        else if (st?.isFile()) {
+          if (e.isSymbolicLink() && !isPathInside(realRoot, fs.realpathSync(p))) continue;
+          out.push(p);
+        }
       }
     };
-    roots.forEach(walk);
+    for (const root of roots) {
+      try {
+        walk(root, fs.realpathSync(root));
+      } catch {
+        // unreadable root: contributes nothing
+      }
+    }
     return out;
   },
   ...overrides
 });
+
+/** Same host without `listFiles`, so scans take the default node-fs path in SDR. */
+export const createNodeProjectFilesNoList = (overrides: Partial<IProjectFiles> = {}): IProjectFiles =>
+  createNodeProjectFiles({ listFiles: undefined, ...overrides });

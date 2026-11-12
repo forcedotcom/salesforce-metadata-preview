@@ -465,7 +465,7 @@ describe('buildSeedObjects', () => {
     const objects = await buildSeedObjects(
       { describe } as unknown as Connection,
       {
-        ...usage(['ghost__c'], ['contact'], [], { ghost__c: ['color__c', 'name', 'standardthing'] }),
+        ...usage(['ghost__c'], ['contact'], ['ghost__c'], { ghost__c: ['color__c', 'name', 'standardthing'] }),
         localFields: new Map([['ghost__c', new Map([['color__c', { kind: 'string' as const, length: 20 }]])]])
       },
       200,
@@ -476,6 +476,44 @@ describe('buildSeedObjects', () => {
     expect(logger.warn).toHaveBeenCalledWith('Skipping contact: describe failed: NOT_FOUND');
   });
 
+  it('does not build a local schema for an undefined custom object whose describe fails', async () => {
+    const logger = createStubLogger();
+    const describe = jest.fn(async (name: string) => {
+      if (name === 'ns__thing__c') throw new Error('NOT_FOUND');
+      return lookup(name);
+    });
+    const objects = await buildSeedObjects(
+      { describe } as unknown as Connection,
+      usage(['ns__thing__c', 'car__c'], [], ['car__c']),
+      200,
+      logger
+    );
+    expect(objects.map(o => o.name)).not.toContain('ns__thing__c');
+    expect(logger.warn).toHaveBeenCalledWith('Skipping ns__thing__c: describe failed: NOT_FOUND');
+  });
+
+  it('does not log the cap warning after an abort', async () => {
+    const names = Array.from({ length: 12 }, (_, i) => `o${i}__c`);
+    const ac = new AbortController();
+    const logger = createStubLogger();
+    const describe = jest.fn(async (name: string) => {
+      ac.abort();
+      return { name, label: name, createable: true, fields: [] };
+    });
+    await buildSeedObjects({ describe } as unknown as Connection, usage(names), 5, logger, ac.signal);
+    const warns = (logger.warn as jest.Mock).mock.calls.map(c => String(c[0]));
+    expect(warns.some(w => w.includes('Seed object cap'))).toBe(false);
+  });
+
+  it('returns nothing without describing or warning when maxObjects is 0', async () => {
+    const logger = createStubLogger();
+    const describe = jest.fn();
+    const out = await buildSeedObjects({ describe } as unknown as Connection, usage(['car__c']), 0, logger);
+    expect(out).toEqual([]);
+    expect(describe).not.toHaveBeenCalled();
+    expect(logger.warn).not.toHaveBeenCalled();
+  });
+
   it('wires a lookup to a source-built object', async () => {
     const describe = jest.fn(async (name: string) => {
       if (name === 'lot__c') throw new Error('NOT_FOUND');
@@ -483,7 +521,7 @@ describe('buildSeedObjects', () => {
     });
     const objects = await buildSeedObjects(
       { describe } as unknown as Connection,
-      usage(['car__c']),
+      usage(['car__c'], [], ['car__c', 'lot__c']),
       200,
       createStubLogger()
     );
@@ -514,7 +552,15 @@ describe('localSeedObject', () => {
     expect(o.references).toEqual([]);
   });
 
-  it('uses local typed definitions and falls back to 255 text otherwise', () => {
+  it('omits Name when it is AutoNumber and keeps it for Text', () => {
+    const fields = new Map([['color__c', { kind: 'string' as const, length: 20 }]]);
+    const auto = localSeedObject('Ghost__c', new Set(['color__c']), fields, 'AutoNumber');
+    expect(auto.fields.map(f => f.name)).toEqual(['color__c']);
+    const text = localSeedObject('Ghost__c', new Set(['color__c']), fields, 'Text');
+    expect(text.fields.map(f => f.name)).toEqual(['Name', 'color__c']);
+  });
+
+  it('uses local typed definitions and drops fields without one', () => {
     const o = localSeedObject(
       'Ghost__c',
       new Set(['qty__c', 'day__c', 'txt__c', 'pick__c', 'none__c']),
@@ -642,6 +688,55 @@ describe('fields the seeder cannot or may not write', () => {
       validFor: { NY: ['US'], ON: ['CA'] }
     });
     expect(byName.get('Tier__c')!.validFor).toEqual({ Gold: ['true'], None: ['false'] });
+  });
+
+  it('with fieldsInUse, keeps the controller of a used dependent picklist', () => {
+    const o = toSeedObject(describe_, new Set(['Account']), new Set(['billingstatecode']));
+    const names = o.fields.map(x => x.name);
+    expect(names).toContain('BillingStateCode');
+    expect(names).toContain('BillingCountryCode');
+    expect(o.fields.find(x => x.name === 'BillingStateCode')!.controller).toBe('BillingCountryCode');
+  });
+
+  const dep = (extra: Record<string, unknown>, controllerExtra: Record<string, unknown> = {}): DescribeSObjectLike => ({
+    name: 'Thing__c',
+    label: 'Thing',
+    createable: true,
+    fields: [
+      f('Region__c', 'picklist', {
+        custom: true,
+        picklistValues: [
+          { value: 'A', active: true },
+          { value: 'B', active: true }
+        ],
+        ...controllerExtra
+      }),
+      f('Zone__c', 'picklist', {
+        custom: true,
+        dependentPicklist: true,
+        controllerName: 'Region__c',
+        picklistValues: [{ value: 'Z', active: true, validFor: 'gA==' }],
+        ...extra
+      })
+    ]
+  });
+
+  it('keeps the controller of a required dependent picklist the project does not reference', () => {
+    const o = toSeedObject(dep({ nillable: false }), new Set(['Thing__c']), new Set(['other__c']));
+    expect(o.fields.map(x => x.name)).toEqual(['Region__c', 'Zone__c']);
+    expect(o.fields.find(x => x.name === 'Zone__c')!.controller).toBe('Region__c');
+  });
+
+  it('does not force the controller in for a non-writable dependent', () => {
+    const o = toSeedObject(dep({ nillable: false, createable: false }), new Set(['Thing__c']), new Set(['zone__c']));
+    expect(o.fields.map(x => x.name)).toEqual([]);
+  });
+
+  it('does not add a non-createable controller and drops the dependency', () => {
+    const o = toSeedObject(dep({}, { createable: false }), new Set(['Thing__c']), new Set(['zone__c']));
+    expect(o.fields.map(x => x.name)).toEqual(['Zone__c']);
+    expect(o.fields[0].controller).toBeUndefined();
+    expect(o.fields[0].validFor).toBeUndefined();
   });
 });
 
