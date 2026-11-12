@@ -1,7 +1,7 @@
 import * as path from 'path';
 import * as fs from 'fs';
 import * as vscode from 'vscode';
-import { IProjectFiles, type ILogger } from '@salesforce/metadata-preview-core';
+import { IProjectFiles, isPathInside, type ILogger, type ProjectFileStat } from '@salesforce/metadata-preview-core';
 import { DEFAULT_PROJECT_SOURCE } from '../constants/constants';
 
 /**
@@ -57,21 +57,9 @@ export function getPackageDirectories(
     return [DEFAULT_PROJECT_SOURCE];
   }
 
-  // Whole-prefix containment that is correct at a filesystem root. `path.resolve`
-  // keeps the trailing separator for a root (`/`, `C:\`), so a naive
-  // `child.startsWith(root + path.sep)` would build `//` / `C:\\` and reject every
-  // child; strip a trailing separator before appending one.
-  const isInside = (child: string, root: string): boolean => {
-    // Fold case on Windows only: `C:\` and `c:\` name the same (case-insensitive) volume,
-    // so a case-sensitive compare would wrongly reject an inside dir whose casing differs
-    // from the root. POSIX is genuinely case-sensitive, so folding there could over-accept.
-    const fold = (p: string): string => (process.platform === 'win32' ? p.toLowerCase() : p);
-    const c = fold(child);
-    const r = fold(root);
-    if (c === r) return true;
-    const base = r.endsWith(path.sep) ? r : r + path.sep;
-    return c.startsWith(base);
-  };
+  // Path-aware containment (`path.relative`, case-insensitive on Windows, correct at a
+  // filesystem root and for trailing or mixed separators); see `isPathInside`.
+  const isInside = (child: string, root: string): boolean => isPathInside(root, child);
 
   // Root-relative path with POSIX (`/`) separators. `path.relative` yields the
   // native separator (`\` on Windows), but both consumers need forward slashes:
@@ -92,9 +80,8 @@ export function getPackageDirectories(
       warn?.(`Ignoring absolute packageDirectories path (must be relative to the project root): ${dir}`);
       return null;
     }
-    // Lexical containment: a whole-prefix compare on the resolved path catches
-    // `..` escapes and (on Windows) mixed-separator escapes without depending on
-    // path.sep semantics for the raw input.
+    // Lexical containment: a path-aware check on the resolved path catches
+    // `..` escapes and (on Windows) mixed-separator escapes.
     const resolved = path.resolve(lexicalRoot, dir);
     if (!isInside(resolved, lexicalRoot)) {
       warn?.(`Ignoring packageDirectories path that escapes the project root: ${dir}`);
@@ -194,6 +181,23 @@ export function getPackageDirectories(
   return unique.length > 0 ? unique : fallback();
 }
 
+/** Directories read in parallel per level by {@link VSCodeProjectFiles.listFiles}. */
+const LIST_FILES_CONCURRENCY = 8;
+
+/** Map `items` with at most `limit` calls in flight; results keep the input order. */
+async function mapWithLimit<T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
+  const results: R[] = new Array(items.length);
+  let next = 0;
+  const worker = async (): Promise<void> => {
+    while (next < items.length) {
+      const i = next++;
+      results[i] = await fn(items[i]);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+  return results;
+}
+
 /**
  * VS Code host implementation of {@link IProjectFiles}.
  * - `getSourcePaths()` returns one `fsPaths` entry per package directory declared
@@ -248,13 +252,37 @@ export class VSCodeProjectFiles implements IProjectFiles {
     return fs.promises.readFile(filePath, 'utf-8');
   }
 
+  /** lstat (does not follow a final symlink); undefined when the path does not exist. */
+  async statPath(filePath: string): Promise<ProjectFileStat | undefined> {
+    try {
+      const s = await fs.promises.lstat(filePath);
+      return { isFile: s.isFile(), isDirectory: s.isDirectory(), isSymbolicLink: s.isSymbolicLink(), size: s.size };
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+      throw error;
+    }
+  }
+
+  async realPath(filePath: string): Promise<string> {
+    return fs.promises.realpath(filePath);
+  }
+
   /**
    * Every file under the package roots (recursive, files only). `node_modules` and
    * `.git` are skipped. Symlinks are followed only when their real path stays inside
    * the workspace root, and a visited-realpath set stops loops. Unreadable
-   * directories are skipped.
+   * directories are skipped. The walk goes level by level: directories of one level are
+   * read in parallel (at most {@link LIST_FILES_CONCURRENCY} at a time), then their
+   * results are applied in order, so the output and the loop guard do not depend on
+   * I/O timing.
+   *
+   * Traversal order: breadth first. Roots in the order given, then each level's
+   * directories in discovery order; entries of a directory are sorted by name. Within
+   * the output, files of shallower directories come first. When `limit` is given, the
+   * walk stops reading further levels once `limit` files are collected, and the result
+   * is the first `limit` files in that order.
    */
-  async listFiles(roots: string[]): Promise<string[]> {
+  async listFiles(roots: string[], limit = Infinity): Promise<string[]> {
     const folder = vscode.workspace.workspaceFolders?.[0];
     let realRoot: string | undefined;
     try {
@@ -262,29 +290,22 @@ export class VSCodeProjectFiles implements IProjectFiles {
     } catch {
       realRoot = undefined;
     }
-    const inside = (p: string): boolean => {
-      if (!realRoot) return false;
-      const rel = path.relative(realRoot, p);
-      return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
-    };
-    const out: string[] = [];
-    const visited = new Set<string>();
-    const walk = async (dir: string): Promise<void> => {
+    const inside = (p: string): boolean => !!realRoot && isPathInside(realRoot, p);
+    type Listing = { real: string; entries: Array<{ full: string; isDir: boolean }> };
+    // Real path plus the usable entries of one directory (symlinks resolved and confined); undefined when unreadable.
+    const read = async (dir: string): Promise<Listing | undefined> => {
       let real: string;
+      let dirents: fs.Dirent[];
       try {
         real = await fs.promises.realpath(dir);
+        if (!inside(real)) return undefined;
+        dirents = await fs.promises.readdir(dir, { withFileTypes: true });
       } catch {
-        return;
+        return undefined;
       }
-      if (!inside(real) || visited.has(real)) return;
-      visited.add(real);
-      let entries: fs.Dirent[];
-      try {
-        entries = await fs.promises.readdir(dir, { withFileTypes: true });
-      } catch {
-        return;
-      }
-      for (const entry of entries) {
+      const entries: Listing['entries'] = [];
+      // Sorted by name: readdir order is OS- and FS-dependent, and the order decides which files survive a cap.
+      for (const entry of [...dirents].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) {
         if (entry.name === 'node_modules' || entry.name === '.git') continue;
         const full = path.join(dir, entry.name);
         let isDir = entry.isDirectory();
@@ -300,11 +321,27 @@ export class VSCodeProjectFiles implements IProjectFiles {
             continue;
           }
         }
-        if (isDir) await walk(full);
-        else if (isFile) out.push(full);
+        if (isDir || isFile) entries.push({ full, isDir });
       }
+      return { real, entries };
     };
-    for (const root of roots) await walk(root);
+    const out: string[] = [];
+    const visited = new Set<string>();
+    let level = roots;
+    while (level.length > 0) {
+      const listings = await mapWithLimit(level, LIST_FILES_CONCURRENCY, read);
+      const next: string[] = [];
+      for (const listing of listings) {
+        if (!listing || visited.has(listing.real)) continue;
+        visited.add(listing.real);
+        for (const { full, isDir } of listing.entries) {
+          if (isDir) next.push(full);
+          else if (out.length < limit) out.push(full);
+        }
+      }
+      if (out.length >= limit) break;
+      level = next;
+    }
     return out;
   }
 

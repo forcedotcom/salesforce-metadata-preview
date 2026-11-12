@@ -31,6 +31,8 @@ export interface ExtractContext {
   security: Use;
   /** Records the typed definition of a custom field of `object`. */
   localField: (object: string, field: string, def: LocalFieldDef) => void;
+  /** Records the type of the `<nameField>` of `object` (`Text`, `AutoNumber`). */
+  localNameType: (object: string, type: string) => void;
   /** Text of a file the scanner already loaded through `IProjectFiles`; '' when unknown or unreadable. */
   read: ReadText;
   /** Where malformed files are reported. */
@@ -251,6 +253,7 @@ interface XmlContext {
   xml: XmlNode;
   use: Use;
   localField: ExtractContext['localField'];
+  localNameType: ExtractContext['localNameType'];
 }
 
 interface XmlSpec {
@@ -281,36 +284,39 @@ const fromDot = (ctx: XmlContext): string | undefined => dotPrefix(ctx.fullName)
 const fromDash = (ctx: XmlContext): string | undefined => dashPrefix(ctx.fullName);
 
 function xmlExtractor(spec: XmlSpec): Extractor {
-  return needing('xml', ({ component, fullName, metadata: declared, security, localField, read, logger, xmlCache }) => {
-    const metadata = spec.security ? security : declared;
-    const xml = parseXml(read, component.xml, logger, xmlCache);
-    if (xml === undefined) return;
-    const ctx: XmlContext = { fullName, xml, use: metadata, localField };
-    let warned = false; // log once per component, not per ref
-    const onRefError = (error: unknown): void => {
-      if (warned) return;
-      warned = true;
-      logger?.warn(`Skipping a bad reference in ${component.xml ?? fullName} for seed usage: ${String(error)}`);
-    };
-    const primary = spec.object?.(ctx);
-    if (primary) metadata.object(primary);
-    for (const o of spec.objects?.(ctx) ?? []) if (o) metadata.object(o);
-    for (const tag of spec.objectTags ?? []) for (const o of tagValues(xml, tag)) metadata.object(o);
-    for (const [mode, tags] of Object.entries(spec.fields ?? {}) as [RefMode, string[]][]) {
-      for (const tag of tags) for (const v of tagValues(xml, tag)) applyRef(metadata, v, primary, mode, onRefError);
-    }
-    for (const tag of [...(spec.mergeTags ?? []), ...(spec.customMergeTags ?? [])]) {
-      const customOnly = spec.customMergeTags?.includes(tag) ?? false;
-      for (const text of tagValues(xml, tag)) {
-        for (const [, object, field] of text.matchAll(MERGE_FIELD_RE)) {
-          if (customOnly ? object.endsWith('__c') : primary && object.toLowerCase() === primary.toLowerCase()) {
-            metadata.field(object, field);
+  return needing(
+    'xml',
+    ({ component, fullName, metadata: declared, security, localField, localNameType, read, logger, xmlCache }) => {
+      const metadata = spec.security ? security : declared;
+      const xml = parseXml(read, component.xml, logger, xmlCache);
+      if (xml === undefined) return;
+      const ctx: XmlContext = { fullName, xml, use: metadata, localField, localNameType };
+      let warned = false; // log once per component, not per ref
+      const onRefError = (error: unknown): void => {
+        if (warned) return;
+        warned = true;
+        logger?.warn(`Skipping a bad reference in ${component.xml ?? fullName} for seed usage: ${String(error)}`);
+      };
+      const primary = spec.object?.(ctx);
+      if (primary) metadata.object(primary);
+      for (const o of spec.objects?.(ctx) ?? []) if (o) metadata.object(o);
+      for (const tag of spec.objectTags ?? []) for (const o of tagValues(xml, tag)) metadata.object(o);
+      for (const [mode, tags] of Object.entries(spec.fields ?? {}) as [RefMode, string[]][]) {
+        for (const tag of tags) for (const v of tagValues(xml, tag)) applyRef(metadata, v, primary, mode, onRefError);
+      }
+      for (const tag of [...(spec.mergeTags ?? []), ...(spec.customMergeTags ?? [])]) {
+        const customOnly = spec.customMergeTags?.includes(tag) ?? false;
+        for (const text of tagValues(xml, tag)) {
+          for (const [, object, field] of text.matchAll(MERGE_FIELD_RE)) {
+            if (customOnly ? object.endsWith('__c') : primary && object.toLowerCase() === primary.toLowerCase()) {
+              metadata.field(object, field);
+            }
           }
         }
       }
+      spec.custom?.(ctx, primary);
     }
-    spec.custom?.(ctx, primary);
-  });
+  );
 }
 
 /** `X` or `Xs` for a `ns__Obj__ChangeEvent` selected entity -> the object. */
@@ -380,6 +386,13 @@ const XML_SPECS: Record<string, XmlSpec> = {
     object: fromFullName,
     fields: {
       plain: ['customTabListAdditionalFields', 'searchResultsAdditionalFields', 'lookupDialogsAdditionalFields']
+    },
+    custom: (ctx, primary) => {
+      // The Name field is AutoNumber on some objects; the fallback schema must not write to it.
+      const nameType = blocks(ctx.xml, 'nameField')
+        .map(b => firstTag(b, 'type'))
+        .find(Boolean);
+      if (primary && nameType) ctx.localNameType(primary, nameType);
     }
   },
   CustomField: {

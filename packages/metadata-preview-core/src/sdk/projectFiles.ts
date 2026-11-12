@@ -66,9 +66,15 @@ export interface IProjectFiles {
    * Implementations should skip `node_modules` and `.git`, stay inside the roots,
    * and guard against symlink loops.
    *
+   * `limit` (optional) caps how many files are collected: an implementation should stop
+   * walking once it has `limit` files, so a huge tree is not fully enumerated. The order
+   * must be deterministic (same tree, same list), so the files kept under a cap do not
+   * vary between runs. The seed scan passes `MAX_SCAN_FILES + 1`, so exceeding the cap is
+   * still detectable.
+   *
    * Optional: when absent, the SDK falls back to SDR's default node-fs scan. A
    * rejection is logged and also falls back. Note SDR still reads `.forceignore`
    * through node fs.
    */
-  listFiles?(roots: string[]): Promise<string[]>;
+  listFiles?(roots: string[], limit?: number): Promise<string[]>;
 }

@@ -1,5 +1,6 @@
 import { ComponentSet, SourceComponent, VirtualTreeContainer } from '@salesforce/source-deploy-retrieve';
 import { ILogger } from '../../../../sdk/logger';
+import { isPathInside } from '../../../../sdk/pathContainment';
 import { IProjectFiles } from '../../../../sdk/projectFiles';
 import { isApiName } from './seedNames';
 import { EXTRACTORS, LocalFieldDef, Need, ReadText, Use, XmlNode } from './seedUsageExtractors';
@@ -123,6 +124,8 @@ export interface ProjectUsage {
   fieldsInUse: Map<string, Set<string>>;
   /** Per object, typed custom field definitions from project source, keyed by lowercased field name. */
   localFields: Map<string, Map<string, LocalFieldDef>>;
+  /** Per object, the type of its Name field from the CustomObject definition (`Text`, `AutoNumber`). */
+  localNameTypes: Map<string, string>;
 }
 
 /** How the seeder treats an sObject API name. */
@@ -196,17 +199,44 @@ class SharedCache<V> extends Map<string, V> {
 /** Scan-wide file reader: bounded concurrency, size cap, shared paths cached (see `release`). Never rejects. */
 function createReader(
   projectFiles: IProjectFiles,
+  roots: readonly string[],
   shared: ReadonlySet<string>,
   logger?: ILogger,
   signal?: AbortSignal
 ): { read: (path: string) => Promise<string>; release: (path: string) => void } {
   const cache = new Map<string, Promise<string>>();
   const limit = createLimiter(MAX_CONCURRENT_READS);
+  // A symlink target must stay inside a scanned source root. Roots are compared as given and by
+  // real path (a root may itself sit behind a link, e.g. /tmp -> /private/tmp). Resolved once.
+  let allowedRoots: Promise<string[]> | undefined;
+  const resolveRoots = (): Promise<string[]> =>
+    (allowedRoots ??= Promise.all(
+      roots.map(async root => {
+        try {
+          return (await projectFiles.realPath?.(root)) ?? root;
+        } catch {
+          return root;
+        }
+      })
+    ).then(real => [...roots, ...real]));
   const load = (path: string): Promise<string> =>
     limit(async () => {
       if (signal?.aborted) return '';
       try {
-        const stat = await projectFiles.statPath?.(path);
+        let stat = await projectFiles.statPath?.(path);
+        if (stat?.isSymbolicLink) {
+          // statPath does not follow links, so a link to a huge file looks tiny: size the target instead.
+          // Without realPath (or when it fails) the target cannot be sized, so the file is skipped.
+          const target = await projectFiles.realPath?.(path);
+          if (!target) return '';
+          // Path-aware containment (win32-safe). A link that leaves every source root is not read.
+          if (!(await resolveRoots()).some(root => isPathInside(root, target))) {
+            logger?.debug(`Skipping ${path} for seed usage: symlink target ${target} is outside the source roots`);
+            return '';
+          }
+          stat = await projectFiles.statPath?.(target);
+          if (!stat) return '';
+        }
         if (stat && stat.size > MAX_FILE_BYTES) {
           logger?.warn(`Skipping ${path} for seed usage: ${stat.size} bytes exceeds ${MAX_FILE_BYTES}`);
           return '';
@@ -247,15 +277,58 @@ function pathsFor(c: SourceComponent, needs: Need | Need[]): string[] {
   return [...new Set(paths.filter((p): p is string => !!p))];
 }
 
+// Types where SDR needs a content file next to the -meta.xml (else ExpectedSourceFilesError).
+const CONTENT_META = /\.(cls|trigger|page|component)-meta\.xml$/;
+const RESOURCE_META = /\.resource-meta\.xml$/;
+
+/**
+ * Drop `-meta.xml` files whose content file was filtered out (e.g. an escaping symlink).
+ * SDR throws on those and the whole scan would be lost. Standalone-meta types are kept.
+ */
+function dropOrphanMeta(files: string[], logger?: ILogger): string[] {
+  const set = new Set(files);
+  const kept = files.filter(f => {
+    const base = f.slice(0, -'-meta.xml'.length);
+    if (CONTENT_META.test(f)) return set.has(base);
+    if (RESOURCE_META.test(f)) {
+      // static resource content has any extension, or is a folder of files
+      const stem = base.replace(/\.resource$/, '');
+      return files.some(
+        o => o !== f && (o.startsWith(`${stem}.`) || o.startsWith(`${stem}/`) || o.startsWith(`${stem}\\`))
+      );
+    }
+    return true;
+  });
+  if (kept.length !== files.length)
+    logger?.debug(`Skipping ${files.length - kept.length} -meta.xml file(s) with no content file`);
+  return kept;
+}
+
 /**
  * Enumerate source components. With a host `listFiles`, SDR reads the tree we
  * give it (so virtual or non-Node file systems work); otherwise SDR uses node
  * fs. Either way SDR still reads `.forceignore` through node fs.
+ *
+ * The virtual tree (`VirtualTreeContainer.fromFilePaths`) reads every file's contents as
+ * empty, so SDR cannot resolve the children of non-decomposed types (Workflow,
+ * SharingRules, CustomLabels, ...). That is safe here: the extractors read the parent
+ * file through `projectFiles.readFile`, not through the tree.
  */
-function enumerate(fsPaths: string[], files: string[] | undefined): SourceComponent[] {
-  const set = files
-    ? ComponentSet.fromSource({ fsPaths, tree: VirtualTreeContainer.fromFilePaths(files) })
-    : ComponentSet.fromSource(fsPaths);
+function enumerate(fsPaths: string[], allFiles: string[] | undefined, logger?: ILogger): SourceComponent[] {
+  if (allFiles) {
+    const files = dropOrphanMeta(allFiles, logger);
+    // VirtualTreeContainer only creates directories that contain a listed file, and
+    // fromSource throws on a root it does not know. An empty root (or one emptied by
+    // MAX_SCAN_FILES) must not lose the whole scan, so pass only roots with files.
+    // Containment is path-aware (separators, drive-letter case on Windows), not a string prefix.
+    const withFiles = fsPaths.filter(root => files.some(f => isPathInside(root, f)));
+    const dropped = fsPaths.filter(root => !withFiles.includes(root));
+    if (dropped.length > 0) logger?.debug(`Skipping source roots with no listed files: ${dropped.join(', ')}`);
+    if (withFiles.length === 0) return [];
+    const tree = VirtualTreeContainer.fromFilePaths(files);
+    return ComponentSet.fromSource({ fsPaths: withFiles, tree }).getSourceComponents().toArray().flatMap(walk);
+  }
+  const set = ComponentSet.fromSource(fsPaths);
   return set.getSourceComponents().toArray().flatMap(walk);
 }
 
@@ -264,7 +337,8 @@ const emptyUsage = (): ProjectUsage => ({
   standardObjects: [],
   definedObjects: [],
   fieldsInUse: new Map(),
-  localFields: new Map()
+  localFields: new Map(),
+  localNameTypes: new Map()
 });
 
 /**
@@ -298,6 +372,7 @@ export async function scanProjectUsage(
   const defined = new Set<string>();
   const fields = new Map<string, Set<string>>();
   const localFields = new Map<string, Map<string, LocalFieldDef>>();
+  const localNameTypes = new Map<string, string>();
   const addObject = (name: string): string | undefined => {
     if (!isApiName(name)) return undefined;
     const key = name.toLowerCase();
@@ -315,6 +390,10 @@ export async function scanProjectUsage(
     if (!key || !isApiName(field)) return;
     if (!localFields.has(key)) localFields.set(key, new Map());
     localFields.get(key)!.set(field.toLowerCase(), def);
+  };
+  const localNameType = (object: string, type: string): void => {
+    const key = addObject(object);
+    if (key) localNameTypes.set(key, type);
   };
   // Security metadata (Profile, PermissionSet) is the weakest signal: collected here, merged at the end.
   const securityFields = new Map<string, Set<string>>();
@@ -337,18 +416,19 @@ export async function scanProjectUsage(
     let files: string[] | undefined;
     if (projectFiles.listFiles) {
       try {
-        files = await projectFiles.listFiles(fsPaths);
+        // One past the cap, so a tree that exceeds it is still detected (and warned about) below.
+        files = await projectFiles.listFiles(fsPaths, MAX_SCAN_FILES + 1);
       } catch (error) {
         logger?.warn(`Could not list project files; falling back to the default scan: ${String(error)}`);
       }
     }
     if (files && files.length > MAX_SCAN_FILES) {
       logger?.warn(
-        `Project has ${files.length} files; scanning only the first ${MAX_SCAN_FILES} (sorted) for seed usage`
+        `Project has more than ${MAX_SCAN_FILES} files; scanning only the first ${MAX_SCAN_FILES} (sorted) for seed usage`
       );
       files = [...files].sort().slice(0, MAX_SCAN_FILES);
     }
-    components = enumerate(fsPaths, files);
+    components = enumerate(fsPaths, files, logger);
     if (components.length > MAX_SCAN_FILES) {
       logger?.warn(
         `Project has ${components.length} components; scanning only the first ${MAX_SCAN_FILES} for seed usage`
@@ -367,18 +447,19 @@ export async function scanProjectUsage(
   const refs = new Map<string, number>();
   for (const paths of wanted) for (const p of paths) refs.set(p, (refs.get(p) ?? 0) + 1);
   const shared = new Set([...refs].filter(([, n]) => n > 1).map(([p]) => p));
-  const { read: readPath, release } = createReader(projectFiles, shared, logger, signal);
+  const { read: readPath, release } = createReader(projectFiles, fsPaths, shared, logger, signal);
   const xmlCache = new SharedCache<XmlNode | undefined>(shared);
 
   // Per component: read, extract into a list of recorded changes, drop the text. Applied in component order below.
   const recorded: Array<Array<() => void>> = components.map(() => []);
   await Promise.all(
     components.map(async (component, i) => {
-      if (signal?.aborted) return;
       const extractor = EXTRACTORS[component.type.name];
       const paths = wanted[i];
       let texts = new Map<string, string>();
+      // Abort checks sit inside the try so the finally always runs and shared refcounts are released.
       try {
+        if (signal?.aborted) return;
         if (!extractor || extractor.needs === 'none') return;
         await Promise.all(paths.map(async p => texts.set(p, await readPath(p))));
         if (signal?.aborted) return;
@@ -396,6 +477,7 @@ export async function scanProjectUsage(
             code: record(use),
             security: record(securityUse),
             localField: (o, f, def) => void events.push(() => localField(o, f, def)),
+            localNameType: (o, t) => void events.push(() => localNameType(o, t)),
             read,
             logger,
             xmlCache
@@ -445,6 +527,7 @@ export async function scanProjectUsage(
     standardObjects: sorted.filter(n => seedObjectKind(n) === 'standard'),
     definedObjects: sorted.filter(n => defined.has(n)),
     fieldsInUse: fields,
-    localFields
+    localFields,
+    localNameTypes
   };
 }
