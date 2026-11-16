@@ -1,13 +1,18 @@
-import { Connection } from '@salesforce/core';
+import { Connection, AuthInfo } from '@salesforce/core';
 import { IUIService } from '../../../../src/sdk/uiService';
 import { IPreviewStorage, PreviewOrgRecord } from '../../../../src/sdk/previewStorage';
 import { IProjectFiles } from '../../../../src/sdk/projectFiles';
 import { GetOrCreateOrgStep } from '../../../../src/runtime/orchestrator/steps/getOrCreateOrg/getOrCreateOrgStep';
 import { SetupContext } from '../../../../src/runtime/orchestrator/contracts/setupContext';
 import { OrgManager } from '../../../../src/runtime/orgManager/orgManager';
+import { createOrg } from '../../../../src/runtime/orgManager/createOrg';
 import { PreviewOrgTemporarilyUnavailableError, PreviewOrgIneligibleError } from '../../../../src/sdk/previewOrgErrors';
 import { PREVIEW_ORG_POLL_TIMEOUT_MS } from '../../../../src/runtime/orgManager/previewOrgPollConfig';
 import { createStubLogger } from '../../../helpers/loggerTestUtils';
+
+jest.mock('../../../../src/runtime/orgManager/createOrg', () => ({ createOrg: jest.fn() }));
+
+jest.mock('../../../../src/runtime/orgManager/createOrg', () => ({ createOrg: jest.fn() }));
 
 const createUiService = (): IUIService => ({
   showError: jest.fn(),
@@ -152,6 +157,7 @@ describe('GetOrCreateOrgStep', () => {
   describe('retry behavior', () => {
     beforeEach(() => {
       jest.useFakeTimers();
+      (createOrg as jest.MockedFunction<typeof createOrg>).mockClear();
     });
     afterEach(() => {
       jest.useRealTimers();
@@ -181,6 +187,72 @@ describe('GetOrCreateOrgStep', () => {
       expect(result.success).toBe(true);
       expect(getOrCreatePreviewOrg).toHaveBeenCalledTimes(2);
       expect(context.connection).toBe(connection);
+    });
+
+    const createRealManagerHarness = (probeOutcomes: Array<'indeterminate' | 'live'>) => {
+      const record: PreviewOrgRecord = {
+        orgId: '00Dprv000000000AAA', username: 'preview@example.com',
+        recordId: 'a00rec000000000AAA', instanceUrl: 'https://preview.example.com',
+        sourceOrgId: '00Dsrc000000000AAA', createdAt: new Date(Date.now() - 11 * 60 * 1000).toISOString()
+      };
+      const records = [record];
+      const storage: IPreviewStorage = {
+        list: jest.fn(async () => [...records]),
+        get: jest.fn(async (id: string) => records.find(item => item.orgId === id)),
+        save: jest.fn(async () => undefined),
+        delete: jest.fn(async (id: string) => {
+          const index = records.findIndex(item => item.orgId === id);
+          if (index >= 0) records.splice(index, 1);
+        })
+      };
+      const sourceConnection = {
+        getAuthInfoFields: () => ({ orgId: '00Dsrc000000000AAA' }),
+        tooling: { sobject: () => ({ retrieve: async () => ({ Status: 'CREATED', AccessToken: 'fresh-token' }) }) }
+      } as unknown as Connection;
+      const previewConnection = { refreshAuth: jest.fn() } as unknown as Connection;
+      let probeIndex = 0;
+      jest.spyOn(AuthInfo, 'create').mockResolvedValue({ update: jest.fn() } as any);
+      jest.spyOn(Connection, 'create').mockImplementation(async () => {
+        const next = probeOutcomes[probeIndex++];
+        if (next === 'indeterminate') {
+          const error = Object.assign(new Error('server unavailable'), { errorCode: 'ERROR_HTTP_503' });
+          (previewConnection.refreshAuth as jest.Mock).mockRejectedValueOnce(error);
+        } else {
+          (previewConnection.refreshAuth as jest.Mock).mockResolvedValueOnce(undefined);
+        }
+        return previewConnection;
+      });
+      const manager = new OrgManager(storage, async () => sourceConnection, createUiService(), createStubLogger(), undefined, 100);
+      const step = new GetOrCreateOrgStep(manager);
+      const context = createContext();
+      context.storage = storage;
+      return { record, records, storage, manager, step, context };
+    };
+
+    it('indeterminate then live on retry reuses same record without creating', async () => {
+      const harness = createRealManagerHarness(['indeterminate', 'live']);
+      const execution = harness.step.execute(harness.context);
+      await jest.runAllTimersAsync();
+      const result = await execution;
+
+      expect(result.success).toBe(true);
+      expect(harness.context.record?.orgId).toBe(harness.record.orgId);
+      expect(harness.records).toEqual([harness.record]);
+      expect(createOrg).not.toHaveBeenCalled();
+      expect(Connection.create).toHaveBeenCalledTimes(2);
+    });
+
+    it('indeterminate twice fails with friendly message and retains record without creating', async () => {
+      const harness = createRealManagerHarness(['indeterminate', 'indeterminate']);
+      const execution = harness.step.execute(harness.context);
+      await jest.runAllTimersAsync();
+      const result = await execution;
+
+      expect(result.success).toBe(false);
+      expect(result.message).toContain('Preview is temporarily unavailable, please try again in a few minutes');
+      expect(harness.records).toEqual([harness.record]);
+      expect(createOrg).not.toHaveBeenCalled();
+      expect(Connection.create).toHaveBeenCalledTimes(2);
     });
 
     it('does NOT retry on ineligible error — fails after one attempt with a clean UI message', async () => {
