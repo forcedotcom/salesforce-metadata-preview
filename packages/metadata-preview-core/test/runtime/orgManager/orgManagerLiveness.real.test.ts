@@ -185,10 +185,10 @@ describe('OrgManager liveness classification with real @salesforce/core/jsforce'
   // constructed DomainNotFoundError unit tests rather than an external lookup.
   it('times out a real request, then releases and awaits the abandoned build and refreshAuth', async () => {
     const originalCreate = Connection.create;
-    let abandonedProbeCompletion: Promise<void> | undefined;
     let refreshCompletionResolve!: () => void;
     const refreshCompletion = new Promise<void>(resolve => { refreshCompletionResolve = resolve; });
-    jest.spyOn(Connection, 'create').mockImplementation(async (...args: Parameters<typeof Connection.create>) => {
+    // Observe completion without replacing real core results or using a Jest spy.
+    Connection.create = (async (...args: Parameters<typeof Connection.create>) => {
       const connection = await originalCreate.apply(Connection, args);
       const originalRefreshAuth = connection.refreshAuth.bind(connection);
       connection.refreshAuth = async () => {
@@ -198,9 +198,8 @@ describe('OrgManager liveness classification with real @salesforce/core/jsforce'
           refreshCompletionResolve();
         }
       };
-      abandonedProbeCompletion = refreshCompletion;
       return connection;
-    });
+    }) as typeof Connection.create;
     handler = (_req, res) => {
       if (pendingResponse) {
         res.writeHead(200, { 'content-type': 'application/json', connection: 'close' });
@@ -224,11 +223,11 @@ describe('OrgManager liveness classification with real @salesforce/core/jsforce'
       pendingResponse!.writeHead(200, { 'content-type': 'application/json', connection: 'close' });
       pendingResponse!.end(JSON.stringify([{ version: '60.0', url: '/services/data/v60.0' }]));
       await pendingResponseFinished;
-      await abandonedProbeCompletion;
+      await refreshCompletion;
       await pendingSocketClosed;
       pendingResponse = undefined;
     } finally {
-      jest.restoreAllMocks();
+      Connection.create = originalCreate;
     }
   });
 });
