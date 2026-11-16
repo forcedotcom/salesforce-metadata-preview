@@ -136,7 +136,9 @@ describe('OrgManager liveness classification with real @salesforce/core/jsforce'
     else process.env.USERPROFILE = previousUserProfile;
     if (previousKeychain === undefined) delete process.env.SF_USE_GENERIC_UNIX_KEYCHAIN;
     else process.env.SF_USE_GENERIC_UNIX_KEYCHAIN = previousKeychain;
-    fs.rmSync(tmpHome, { recursive: true, force: true });
+    // Core's file logger can finish writing after the HTTP work settles.
+    // Retry transient directory races without hiding a persistent cleanup failure.
+    fs.rmSync(tmpHome, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     jest.restoreAllMocks();
   });
 
