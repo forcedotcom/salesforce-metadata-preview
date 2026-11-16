@@ -177,10 +177,9 @@ export class OrgManager {
             failureClass: liveness.failureClass,
             errorCode: safeLogValue(liveness.errorCode)
           });
-          throw new PreviewOrgTemporarilyUnavailableError(
-            'Preview org could not be verified; try again shortly',
-            { errorCode: liveness.failureClass }
-          );
+          throw new PreviewOrgTemporarilyUnavailableError('Preview org could not be verified; try again shortly', {
+            errorCode: liveness.failureClass
+          });
         }
         const connection = liveness.connection;
 
@@ -469,11 +468,14 @@ const classifyLivenessError = (
   record: PreviewOrgRecord,
   now: () => number
 ): Exclude<LivenessResult, { kind: 'live' }> => {
-  const fields = error instanceof Error ? (error as Error & {
-    errorCode?: unknown;
-    code?: unknown;
-    cause?: { code?: unknown };
-  }) : undefined;
+  const fields =
+    error instanceof Error
+      ? (error as Error & {
+          errorCode?: unknown;
+          code?: unknown;
+          cause?: { code?: unknown };
+        })
+      : undefined;
   const errorCode = typeof fields?.errorCode === 'string' ? fields.errorCode : undefined;
 
   if (fields?.name === 'DomainNotFoundError') {

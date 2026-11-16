@@ -23,8 +23,12 @@ const jsforceRequest = require('@jsforce/jsforce-node/lib/request') as {
 };
 
 const uiService = (): IUIService => ({
-  showError: jest.fn(), showWarning: jest.fn(), showInfo: jest.fn(),
-  withProgress: jest.fn(async <T>(_title: string, cb: () => Promise<T>): Promise<T> => cb()) as unknown as IUIService['withProgress']
+  showError: jest.fn(),
+  showWarning: jest.fn(),
+  showInfo: jest.fn(),
+  withProgress: jest.fn(
+    async <T>(_title: string, cb: () => Promise<T>): Promise<T> => cb()
+  ) as unknown as IUIService['withProgress']
 });
 
 const makeStorage = (record: PreviewOrgRecord) => {
@@ -32,7 +36,9 @@ const makeStorage = (record: PreviewOrgRecord) => {
   return {
     list: jest.fn(async () => [...records]),
     get: jest.fn(async (orgId: string) => records.find(r => r.orgId === orgId)),
-    save: jest.fn(async (next: PreviewOrgRecord) => { records.push(next); }),
+    save: jest.fn(async (next: PreviewOrgRecord) => {
+      records.push(next);
+    }),
     delete: jest.fn(async (orgId: string) => {
       const index = records.findIndex(r => r.orgId === orgId);
       if (index >= 0) records.splice(index, 1);
@@ -64,8 +70,12 @@ describe('OrgManager liveness classification with real @salesforce/core/jsforce'
   } as unknown as Connection;
 
   const makeRecord = (createdAt = new Date(Date.now() - 11 * 60 * 1000).toISOString()): PreviewOrgRecord => ({
-    orgId, username: 'preview@example.com', recordId: 'a00rec000000000AAA',
-    instanceUrl: origin, sourceOrgId: '00Dsrc000000000AAA', createdAt
+    orgId,
+    username: 'preview@example.com',
+    recordId: 'a00rec000000000AAA',
+    instanceUrl: origin,
+    sourceOrgId: '00Dsrc000000000AAA',
+    createdAt
   });
 
   beforeAll(() => {
@@ -120,8 +130,10 @@ describe('OrgManager liveness classification with real @salesforce/core/jsforce'
     server.closeAllConnections();
     await new Promise<void>(resolve => server.close(() => resolve()));
     osRuntime.homedir = realHomedir;
-    if (previousHome === undefined) delete process.env.HOME; else process.env.HOME = previousHome;
-    if (previousUserProfile === undefined) delete process.env.USERPROFILE; else process.env.USERPROFILE = previousUserProfile;
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
+    if (previousUserProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = previousUserProfile;
     if (previousKeychain === undefined) delete process.env.SF_USE_GENERIC_UNIX_KEYCHAIN;
     else process.env.SF_USE_GENERIC_UNIX_KEYCHAIN = previousKeychain;
     fs.rmSync(tmpHome, { recursive: true, force: true });
@@ -133,12 +145,19 @@ describe('OrgManager liveness classification with real @salesforce/core/jsforce'
     const manager = new OrgManager(storage, async () => sourceConnection, uiService(), logger, undefined, timeoutMs);
     let error: unknown;
     let handle: Awaited<ReturnType<typeof manager.getOrCreatePreviewOrg>>;
-    try { handle = await manager.getOrCreatePreviewOrg(); } catch (e) { error = e; }
+    try {
+      handle = await manager.getOrCreatePreviewOrg();
+    } catch (e) {
+      error = e;
+    }
     return { storage, error, handle };
   };
 
   it('reuses the existing record when the real Salesforce endpoint answers 200', async () => {
-    handler = (_req, res) => { res.writeHead(200, { 'content-type': 'application/json' }); res.end('{}'); };
+    handler = (_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end('{}');
+    };
     const record = makeRecord();
     const result = await run(record);
     expect(result.handle?.record.orgId).toBe(record.orgId);
@@ -147,14 +166,20 @@ describe('OrgManager liveness classification with real @salesforce/core/jsforce'
   });
 
   it('deletes an old record when real core reports INVALID_SESSION_ID on 401', async () => {
-    handler = (_req, res) => { res.writeHead(401, { 'content-type': 'application/json' }); res.end(JSON.stringify([{ message: 'expired', errorCode: 'INVALID_SESSION_ID' }])); };
+    handler = (_req, res) => {
+      res.writeHead(401, { 'content-type': 'application/json' });
+      res.end(JSON.stringify([{ message: 'expired', errorCode: 'INVALID_SESSION_ID' }]));
+    };
     const result = await run(makeRecord());
     expect(result.storage.records).toHaveLength(0);
     expect(mockedCreateOrg).toHaveBeenCalledTimes(1);
   });
 
   it('keeps a young record when real core reports INVALID_SESSION_ID on 401', async () => {
-    handler = (_req, res) => { res.writeHead(401, { 'content-type': 'application/json' }); res.end(JSON.stringify([{ message: 'expired', errorCode: 'INVALID_SESSION_ID' }])); };
+    handler = (_req, res) => {
+      res.writeHead(401, { 'content-type': 'application/json' });
+      res.end(JSON.stringify([{ message: 'expired', errorCode: 'INVALID_SESSION_ID' }]));
+    };
     const result = await run(makeRecord(new Date(Date.now() - 5_000).toISOString()));
     expect(result.error).toBeInstanceOf(PreviewOrgTemporarilyUnavailableError);
     expect((result.error as PreviewOrgTemporarilyUnavailableError).errorCode).toBe('auth-rejected-young');
@@ -163,7 +188,10 @@ describe('OrgManager liveness classification with real @salesforce/core/jsforce'
   });
 
   it('keeps the record when real jsforce parses an HTTP 503', async () => {
-    handler = (_req, res) => { res.writeHead(503, { 'content-type': 'application/json' }); res.end(JSON.stringify([{ message: 'busy', errorCode: 'ERROR_HTTP_503' }])); };
+    handler = (_req, res) => {
+      res.writeHead(503, { 'content-type': 'application/json' });
+      res.end(JSON.stringify([{ message: 'busy', errorCode: 'ERROR_HTTP_503' }]));
+    };
     const result = await run(makeRecord());
     expect(result.error).toBeInstanceOf(PreviewOrgTemporarilyUnavailableError);
     expect((result.error as PreviewOrgTemporarilyUnavailableError).errorCode).toBe('http-error');
@@ -172,7 +200,9 @@ describe('OrgManager liveness classification with real @salesforce/core/jsforce'
   });
 
   it('keeps the record when the real HTTP transport resets the socket', async () => {
-    handler = (_req, _res) => { (_req.socket as import('net').Socket).destroy(); };
+    handler = (_req, _res) => {
+      (_req.socket as import('net').Socket).destroy();
+    };
     const result = await run(makeRecord());
     expect(result.error).toBeInstanceOf(PreviewOrgTemporarilyUnavailableError);
     expect((result.error as PreviewOrgTemporarilyUnavailableError).errorCode).toBe('transport');
@@ -186,7 +216,9 @@ describe('OrgManager liveness classification with real @salesforce/core/jsforce'
   it('times out a real request, then releases and awaits the abandoned build and refreshAuth', async () => {
     const originalCreate = Connection.create;
     let refreshCompletionResolve!: () => void;
-    const refreshCompletion = new Promise<void>(resolve => { refreshCompletionResolve = resolve; });
+    const refreshCompletion = new Promise<void>(resolve => {
+      refreshCompletionResolve = resolve;
+    });
     // Observe completion without replacing real core results or using a Jest spy.
     Connection.create = (async (...args: Parameters<typeof Connection.create>) => {
       const connection = await originalCreate.apply(Connection, args);

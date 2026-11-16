@@ -3,10 +3,7 @@ import { IUIService } from '../../../src/sdk/uiService';
 import { IPreviewStorage, PreviewOrgRecord } from '../../../src/sdk/previewStorage';
 import { OrgManager } from '../../../src/runtime/orgManager/orgManager';
 import { createOrg } from '../../../src/runtime/orgManager/createOrg';
-import {
-  isRetryablePreviewOrgError,
-  PreviewOrgTemporarilyUnavailableError
-} from '../../../src/sdk/previewOrgErrors';
+import { isRetryablePreviewOrgError, PreviewOrgTemporarilyUnavailableError } from '../../../src/sdk/previewOrgErrors';
 import { ILogger } from '../../../src/sdk/logger';
 import { createStubLogger } from '../../helpers/loggerTestUtils';
 
@@ -206,7 +203,8 @@ describe('OrgManager', () => {
     mockedCreateOrg.mockResolvedValue(createOrgResult(newRecord));
     jest.spyOn(AuthInfo, 'create').mockResolvedValue({ update: jest.fn() } as any);
     const httpError = Object.assign(new Error('Service unavailable'), { errorCode: 'ERROR_HTTP_503' });
-    jest.spyOn(Connection, 'create')
+    jest
+      .spyOn(Connection, 'create')
       .mockResolvedValueOnce({ refreshAuth: jest.fn().mockRejectedValue(httpError) } as any)
       .mockResolvedValue({ refreshAuth: jest.fn().mockResolvedValue(undefined) } as any);
 
@@ -234,7 +232,8 @@ describe('OrgManager', () => {
     const socketError = Object.assign(new TypeError('fetch failed'), {
       cause: { code: 'UND_ERR_SOCKET' }
     });
-    jest.spyOn(Connection, 'create')
+    jest
+      .spyOn(Connection, 'create')
       .mockResolvedValueOnce({ refreshAuth: jest.fn().mockRejectedValue(socketError) } as any)
       .mockResolvedValue({ refreshAuth: jest.fn().mockResolvedValue(undefined) } as any);
 
@@ -260,7 +259,8 @@ describe('OrgManager', () => {
     mockedCreateOrg.mockResolvedValue(createOrgResult(newRecord));
     jest.spyOn(AuthInfo, 'create').mockResolvedValue({ update: jest.fn() } as any);
     const dnsError = Object.assign(new Error('DNS lookup failed'), { name: 'DomainNotFoundError' });
-    jest.spyOn(Connection, 'create')
+    jest
+      .spyOn(Connection, 'create')
       .mockRejectedValueOnce(dnsError)
       .mockResolvedValue({ refreshAuth: jest.fn().mockResolvedValue(undefined) } as any);
 
@@ -286,7 +286,8 @@ describe('OrgManager', () => {
     mockedCreateOrg.mockResolvedValue(createOrgResult(newRecord));
     jest.spyOn(AuthInfo, 'create').mockResolvedValue({ update: jest.fn() } as any);
     const authError = Object.assign(new Error('Invalid session'), { errorCode: 'INVALID_SESSION_ID' });
-    jest.spyOn(Connection, 'create')
+    jest
+      .spyOn(Connection, 'create')
       .mockResolvedValueOnce({ refreshAuth: jest.fn().mockRejectedValue(authError) } as any)
       .mockResolvedValue({ refreshAuth: jest.fn().mockResolvedValue(undefined) } as any);
 
@@ -312,7 +313,8 @@ describe('OrgManager', () => {
     mockedCreateOrg.mockResolvedValue(createOrgResult(newRecord));
     jest.spyOn(AuthInfo, 'create').mockResolvedValue({ update: jest.fn() } as any);
     const authError = Object.assign(new Error('Invalid session'), { errorCode: 'INVALID_SESSION_ID' });
-    jest.spyOn(Connection, 'create')
+    jest
+      .spyOn(Connection, 'create')
       .mockResolvedValueOnce({ refreshAuth: jest.fn().mockRejectedValue(authError) } as any)
       .mockResolvedValue({ refreshAuth: jest.fn().mockResolvedValue(undefined) } as any);
 
@@ -335,7 +337,8 @@ describe('OrgManager', () => {
     mockedCreateOrg.mockResolvedValue(createOrgResult(baseRecord({ orgId: '00Dprv999999999AAA' })));
     jest.spyOn(AuthInfo, 'create').mockResolvedValue({ update: jest.fn() } as any);
     const authError = Object.assign(new Error('Service unavailable'), { errorCode: 'ERROR_HTTP_503' });
-    jest.spyOn(Connection, 'create')
+    jest
+      .spyOn(Connection, 'create')
       .mockResolvedValueOnce({ refreshAuth: jest.fn().mockRejectedValue(authError) } as any)
       .mockResolvedValue({ refreshAuth: jest.fn().mockResolvedValue(undefined) } as any);
 
@@ -367,7 +370,8 @@ describe('OrgManager', () => {
         const record = baseRecord({ createdAt: item.createdAt });
         const storage = createStorage([record]);
         const { conn } = createSourceConnection('00Dsrc000000000AAA', async () => ({
-          Status: 'CREATED', AccessToken: 'FRESH-token'
+          Status: 'CREATED',
+          AccessToken: 'FRESH-token'
         }));
         const authError = Object.assign(new Error('arbitrary message'), { errorCode: 'INVALID_SESSION_ID' });
         jest.spyOn(AuthInfo, 'create').mockResolvedValue({ update: jest.fn() } as any);
@@ -376,9 +380,10 @@ describe('OrgManager', () => {
         } as any);
         const manager = new OrgManager(storage, async () => conn, createUiService(), logger);
         await manager.getExistingPreviewOrg().catch(() => undefined);
-        const outcome = (logger.info as jest.Mock).mock.calls.find(([message]) =>
-          message === 'Preview org liveness indeterminate; keeping record' ||
-          message === 'Preview org no longer available; deleting stale record'
+        const outcome = (logger.info as jest.Mock).mock.calls.find(
+          ([message]) =>
+            message === 'Preview org liveness indeterminate; keeping record' ||
+            message === 'Preview org no longer available; deleting stale record'
         );
         expect(outcome?.[1]?.failureClass).toBe(item.expected);
         if (item.expected === 'auth-rejected') {
@@ -398,7 +403,8 @@ describe('OrgManager', () => {
     const record = baseRecord();
     const storage = createStorage([record]);
     const { conn } = createSourceConnection('00Dsrc000000000AAA', async () => ({
-      Status: 'CREATED', AccessToken: 'FRESH-token'
+      Status: 'CREATED',
+      AccessToken: 'FRESH-token'
     }));
     const transportError = Object.assign(new Error('socket reset'), {
       name: 'FetchError',
@@ -422,7 +428,8 @@ describe('OrgManager', () => {
     const record = baseRecord();
     const storage = createStorage([record]);
     const { conn } = createSourceConnection('00Dsrc000000000AAA', async () => ({
-      Status: 'CREATED', AccessToken: 'FRESH-token'
+      Status: 'CREATED',
+      AccessToken: 'FRESH-token'
     }));
     const forbidden = Object.assign(new Error('Forbidden'), { errorCode: 'API_DISABLED_FOR_ORG' });
     jest.spyOn(AuthInfo, 'create').mockResolvedValue({ update: jest.fn() } as any);
@@ -445,12 +452,16 @@ describe('OrgManager', () => {
       const record = baseRecord();
       const storage = createStorage([record]);
       const { conn } = createSourceConnection('00Dsrc000000000AAA', async () => ({
-        Status: 'CREATED', AccessToken: 'FRESH-token'
+        Status: 'CREATED',
+        AccessToken: 'FRESH-token'
       }));
       let rejectConnection!: (error: Error) => void;
       jest.spyOn(AuthInfo, 'create').mockResolvedValue({ update: jest.fn() } as any);
       jest.spyOn(Connection, 'create').mockImplementation(
-        () => new Promise((_resolve, reject) => { rejectConnection = reject; }) as any
+        () =>
+          new Promise((_resolve, reject) => {
+            rejectConnection = reject;
+          }) as any
       );
       const manager = new OrgManager(storage, async () => conn, createUiService(), logger, undefined, 30_000);
 
@@ -474,10 +485,16 @@ describe('OrgManager', () => {
       const record = baseRecord();
       const storage = createStorage([record]);
       const { conn } = createSourceConnection('00Dsrc000000000AAA', async () => ({
-        Status: 'CREATED', AccessToken: 'FRESH-token'
+        Status: 'CREATED',
+        AccessToken: 'FRESH-token'
       }));
       let rejectRefresh!: (error: Error) => void;
-      const refreshAuth = jest.fn(() => new Promise<void>((_resolve, reject) => { rejectRefresh = reject; }));
+      const refreshAuth = jest.fn(
+        () =>
+          new Promise<void>((_resolve, reject) => {
+            rejectRefresh = reject;
+          })
+      );
       jest.spyOn(AuthInfo, 'create').mockResolvedValue({ update: jest.fn() } as any);
       jest.spyOn(Connection, 'create').mockResolvedValue({ refreshAuth } as any);
       const manager = new OrgManager(storage, async () => conn, createUiService(), logger, undefined, 30_000);
@@ -504,10 +521,16 @@ describe('OrgManager', () => {
       const record = baseRecord();
       const storage = createStorage([record]);
       const { conn } = createSourceConnection('00Dsrc000000000AAA', async () => ({
-        Status: 'CREATED', AccessToken: 'FRESH-token'
+        Status: 'CREATED',
+        AccessToken: 'FRESH-token'
       }));
       let rejectRefresh!: (error: Error) => void;
-      const refreshAuth = jest.fn(() => new Promise<void>((_resolve, reject) => { rejectRefresh = reject; }));
+      const refreshAuth = jest.fn(
+        () =>
+          new Promise<void>((_resolve, reject) => {
+            rejectRefresh = reject;
+          })
+      );
       jest.spyOn(AuthInfo, 'create').mockResolvedValue({ update: jest.fn() } as any);
       jest.spyOn(Connection, 'create').mockResolvedValue({ refreshAuth } as any);
       const manager = new OrgManager(storage, async () => conn, createUiService(), logger, undefined, 30_000);
@@ -589,7 +612,11 @@ describe('OrgManager', () => {
     expect(mockedCreateOrg).not.toHaveBeenCalled();
 
     const outcomeCalls = (logger.info as jest.Mock).mock.calls.filter(([msg]) =>
-      ['Preview org liveness indeterminate; keeping record', 'Preview-org token could not authenticate; dropping stale record', 'Preview org no longer available; deleting stale record'].includes(msg)
+      [
+        'Preview org liveness indeterminate; keeping record',
+        'Preview-org token could not authenticate; dropping stale record',
+        'Preview org no longer available; deleting stale record'
+      ].includes(msg)
     );
     expect(outcomeCalls).toHaveLength(1);
     expect(outcomeCalls[0][0]).toBe('Preview org liveness indeterminate; keeping record');
@@ -616,9 +643,9 @@ describe('OrgManager', () => {
       if (scenario === 'expired-auth') {
         jest.spyOn(AuthInfo, 'create').mockResolvedValue({ update: jest.fn() } as any);
         jest.spyOn(Connection, 'create').mockResolvedValue({
-          refreshAuth: jest.fn().mockRejectedValue(
-            Object.assign(new Error(`expired ${token}`), { errorCode: 'INVALID_SESSION_ID' })
-          )
+          refreshAuth: jest
+            .fn()
+            .mockRejectedValue(Object.assign(new Error(`expired ${token}`), { errorCode: 'INVALID_SESSION_ID' }))
         } as any);
       }
 
@@ -626,11 +653,17 @@ describe('OrgManager', () => {
       await manager.getOrCreatePreviewOrg();
 
       const outcomeCalls = (logger.info as jest.Mock).mock.calls.filter(([message]) =>
-        ['Preview-org token could not authenticate; dropping stale record', 'Preview org no longer available; deleting stale record'].includes(message)
+        [
+          'Preview-org token could not authenticate; dropping stale record',
+          'Preview org no longer available; deleting stale record'
+        ].includes(message)
       );
       expect(outcomeCalls.map(([message]) => message)).toEqual(
         scenario === 'expired-auth'
-          ? ['Preview-org token could not authenticate; dropping stale record', 'Preview org no longer available; deleting stale record']
+          ? [
+              'Preview-org token could not authenticate; dropping stale record',
+              'Preview org no longer available; deleting stale record'
+            ]
           : ['Preview org no longer available; deleting stale record']
       );
       expect(JSON.stringify(outcomeCalls)).not.toContain(token);

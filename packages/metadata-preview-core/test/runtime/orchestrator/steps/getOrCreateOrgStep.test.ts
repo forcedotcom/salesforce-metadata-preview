@@ -189,9 +189,12 @@ describe('GetOrCreateOrgStep', () => {
 
     const createRealManagerHarness = (probeOutcomes: Array<'indeterminate' | 'live'>) => {
       const record: PreviewOrgRecord = {
-        orgId: '00Dprv000000000AAA', username: 'preview@example.com',
-        recordId: 'a00rec000000000AAA', instanceUrl: 'https://preview.example.com',
-        sourceOrgId: '00Dsrc000000000AAA', createdAt: new Date(Date.now() - 11 * 60 * 1000).toISOString()
+        orgId: '00Dprv000000000AAA',
+        username: 'preview@example.com',
+        recordId: 'a00rec000000000AAA',
+        instanceUrl: 'https://preview.example.com',
+        sourceOrgId: '00Dsrc000000000AAA',
+        createdAt: new Date(Date.now() - 11 * 60 * 1000).toISOString()
       };
       const records = [record];
       const storage: IPreviewStorage = {
@@ -220,7 +223,14 @@ describe('GetOrCreateOrgStep', () => {
         }
         return previewConnection;
       });
-      const manager = new OrgManager(storage, async () => sourceConnection, createUiService(), createStubLogger(), undefined, 100);
+      const manager = new OrgManager(
+        storage,
+        async () => sourceConnection,
+        createUiService(),
+        createStubLogger(),
+        undefined,
+        100
+      );
       const step = new GetOrCreateOrgStep(manager);
       const context = createContext();
       context.storage = storage;
