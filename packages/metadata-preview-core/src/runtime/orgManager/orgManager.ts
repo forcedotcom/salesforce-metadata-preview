@@ -19,6 +19,36 @@ interface PreviewOrgCredentials {
   instanceUrl: string;
 }
 
+export const PREVIEW_ORG_TOKEN_GRACE_MS = 10 * 60 * 1000;
+export const PREVIEW_ORG_PROBE_TIMEOUT_MS = 30_000;
+
+export type LivenessFailureClass =
+  | 'auth-rejected'
+  | 'auth-rejected-young'
+  | 'http-error'
+  | 'transport'
+  | 'dns'
+  | 'timeout'
+  | 'unknown';
+
+type LivenessResult =
+  | { kind: 'live'; connection: Connection }
+  | { kind: 'expired'; failureClass: 'auth-rejected'; errorCode?: string }
+  | { kind: 'indeterminate'; failureClass: Exclude<LivenessFailureClass, 'auth-rejected'>; errorCode?: string };
+
+const TRANSPORT_ERROR_CODES = new Set([
+  'UND_ERR_SOCKET',
+  'ECONNRESET',
+  'ECONNREFUSED',
+  'ETIMEDOUT',
+  'EPIPE',
+  'ENOTFOUND',
+  'ENETUNREACH',
+  'EHOSTDOWN'
+]);
+
+class UnsafePreviewOrgIdError extends Error {}
+
 /**
  * A usable preview-org Connection paired with its persisted record, so callers
  * can read pipeline state (`isDeploymentDone`, etc.) without re-reading storage.
@@ -45,19 +75,22 @@ export class OrgManager {
   private readonly uiService: IUIService;
   private readonly logger: ILogger;
   private readonly projectId: string | undefined;
+  private readonly probeTimeoutMs: number;
 
   constructor(
     storage: IPreviewStorage,
     getSourceConnection: () => Promise<Connection>,
     uiService: IUIService,
     logger: ILogger,
-    projectId?: string
+    projectId?: string,
+    probeTimeoutMs: number = PREVIEW_ORG_PROBE_TIMEOUT_MS
   ) {
     this.storage = storage;
     this.getSourceConnection = getSourceConnection;
     this.uiService = uiService;
     this.logger = logger.child('OrgManager');
     this.projectId = projectId;
+    this.probeTimeoutMs = probeTimeoutMs;
   }
 
   private matchesProject(record: PreviewOrgRecord): boolean {
@@ -120,32 +153,36 @@ export class OrgManager {
         continue;
       }
 
+      let failureClass: string | undefined;
+      let failureCode: string | undefined;
       try {
         const credentials = await fetchFreshCredentials(record, sourceConnection, this.logger);
+        const liveness = await probeLiveness(credentials, record, this.probeTimeoutMs);
 
-        // The preview-org token has a ~2h TTL while the org lives ~24h. The
-        // server-side refresh job re-mints the token into the PreviewOrgInfo
-        // record, but if `retrieve()` ever hands back an expired token,
-        // `buildConnection` (a JWT identity call rejects it) or the `refreshAuth`
-        // probe will reject it. Either way, treat it as expired (drop the stale
-        // record) rather than surfacing a raw auth error.
-        let connection: Connection;
-        try {
-          connection = await buildConnection(credentials);
-          if (!(await isTokenLive(connection))) {
-            throw new PreviewOrgExpiredError('Preview-org access token has expired');
-          }
-        } catch (buildError) {
-          if (buildError instanceof PreviewOrgExpiredError) {
-            throw buildError;
-          }
+        if (liveness.kind === 'expired') {
+          failureClass = liveness.failureClass;
+          failureCode = liveness.errorCode;
           this.logger.info('Preview-org token could not authenticate; dropping stale record', {
             username: record.username,
-            // Library error messages are out of our control; scrub any embedded token.
-            reason: scrubSecrets(buildError instanceof Error ? buildError.message : String(buildError))
+            failureClass,
+            errorCode: safeLogValue(failureCode)
           });
-          throw new PreviewOrgExpiredError('Preview-org access token is no longer valid', { cause: buildError });
+          throw new PreviewOrgExpiredError('Preview-org access token is no longer valid', {
+            errorCode: failureCode
+          });
         }
+        if (liveness.kind === 'indeterminate') {
+          this.logger.info('Preview org liveness indeterminate; keeping record', {
+            username: record.username,
+            failureClass: liveness.failureClass,
+            errorCode: safeLogValue(liveness.errorCode)
+          });
+          throw new PreviewOrgTemporarilyUnavailableError(
+            'Preview org could not be verified; try again shortly',
+            { errorCode: liveness.failureClass }
+          );
+        }
+        const connection = liveness.connection;
 
         this.logger.info('Returning existing preview org', { username: record.username });
         // Reuse path: the record (with its done-flags) is known, so the caller
@@ -154,12 +191,17 @@ export class OrgManager {
         onResolved?.({ isReuse: true, record });
         return { handle: { connection, record }, sourceConnection };
       } catch (error) {
+        if (error instanceof UnsafePreviewOrgIdError) {
+          throw error;
+        }
         if (error instanceof PreviewOrgExpiredError) {
           // Drop the stale record so later passes don't keep finding it, then
           // try the next candidate. A delete failure shouldn't block reuse of a
           // later working candidate, so it's tolerated.
           this.logger.info('Preview org no longer available; deleting stale record', {
-            username: record.username
+            username: record.username,
+            failureClass: failureClass ?? 'expired',
+            errorCode: safeLogValue(failureCode ?? error.errorCode)
           });
           try {
             await this.storage.delete(record.orgId);
@@ -365,7 +407,7 @@ export class OrgManager {
 const buildConnection = async (credentials: PreviewOrgCredentials): Promise<Connection> => {
   const syntheticUsername = `${credentials.orgId}!preview`;
   if (!matchesOpaqueAccessToken(syntheticUsername)) {
-    throw new Error(
+    throw new UnsafePreviewOrgIdError(
       `Cannot build a non-persisting preview Connection: orgId "${credentials.orgId}" is not a valid 00D-prefixed id`
     );
   }
@@ -380,19 +422,86 @@ const buildConnection = async (credentials: PreviewOrgCredentials): Promise<Conn
 };
 
 /**
- * Liveness probe for a preview-org Connection. Preview JWTs have no refresh
- * token, so `refreshAuth()` is just an "is the token still accepted?" check:
- * it resolves for a live token and throws for an expired one. Guards the window
- * where the org is still alive but its once-minted token has hit its TTL.
+ * Liveness probe for a preview-org Connection. Connection construction and
+ * refreshAuth together have a deadline. Errors are classified from structured
+ * library fields only, never message text.
  */
-const isTokenLive = async (connection: Connection): Promise<boolean> => {
+const probeLiveness = async (
+  credentials: PreviewOrgCredentials,
+  record: PreviewOrgRecord,
+  timeoutMs: number
+): Promise<LivenessResult> => {
+  let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<{ kind: 'timeout' }>(resolve => {
+    timeoutHandle = setTimeout(() => resolve({ kind: 'timeout' }), timeoutMs);
+  });
+  const probe = (async (): Promise<{ kind: 'result'; connection: Connection } | { kind: 'error'; error: unknown }> => {
+    try {
+      const connection = await buildConnection(credentials);
+      await connection.refreshAuth();
+      return { kind: 'result', connection };
+    } catch (error) {
+      if (error instanceof UnsafePreviewOrgIdError) {
+        throw error;
+      }
+      return { kind: 'error', error };
+    }
+  })();
+
   try {
-    await connection.refreshAuth();
-    return true;
-  } catch {
-    return false;
+    const outcome = await Promise.race([probe, timeout]);
+    if (outcome.kind === 'timeout') {
+      return { kind: 'indeterminate', failureClass: 'timeout' };
+    }
+    if (outcome.kind === 'result') {
+      return { kind: 'live', connection: outcome.connection };
+    }
+    return classifyLivenessError(outcome.error, record, Date.now);
+  } finally {
+    if (timeoutHandle !== undefined) {
+      clearTimeout(timeoutHandle);
+    }
   }
 };
+
+const classifyLivenessError = (
+  error: unknown,
+  record: PreviewOrgRecord,
+  now: () => number
+): Exclude<LivenessResult, { kind: 'live' }> => {
+  const fields = error instanceof Error ? (error as Error & {
+    errorCode?: unknown;
+    code?: unknown;
+    cause?: { code?: unknown };
+  }) : undefined;
+  const errorCode = typeof fields?.errorCode === 'string' ? fields.errorCode : undefined;
+
+  if (fields?.name === 'DomainNotFoundError') {
+    return { kind: 'indeterminate', failureClass: 'dns', errorCode };
+  }
+  if (errorCode === 'INVALID_SESSION_ID') {
+    const createdAt = record.createdAt ? Date.parse(record.createdAt) : Number.NaN;
+    const oldEnough = !Number.isFinite(createdAt) || now() - createdAt >= PREVIEW_ORG_TOKEN_GRACE_MS;
+    return oldEnough
+      ? { kind: 'expired', failureClass: 'auth-rejected', errorCode }
+      : { kind: 'indeterminate', failureClass: 'auth-rejected-young', errorCode };
+  }
+  const hasTransportCode =
+    (typeof fields?.cause?.code === 'string' && TRANSPORT_ERROR_CODES.has(fields.cause.code)) ||
+    (typeof fields?.code === 'string' && TRANSPORT_ERROR_CODES.has(fields.code));
+  if (error instanceof TypeError && hasTransportCode) {
+    return { kind: 'indeterminate', failureClass: 'transport', errorCode };
+  }
+  if (errorCode) {
+    return { kind: 'indeterminate', failureClass: 'http-error', errorCode };
+  }
+  return { kind: 'indeterminate', failureClass: 'unknown' };
+};
+
+const safeLogValue = (value?: string): string | undefined =>
+  value === undefined
+    ? undefined
+    : scrubSecrets(value).replace(/00D[A-Za-z0-9]{12,15}![A-Za-z0-9._+/=-]+/g, 'REDACTED');
 
 /**
  * Re-read the `PreviewOrgInfo` Tooling record (via the source connection) to get
