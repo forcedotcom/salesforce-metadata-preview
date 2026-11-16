@@ -394,6 +394,30 @@ describe('OrgManager', () => {
     }
   });
 
+  it('classifies a structured jsforce FetchError ECONNRESET as transport', async () => {
+    const record = baseRecord();
+    const storage = createStorage([record]);
+    const { conn } = createSourceConnection('00Dsrc000000000AAA', async () => ({
+      Status: 'CREATED', AccessToken: 'FRESH-token'
+    }));
+    const transportError = Object.assign(new Error('socket reset'), {
+      name: 'FetchError',
+      code: 'ECONNRESET'
+    });
+    jest.spyOn(AuthInfo, 'create').mockResolvedValue({ update: jest.fn() } as any);
+    jest.spyOn(Connection, 'create').mockResolvedValue({
+      refreshAuth: jest.fn().mockRejectedValue(transportError)
+    } as any);
+
+    const manager = new OrgManager(storage, async () => conn, createUiService(), logger);
+    const error = await manager.getOrCreatePreviewOrg().catch(err => err);
+
+    expect(error).toBeInstanceOf(PreviewOrgTemporarilyUnavailableError);
+    expect(error.errorCode).toBe('transport');
+    expect(storage.deleteMock).not.toHaveBeenCalled();
+    expect(mockedCreateOrg).not.toHaveBeenCalled();
+  });
+
   it('classifies API_DISABLED_FOR_ORG as an http-error, not expired', async () => {
     const record = baseRecord();
     const storage = createStorage([record]);

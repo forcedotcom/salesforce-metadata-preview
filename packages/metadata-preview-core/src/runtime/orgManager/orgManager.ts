@@ -489,7 +489,10 @@ const classifyLivenessError = (
   const hasTransportCode =
     (typeof fields?.cause?.code === 'string' && TRANSPORT_ERROR_CODES.has(fields.cause.code)) ||
     (typeof fields?.code === 'string' && TRANSPORT_ERROR_CODES.has(fields.code));
-  if (error instanceof TypeError && hasTransportCode) {
+  if (
+    hasTransportCode &&
+    (error instanceof TypeError || (fields?.name === 'FetchError' && typeof fields.code === 'string'))
+  ) {
     return { kind: 'indeterminate', failureClass: 'transport', errorCode };
   }
   if (errorCode) {
