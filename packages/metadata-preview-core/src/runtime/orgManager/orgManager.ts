@@ -104,7 +104,7 @@ export class OrgManager {
    * fails fast instead of silently kicking off a 15-30 min org clone.
    *
    * Runs the authoritative liveness check per candidate (`fetchFreshCredentials`
-   * + `isTokenLive`), dropping any stale record it finds. A typed error other
+   * + `probeLiveness`), dropping only records confirmed stale. A typed error other
    * than {@link PreviewOrgExpiredError} (e.g. TEMPORARILY_UNAVAILABLE) bubbles up
    * for the caller to decide — it must not be swallowed as "no reusable org".
    *
@@ -276,7 +276,7 @@ export class OrgManager {
    *
    * This is the cheap reuse pre-filter from {@link getOrCreatePreviewOrg} (matching
    * source org + project, not clock-expired) WITHOUT the authoritative Tooling
-   * liveness probe (`fetchFreshCredentials` + `isTokenLive`). It exists so a caller
+   * liveness probe (`fetchFreshCredentials` + `probeLiveness`). It exists so a caller
    * can decide up front whether to offer "open an existing org" vs "create one"
    * without paying for an HTTP round-trip on a UI-blocking path.
    *

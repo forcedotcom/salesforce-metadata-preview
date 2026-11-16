@@ -51,10 +51,12 @@ describe('OrgManager liveness classification with real @salesforce/core/jsforce'
   let previousHome: string | undefined;
   let previousUserProfile: string | undefined;
   let previousKeychain: string | undefined;
-  let previousDnsTimeout: string | undefined;
   let realHomedir: typeof os.homedir;
   let logger: ILogger;
   let handler: (req: http.IncomingMessage, res: http.ServerResponse) => void;
+  let pendingResponse: http.ServerResponse | undefined;
+  let pendingResponseFinished: Promise<void> | undefined;
+  let pendingSocketClosed: Promise<void> | undefined;
 
   const sourceConnection = {
     getAuthInfoFields: () => ({ orgId: '00Dsrc000000000AAA' }),
@@ -91,6 +93,9 @@ describe('OrgManager liveness classification with real @salesforce/core/jsforce'
     fs.mkdirSync(path.join(tmpHome, '.sfdx'), { recursive: true });
     fs.writeFileSync(path.join(tmpHome, '.sfdx', 'alias.json'), '{}');
 
+    pendingResponse = undefined;
+    pendingResponseFinished = undefined;
+    pendingSocketClosed = undefined;
     handler = (_req, res) => {
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify([{ version: '60.0', url: '/services/data/v60.0' }]));
@@ -101,6 +106,17 @@ describe('OrgManager liveness classification with real @salesforce/core/jsforce'
   });
 
   afterEach(async () => {
+    if (pendingResponse && !pendingResponse.writableEnded) {
+      pendingResponse.writeHead(200, { 'content-type': 'application/json', connection: 'close' });
+      pendingResponse.end('{}');
+      await pendingResponseFinished;
+      await pendingSocketClosed;
+      // The response/socket lifecycle is the completion boundary for the real
+      // refreshAuth request abandoned by the deadline. Allow its promise
+      // continuations to settle before closing the server and resetting jsforce.
+      await new Promise<void>(resolve => setImmediate(resolve));
+      await new Promise<void>(resolve => setImmediate(resolve));
+    }
     server.closeAllConnections();
     await new Promise<void>(resolve => server.close(() => resolve()));
     osRuntime.homedir = realHomedir;
@@ -108,8 +124,6 @@ describe('OrgManager liveness classification with real @salesforce/core/jsforce'
     if (previousUserProfile === undefined) delete process.env.USERPROFILE; else process.env.USERPROFILE = previousUserProfile;
     if (previousKeychain === undefined) delete process.env.SF_USE_GENERIC_UNIX_KEYCHAIN;
     else process.env.SF_USE_GENERIC_UNIX_KEYCHAIN = previousKeychain;
-    if (previousDnsTimeout === undefined) delete process.env.SFDX_DNS_TIMEOUT;
-    else process.env.SFDX_DNS_TIMEOUT = previousDnsTimeout;
     fs.rmSync(tmpHome, { recursive: true, force: true });
     jest.restoreAllMocks();
   });
@@ -166,23 +180,55 @@ describe('OrgManager liveness classification with real @salesforce/core/jsforce'
     expect(mockedCreateOrg).not.toHaveBeenCalled();
   });
 
-  it('times out a real request that never responds', async () => {
-    handler = () => undefined;
-    const result = await run(makeRecord(), 100);
-    expect(result.error).toBeInstanceOf(PreviewOrgTemporarilyUnavailableError);
-    expect((result.error as PreviewOrgTemporarilyUnavailableError).errorCode).toBe('timeout');
-    expect(result.storage.records).toHaveLength(1);
-    expect(mockedCreateOrg).not.toHaveBeenCalled();
-  });
+  // R3 fallback: the real resolver leaves a native GetAddrInfoReqWrap active
+  // after its three-second deadline, so DNS classification is covered by
+  // constructed DomainNotFoundError unit tests rather than an external lookup.
+  it('times out a real request, then releases and awaits the abandoned build and refreshAuth', async () => {
+    const originalCreate = Connection.create;
+    let abandonedProbeCompletion: Promise<void> | undefined;
+    let refreshCompletionResolve!: () => void;
+    const refreshCompletion = new Promise<void>(resolve => { refreshCompletionResolve = resolve; });
+    jest.spyOn(Connection, 'create').mockImplementation(async (...args: Parameters<typeof Connection.create>) => {
+      const connection = await originalCreate.apply(Connection, args);
+      const originalRefreshAuth = connection.refreshAuth.bind(connection);
+      connection.refreshAuth = async () => {
+        try {
+          await originalRefreshAuth();
+        } finally {
+          refreshCompletionResolve();
+        }
+      };
+      abandonedProbeCompletion = refreshCompletion;
+      return connection;
+    });
+    handler = (_req, res) => {
+      if (pendingResponse) {
+        res.writeHead(200, { 'content-type': 'application/json', connection: 'close' });
+        res.end('{}');
+        return;
+      }
+      pendingResponse = res;
+      pendingResponseFinished = new Promise<void>(resolve => res.once('finish', resolve));
+      pendingSocketClosed = new Promise<void>(resolve => res.socket?.once('close', resolve));
+    };
+    try {
+      const result = await run(makeRecord(), 100);
+      expect(result.error).toBeInstanceOf(PreviewOrgTemporarilyUnavailableError);
+      expect((result.error as PreviewOrgTemporarilyUnavailableError).errorCode).toBe('timeout');
+      expect(result.storage.records).toHaveLength(1);
+      expect(mockedCreateOrg).not.toHaveBeenCalled();
 
-  it('classifies a real core DNS failure from Connection.create as dns', async () => {
-    previousDnsTimeout = process.env.SFDX_DNS_TIMEOUT;
-    process.env.SFDX_DNS_TIMEOUT = '3';
-    const record = { ...makeRecord(), instanceUrl: 'https://nonexistent-w24932247.invalid' };
-    const result = await run(record, 10_000);
-    expect(result.error).toBeInstanceOf(PreviewOrgTemporarilyUnavailableError);
-    expect((result.error as PreviewOrgTemporarilyUnavailableError).errorCode).toBe('dns');
-    expect(result.storage.records).toHaveLength(1);
-    expect(mockedCreateOrg).not.toHaveBeenCalled();
-  }, 10_000);
+      // Release the retained Connection.create response. Any subsequent real
+      // refreshAuth request is answered immediately by the handler above.
+      expect(pendingResponse).toBeDefined();
+      pendingResponse!.writeHead(200, { 'content-type': 'application/json', connection: 'close' });
+      pendingResponse!.end(JSON.stringify([{ version: '60.0', url: '/services/data/v60.0' }]));
+      await pendingResponseFinished;
+      await abandonedProbeCompletion;
+      await pendingSocketClosed;
+      pendingResponse = undefined;
+    } finally {
+      jest.restoreAllMocks();
+    }
+  });
 });

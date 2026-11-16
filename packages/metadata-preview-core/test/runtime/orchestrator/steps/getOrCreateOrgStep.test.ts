@@ -12,8 +12,6 @@ import { createStubLogger } from '../../../helpers/loggerTestUtils';
 
 jest.mock('../../../../src/runtime/orgManager/createOrg', () => ({ createOrg: jest.fn() }));
 
-jest.mock('../../../../src/runtime/orgManager/createOrg', () => ({ createOrg: jest.fn() }));
-
 const createUiService = (): IUIService => ({
   showError: jest.fn(),
   showWarning: jest.fn(),
