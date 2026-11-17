@@ -149,7 +149,8 @@ export class OrgManager {
    */
   async getExistingPreviewOrg(
     onResolved?: (resolution: { isReuse: boolean; record?: PreviewOrgRecord }) => void,
-    onSourceOrgResolved?: (sourceOrgId: string) => void
+    onSourceOrgResolved?: (sourceOrgId: string) => void,
+    unverified?: Set<string>
   ): Promise<{ handle?: PreviewOrgHandle; sourceConnection: Connection }> {
     const sourceConnection = await this.getSourceConnection();
     const sourceOrgId = sourceConnection.getAuthInfoFields().orgId;
@@ -217,6 +218,12 @@ export class OrgManager {
         if (error instanceof UnsafePreviewOrgIdError) {
           throw error;
         }
+        if (unverified && error instanceof PreviewOrgUnverifiedError) {
+          // Final attempt: remember it and try later candidates; the caller drops
+          // these records once a replacement exists (never deleted here).
+          unverified.add(error.recordOrgId);
+          continue;
+        }
         if (error instanceof PreviewOrgExpiredError) {
           // Drop the stale record so later passes don't keep finding it, then
           // try the next candidate. A delete failure shouldn't block reuse of a
@@ -261,26 +268,10 @@ export class OrgManager {
     onSourceOrgResolved?: (sourceOrgId: string) => void,
     options: GetOrCreatePreviewOrgOptions = {}
   ): Promise<PreviewOrgHandle | undefined> {
-    let existing: { handle?: PreviewOrgHandle; sourceConnection: Connection };
-    try {
-      existing = await this.getExistingPreviewOrg(onResolved, onSourceOrgResolved);
-    } catch (error) {
-      if (!(options.recreateIfUnverified && error instanceof PreviewOrgUnverifiedError)) {
-        throw error;
-      }
-      // The org stayed unverifiable through the retry; replace it so the user
-      // still gets a preview (the pre-fix outcome, now only after the retry).
-      this.logger.info('Preview org still unverified after retry; replacing it', {
-        failureClass: error.errorCode
-      });
-      try {
-        await this.storage.delete(error.recordOrgId);
-      } catch (deleteErr) {
-        const e = deleteErr as Error;
-        this.logger.warn(`Failed to delete unverified preview org record: ${scrubSecrets(e.message)}`);
-      }
-      existing = await this.getExistingPreviewOrg(onResolved, onSourceOrgResolved);
-    }
+    // On the final attempt, unverified candidates are skipped (collected here)
+    // instead of failing the run, so a fresh org replaces them below.
+    const unverified = options.recreateIfUnverified ? new Set<string>() : undefined;
+    const existing = await this.getExistingPreviewOrg(onResolved, onSourceOrgResolved, unverified);
     const { handle, sourceConnection } = existing;
     if (handle) {
       return handle;
@@ -311,8 +302,28 @@ export class OrgManager {
         accessToken,
         instanceUrl: newRecord.instanceUrl
       });
+      if (unverified && unverified.size > 0) {
+        await this.dropUnverified(unverified);
+      }
       return { connection, record: newRecord };
     });
+  }
+
+  /**
+   * Best-effort removal of records that stayed unverifiable through the step
+   * retry, run only after their replacement exists. A failed delete is logged
+   * and tolerated; the replacement is already usable.
+   */
+  private async dropUnverified(orgIds: Set<string>): Promise<void> {
+    for (const orgId of orgIds) {
+      this.logger.info('Preview org still unverified after retry; replaced it', { failureClass: 'unverified' });
+      try {
+        await this.storage.delete(orgId);
+      } catch (deleteErr) {
+        const e = deleteErr as Error;
+        this.logger.warn(`Failed to delete unverified preview org record: ${scrubSecrets(e.message)}`);
+      }
+    }
   }
 
   /**

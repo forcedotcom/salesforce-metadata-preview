@@ -6,6 +6,9 @@ import { PREVIEW_ORG_POLL_TIMEOUT_MS } from '../../../orgManager/previewOrgPollC
 import { OrgManager } from '../../../orgManager/orgManager';
 import { isRetryablePreviewOrgError, PreviewOrgTemporarilyUnavailableError } from '../../../../sdk/previewOrgErrors';
 
+/** Per-run attempt counter, keyed weakly on the run's context (steps are shared across runs). */
+const attemptsByContext = new WeakMap<SetupContext, number>();
+
 /**
  * Setup step that gets or creates a preview org, setting `context.connection`
  * and `context.record` for the downstream steps.
@@ -14,8 +17,8 @@ import { isRetryablePreviewOrgError, PreviewOrgTemporarilyUnavailableError } fro
  * once after a ~60s wait. On that final attempt, an existing org that still
  * can't be verified (indeterminate liveness, young-org missing token) is
  * replaced with a fresh org rather than failing — the pre-W-24932247 outcome,
- * now only after the retry has given a usable org the chance to recover. All other errors (eligibility/precondition) are
- * non-retryable and fail fast. The poll-timeout and step-timeout errors are not
+ * now only after the retry has given a usable org the chance to recover. All
+ * other errors (eligibility/precondition) are non-retryable and fail fast. The poll-timeout and step-timeout errors are not
  * PreviewOrgErrors either, so they never trigger a retry.
  *
  * The per-step timeout is a fresh `Promise.race` per attempt (the retry backoff
@@ -24,9 +27,6 @@ import { isRetryablePreviewOrgError, PreviewOrgTemporarilyUnavailableError } fro
  * generic step timeout wins and we lose the inner poll's named
  * `PreviewOrgCreatePollTimeout`. See the `timeout` value below.
  */
-/** Per-run attempt counter, keyed weakly on the run's context. */
-const attemptsByContext = new WeakMap<SetupContext, number>();
-
 export class GetOrCreateOrgStep extends BaseSetupStep {
   readonly name = StepName.GetOrCreateOrg;
   private readonly orgManager: OrgManager;
@@ -68,7 +68,7 @@ export class GetOrCreateOrgStep extends BaseSetupStep {
     // across runs). The last allowed attempt may replace an unverified org.
     const attempt = (attemptsByContext.get(context) ?? 0) + 1;
     attemptsByContext.set(context, attempt);
-    const isFinalAttempt = attempt > (this.config.maxRetries ?? 0);
+    const isFinalAttempt = attempt > (this.config.maxRetries || 0);
     const handle = await this.orgManager.getOrCreatePreviewOrg(
       resolution => {
         isReuse = resolution.isReuse;

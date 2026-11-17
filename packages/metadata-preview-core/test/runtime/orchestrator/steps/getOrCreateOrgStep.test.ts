@@ -329,6 +329,23 @@ describe('GetOrCreateOrgStep', () => {
       expect(createOrg).not.toHaveBeenCalled();
     });
 
+    it('maxRetries 0: the only attempt is final, so an unverified org is replaced immediately', async () => {
+      const harness = createRealManagerHarness(['indeterminate', 'live']);
+      const freshRecord: PreviewOrgRecord = { ...harness.record, orgId: '00Dprv999999999AAA', recordId: 'a00recNEW' };
+      (createOrg as jest.MockedFunction<typeof createOrg>).mockImplementation(async () => {
+        harness.records.push(freshRecord);
+        return { record: freshRecord, accessToken: 'new-token' };
+      });
+      const step = new GetOrCreateOrgStep(harness.manager, { maxRetries: 0 });
+      const execution = step.execute(harness.context);
+      await jest.runAllTimersAsync();
+      const result = await execution;
+
+      expect(result.success).toBe(true);
+      expect(createOrg).toHaveBeenCalledTimes(1);
+      expect(harness.records).toEqual([freshRecord]);
+    });
+
     it('does NOT retry on ineligible error — fails after one attempt with a clean UI message', async () => {
       const serverMsg = 'Preview functionality is only available for Hyperforce sandboxes';
       const getOrCreatePreviewOrg = jest.fn().mockRejectedValue(new PreviewOrgIneligibleError(serverMsg));

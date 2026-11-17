@@ -955,8 +955,109 @@ describe('OrgManager', () => {
     expect(storage.deleteMock).toHaveBeenCalledWith(record.orgId);
     expect(mockedCreateOrg).toHaveBeenCalledTimes(1);
     expect((logger.info as jest.Mock).mock.calls.map(([m]) => m)).toContain(
-      'Preview org still unverified after retry; replacing it'
+      'Preview org still unverified after retry; replaced it'
     );
+    // The old record is dropped only after the replacement exists.
+    expect(storage.deleteMock.mock.invocationCallOrder[0]).toBeGreaterThan(mockedCreateOrg.mock.invocationCallOrder[0]);
+  });
+
+  it('recreateIfUnverified still creates when deleting the unverified record fails', async () => {
+    const record = baseRecord();
+    const storage = createStorage([record]);
+    storage.deleteMock.mockRejectedValue(new Error('disk full'));
+    const { conn } = createSourceConnection('00Dsrc000000000AAA', async () => ({
+      Status: 'CREATED',
+      AccessToken: 'fresh-token'
+    }));
+    const newRecord = baseRecord({ orgId: '00Dprv999999999AAA', recordId: 'a00recNEW' });
+    mockedCreateOrg.mockResolvedValue(createOrgResult(newRecord));
+    jest.spyOn(AuthInfo, 'create').mockResolvedValue({ update: jest.fn() } as any);
+    jest
+      .spyOn(Connection, 'create')
+      .mockResolvedValueOnce({
+        refreshAuth: jest.fn().mockRejectedValue(Object.assign(new Error('x'), { errorCode: 'ERROR_HTTP_503' }))
+      } as any)
+      .mockResolvedValue({ refreshAuth: jest.fn(async () => undefined) } as any);
+    const manager = new OrgManager(storage, async () => conn, createUiService(), logger);
+
+    const handle = await manager.getOrCreatePreviewOrg(undefined, undefined, { recreateIfUnverified: true });
+    expect(handle?.record).toBe(newRecord);
+    expect(mockedCreateOrg).toHaveBeenCalledTimes(1);
+    expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('Failed to delete unverified preview org record'));
+  });
+
+  it('recreateIfUnverified reuses a later live candidate instead of creating', async () => {
+    const first = baseRecord();
+    const second = baseRecord({ orgId: '00Dprv222222222AAA', recordId: 'a00rec2' });
+    const storage = createStorage([first, second]);
+    const { conn } = createSourceConnection('00Dsrc000000000AAA', async () => ({
+      Status: 'CREATED',
+      AccessToken: 'fresh-token'
+    }));
+    jest.spyOn(AuthInfo, 'create').mockResolvedValue({ update: jest.fn() } as any);
+    jest
+      .spyOn(Connection, 'create')
+      .mockResolvedValueOnce({
+        refreshAuth: jest.fn().mockRejectedValue(Object.assign(new Error('x'), { errorCode: 'ERROR_HTTP_503' }))
+      } as any)
+      .mockResolvedValue({ refreshAuth: jest.fn(async () => undefined) } as any);
+    const manager = new OrgManager(storage, async () => conn, createUiService(), logger);
+
+    const handle = await manager.getOrCreatePreviewOrg(undefined, undefined, { recreateIfUnverified: true });
+    expect(handle?.record).toBe(second);
+    expect(mockedCreateOrg).not.toHaveBeenCalled();
+    // Reuse path never deletes the unverified candidate (it may still be live).
+    expect(storage.deleteMock).not.toHaveBeenCalled();
+  });
+
+  it('without recreateIfUnverified, an unverified first candidate stops traversal (no create, no delete)', async () => {
+    const first = baseRecord();
+    const second = baseRecord({ orgId: '00Dprv222222222AAA', recordId: 'a00rec2' });
+    const storage = createStorage([first, second]);
+    const { conn } = createSourceConnection('00Dsrc000000000AAA', async () => ({
+      Status: 'CREATED',
+      AccessToken: 'fresh-token'
+    }));
+    jest.spyOn(AuthInfo, 'create').mockResolvedValue({ update: jest.fn() } as any);
+    jest.spyOn(Connection, 'create').mockResolvedValue({
+      refreshAuth: jest.fn().mockRejectedValue(Object.assign(new Error('x'), { errorCode: 'ERROR_HTTP_503' }))
+    } as any);
+    const manager = new OrgManager(storage, async () => conn, createUiService(), logger);
+
+    await expect(manager.getOrCreatePreviewOrg()).rejects.toBeInstanceOf(PreviewOrgTemporarilyUnavailableError);
+    expect(Connection.create).toHaveBeenCalledTimes(1);
+    expect(mockedCreateOrg).not.toHaveBeenCalled();
+    expect(storage.deleteMock).not.toHaveBeenCalled();
+  });
+
+  it('new outcome logs never contain the token', async () => {
+    const token = '00Dxx000000000AAA!AQEAQABc.def-ghi_789';
+    const record = baseRecord({ createdAt: new Date().toISOString() });
+    const storage = createStorage([record]);
+    const { conn } = createSourceConnection('00Dsrc000000000AAA', async () => {
+      throw Object.assign(new Error(`reset ${token}`), { code: 'ECONNRESET' });
+    });
+    const manager = new OrgManager(storage, async () => conn, createUiService(), logger);
+    await manager.getOrCreatePreviewOrg().catch(() => undefined);
+
+    const young = createStorage([record]);
+    const { conn: conn2 } = createSourceConnection('00Dsrc000000000AAA', async () => ({
+      Status: 'CREATED',
+      AccessToken: null,
+      ErrorCode: `X_${token}`
+    }));
+    await new OrgManager(young, async () => conn2, createUiService(), logger)
+      .getOrCreatePreviewOrg()
+      .catch(() => undefined);
+
+    const all = JSON.stringify([
+      (logger.info as jest.Mock).mock.calls,
+      (logger.warn as jest.Mock).mock.calls,
+      (logger.debug as jest.Mock).mock.calls
+    ]);
+    expect(all).toContain('tooling-unavailable');
+    expect(all).toContain('missing-token-young');
+    expect(all).not.toContain(token);
   });
 
   it('recreateIfUnverified does NOT recreate on a transient Tooling failure (needs the same source org)', async () => {
