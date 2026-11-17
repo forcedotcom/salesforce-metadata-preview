@@ -50,6 +50,30 @@ const TRANSPORT_ERROR_CODES = new Set([
 class UnsafePreviewOrgIdError extends Error {}
 
 /**
+ * Reuse could not be decided for a candidate: the org may still be live, so its
+ * record is kept and the step-retry layer tries again (retryable). `recordOrgId`
+ * lets the final attempt drop exactly this record before recreating.
+ */
+class PreviewOrgUnverifiedError extends PreviewOrgTemporarilyUnavailableError {
+  readonly recordOrgId: string;
+  constructor(message: string, recordOrgId: string, opts?: { errorCode?: string; cause?: unknown }) {
+    super(message, opts);
+    this.recordOrgId = recordOrgId;
+  }
+}
+
+/** Options for {@link OrgManager.getOrCreatePreviewOrg}. */
+export interface GetOrCreatePreviewOrgOptions {
+  /**
+   * Final attempt after the step retry: when the existing org still can't be
+   * verified (indeterminate liveness / young-org missing token), drop its record
+   * and create a fresh org instead of failing. Source-org (Tooling) failures
+   * still propagate — a recreate needs the same source org.
+   */
+  recreateIfUnverified?: boolean;
+}
+
+/**
  * A usable preview-org Connection paired with its persisted record, so callers
  * can read pipeline state (`isDeploymentDone`, etc.) without re-reading storage.
  */
@@ -177,7 +201,7 @@ export class OrgManager {
             failureClass: liveness.failureClass,
             errorCode: safeLogValue(liveness.errorCode)
           });
-          throw new PreviewOrgTemporarilyUnavailableError('Preview org could not be verified; try again shortly', {
+          throw new PreviewOrgUnverifiedError('Preview org could not be verified; try again shortly', record.orgId, {
             errorCode: liveness.failureClass
           });
         }
@@ -199,7 +223,8 @@ export class OrgManager {
           // later working candidate, so it's tolerated.
           this.logger.info('Preview org no longer available; deleting stale record', {
             username: record.username,
-            failureClass: failureClass ?? 'expired',
+            failureClass:
+              failureClass ?? (error as PreviewOrgExpiredError & { failureClass?: string }).failureClass ?? 'expired',
             errorCode: safeLogValue(failureCode ?? error.errorCode)
           });
           try {
@@ -233,9 +258,30 @@ export class OrgManager {
    */
   async getOrCreatePreviewOrg(
     onResolved?: (resolution: { isReuse: boolean; record?: PreviewOrgRecord }) => void,
-    onSourceOrgResolved?: (sourceOrgId: string) => void
+    onSourceOrgResolved?: (sourceOrgId: string) => void,
+    options: GetOrCreatePreviewOrgOptions = {}
   ): Promise<PreviewOrgHandle | undefined> {
-    const { handle, sourceConnection } = await this.getExistingPreviewOrg(onResolved, onSourceOrgResolved);
+    let existing: { handle?: PreviewOrgHandle; sourceConnection: Connection };
+    try {
+      existing = await this.getExistingPreviewOrg(onResolved, onSourceOrgResolved);
+    } catch (error) {
+      if (!(options.recreateIfUnverified && error instanceof PreviewOrgUnverifiedError)) {
+        throw error;
+      }
+      // The org stayed unverifiable through the retry; replace it so the user
+      // still gets a preview (the pre-fix outcome, now only after the retry).
+      this.logger.info('Preview org still unverified after retry; replacing it', {
+        failureClass: error.errorCode
+      });
+      try {
+        await this.storage.delete(error.recordOrgId);
+      } catch (deleteErr) {
+        const e = deleteErr as Error;
+        this.logger.warn(`Failed to delete unverified preview org record: ${scrubSecrets(e.message)}`);
+      }
+      existing = await this.getExistingPreviewOrg(onResolved, onSourceOrgResolved);
+    }
+    const { handle, sourceConnection } = existing;
     if (handle) {
       return handle;
     }
@@ -482,9 +528,7 @@ const classifyLivenessError = (
     return { kind: 'indeterminate', failureClass: 'dns', errorCode };
   }
   if (errorCode === 'INVALID_SESSION_ID') {
-    const createdAt = record.createdAt ? Date.parse(record.createdAt) : Number.NaN;
-    const oldEnough = !Number.isFinite(createdAt) || now() - createdAt >= PREVIEW_ORG_TOKEN_GRACE_MS;
-    return oldEnough
+    return isPastGrace(record, now)
       ? { kind: 'expired', failureClass: 'auth-rejected', errorCode }
       : { kind: 'indeterminate', failureClass: 'auth-rejected-young', errorCode };
   }
@@ -503,6 +547,37 @@ const classifyLivenessError = (
   return { kind: 'indeterminate', failureClass: 'unknown' };
 };
 
+/**
+ * True when the record is older than {@link PREVIEW_ORG_TOKEN_GRACE_MS}. A missing
+ * or unparseable `createdAt` counts as old, so legacy records keep the
+ * pre-grace (expire-and-replace) behavior.
+ */
+const isPastGrace = (record: PreviewOrgRecord, now: () => number = Date.now): boolean => {
+  const createdAt = record.createdAt ? Date.parse(record.createdAt) : Number.NaN;
+  return !Number.isFinite(createdAt) || now() - createdAt >= PREVIEW_ORG_TOKEN_GRACE_MS;
+};
+
+/**
+ * A source-org Tooling read that failed transiently (transport, timeout, DNS, or
+ * an HTTP 5xx after jsforce's own retries). Auth/permission rejections of the
+ * SOURCE session are not transient and stay non-retryable. Structured fields
+ * only, never message text.
+ */
+const isTransientToolingError = (error: unknown): boolean => {
+  if (!(error instanceof Error)) {
+    return false;
+  }
+  const fields = error as Error & { errorCode?: unknown; code?: unknown; cause?: { code?: unknown } };
+  if (fields.name === 'DomainNotFoundError') {
+    return true;
+  }
+  const codes = [fields.code, fields.cause?.code].filter((c): c is string => typeof c === 'string');
+  if (codes.some(c => TRANSPORT_ERROR_CODES.has(c))) {
+    return true;
+  }
+  return typeof fields.errorCode === 'string' && /^ERROR_HTTP_5\d\d$/.test(fields.errorCode);
+};
+
 const safeLogValue = (value?: string): string | undefined =>
   value === undefined
     ? undefined
@@ -518,9 +593,14 @@ const safeLogValue = (value?: string): string | undefined =>
  *   stale record and recreates).
  * - `FAILED` + `TEMPORARILY_UNAVAILABLE` → {@link PreviewOrgTemporarilyUnavailableError}
  *   (caller must NOT recreate).
- * - No live token returned → {@link PreviewOrgExpiredError}. There is no cached
- *   fallback: without a usable token the record is unreusable, so the caller
- *   deletes it and creates a fresh preview org.
+ * - No live token returned → {@link PreviewOrgExpiredError} (`missing-token`)
+ *   for a record past the token grace period; there is no cached fallback.
+ *   Within the grace period the token may simply not be minted yet, so the
+ *   record is kept and the error is retryable ({@link PreviewOrgUnverifiedError}).
+ * - A transient source-org Tooling failure (transport, DNS, 5xx) →
+ *   {@link PreviewOrgTemporarilyUnavailableError} (`tooling-unavailable`); the
+ *   record is kept. Other source-org errors (e.g. a rejected source session)
+ *   propagate unchanged.
  */
 const fetchFreshCredentials = async (
   record: PreviewOrgRecord,
@@ -536,7 +616,20 @@ const fetchFreshCredentials = async (
   } catch (error) {
     // jsforce raises NOT_FOUND / 404 when the record (and thus the org) is gone.
     if (isNotFound(error)) {
-      throw new PreviewOrgExpiredError('Preview org no longer exists', { cause: error });
+      throw withFailureClass(new PreviewOrgExpiredError('Preview org no longer exists', { cause: error }), 'not-found');
+    }
+    if (isTransientToolingError(error)) {
+      const code =
+        (error as Error & { errorCode?: unknown; code?: unknown }).errorCode ?? (error as { code?: unknown }).code;
+      logger.info('Preview org credentials temporarily unavailable; keeping record', {
+        username: record.username,
+        failureClass: 'tooling-unavailable',
+        errorCode: safeLogValue(typeof code === 'string' ? code : undefined)
+      });
+      throw new PreviewOrgTemporarilyUnavailableError(PREVIEW_TEMPORARILY_UNAVAILABLE_MESSAGE, {
+        errorCode: 'tooling-unavailable',
+        cause: error
+      });
     }
     throw error;
   }
@@ -547,7 +640,10 @@ const fetchFreshCredentials = async (
   const errorCode = fetched.ErrorCode as string | null | undefined;
 
   if (status === 'EXPIRED') {
-    throw new PreviewOrgExpiredError('Preview org has expired', { errorCode: errorCode ?? undefined });
+    throw withFailureClass(
+      new PreviewOrgExpiredError('Preview org has expired', { errorCode: errorCode ?? undefined }),
+      'expired'
+    );
   }
 
   if (status === 'FAILED') {
@@ -558,9 +654,12 @@ const fetchFreshCredentials = async (
     }
     // A terminal FAILED means the org is unusable — treat it as expired (delete +
     // recreate) rather than handing back a Connection built on a dead org.
-    throw new PreviewOrgExpiredError('Preview org is no longer available', {
-      errorCode: errorCode ?? undefined
-    });
+    throw withFailureClass(
+      new PreviewOrgExpiredError('Preview org is no longer available', {
+        errorCode: errorCode ?? undefined
+      }),
+      'failed'
+    );
   }
 
   if (status === 'CREATED' && accessToken) {
@@ -573,12 +672,29 @@ const fetchFreshCredentials = async (
     };
   }
 
-  // No live token and no cached fallback — the record is unreusable, so treat it
-  // as expired and let the caller delete it and recreate the org.
-  throw new PreviewOrgExpiredError('Preview org did not return a usable token', {
-    errorCode: errorCode ?? undefined
-  });
+  // No usable token. Within the grace period the token may not be minted yet,
+  // so keep the record and let the step retry decide; otherwise it is expired.
+  if (!isPastGrace(record)) {
+    logger.info('Preview org token not available yet; keeping record', {
+      username: record.username,
+      failureClass: 'missing-token-young',
+      errorCode: safeLogValue(errorCode ?? undefined)
+    });
+    throw new PreviewOrgUnverifiedError('Preview org token is not available yet; try again shortly', record.orgId, {
+      errorCode: 'missing-token-young'
+    });
+  }
+  throw withFailureClass(
+    new PreviewOrgExpiredError('Preview org did not return a usable token', {
+      errorCode: errorCode ?? undefined
+    }),
+    'missing-token'
+  );
 };
+
+/** Diagnostic-only failure class carried on an expired error for outcome logging. */
+const withFailureClass = <E extends PreviewOrgExpiredError>(error: E, failureClass: string): E =>
+  Object.assign(error, { failureClass });
 
 /**
  * True only when the error carries a structured 404 / NOT_FOUND code.

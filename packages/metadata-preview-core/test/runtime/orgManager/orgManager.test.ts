@@ -640,14 +640,17 @@ describe('OrgManager', () => {
       );
       const createdRecord = baseRecord({ orgId: '00Dprv999999999AAA' });
       mockedCreateOrg.mockResolvedValue(createOrgResult(createdRecord));
-      if (scenario === 'expired-auth') {
-        jest.spyOn(AuthInfo, 'create').mockResolvedValue({ update: jest.fn() } as any);
-        jest.spyOn(Connection, 'create').mockResolvedValue({
-          refreshAuth: jest
-            .fn()
-            .mockRejectedValue(Object.assign(new Error(`expired ${token}`), { errorCode: 'INVALID_SESSION_ID' }))
-        } as any);
-      }
+      // Mock core for BOTH scenarios: the create path builds a Connection too, and
+      // a real AuthInfo.create reads ~/.sfdx (absent on CI runners).
+      jest.spyOn(AuthInfo, 'create').mockResolvedValue({ update: jest.fn() } as any);
+      jest.spyOn(Connection, 'create').mockResolvedValue({
+        refreshAuth:
+          scenario === 'expired-auth'
+            ? jest
+                .fn()
+                .mockRejectedValue(Object.assign(new Error(`expired ${token}`), { errorCode: 'INVALID_SESSION_ID' }))
+            : jest.fn(async () => undefined)
+      } as any);
 
       const manager = new OrgManager(storage, async () => conn, createUiService(), logger);
       await manager.getOrCreatePreviewOrg();
@@ -822,6 +825,153 @@ describe('OrgManager', () => {
 
     await expect(manager.getExistingPreviewOrg()).rejects.toThrow(/temporarily unavailable/i);
     expect(storage.deleteMock).not.toHaveBeenCalled();
+  });
+
+  it('young-org missing token is retryable and keeps the record (token may not be minted yet)', async () => {
+    const record = baseRecord({ createdAt: new Date(Date.now() - 5_000).toISOString() });
+    const storage = createStorage([record]);
+    const { conn } = createSourceConnection('00Dsrc000000000AAA', async () => ({
+      Status: 'CREATED',
+      AccessToken: null
+    }));
+    const manager = new OrgManager(storage, async () => conn, createUiService(), logger);
+
+    const err = await manager.getOrCreatePreviewOrg().catch(e => e);
+    expect(err).toBeInstanceOf(PreviewOrgTemporarilyUnavailableError);
+    expect(isRetryablePreviewOrgError(err)).toBe(true);
+    expect(err.errorCode).toBe('missing-token-young');
+    expect(storage.deleteMock).not.toHaveBeenCalled();
+    expect(mockedCreateOrg).not.toHaveBeenCalled();
+  });
+
+  it('old-org missing token is expired: deletes and recreates, logged as missing-token', async () => {
+    const record = baseRecord({ createdAt: new Date(Date.now() - 11 * 60_000).toISOString() });
+    const storage = createStorage([record]);
+    const { conn } = createSourceConnection('00Dsrc000000000AAA', async () => ({
+      Status: 'CREATED',
+      AccessToken: null
+    }));
+    const newRecord = baseRecord({ orgId: '00Dprv999999999AAA', recordId: 'a00recNEW' });
+    mockedCreateOrg.mockResolvedValue(createOrgResult(newRecord));
+    jest.spyOn(AuthInfo, 'create').mockResolvedValue({ update: jest.fn() } as any);
+    jest.spyOn(Connection, 'create').mockResolvedValue({ refreshAuth: jest.fn(async () => undefined) } as any);
+    const manager = new OrgManager(storage, async () => conn, createUiService(), logger);
+
+    const handle = await manager.getOrCreatePreviewOrg();
+    expect(handle?.record).toBe(newRecord);
+    expect(storage.deleteMock).toHaveBeenCalledWith(record.orgId);
+    expect(mockedCreateOrg).toHaveBeenCalledTimes(1);
+    const deletion = (logger.info as jest.Mock).mock.calls.find(
+      ([m]) => m === 'Preview org no longer available; deleting stale record'
+    );
+    expect(deletion?.[1]).toEqual(expect.objectContaining({ failureClass: 'missing-token' }));
+  });
+
+  it.each([
+    ['EXPIRED status', async () => ({ Status: 'EXPIRED' }), 'expired'],
+    ['terminal FAILED', async () => ({ Status: 'FAILED', ErrorCode: 'ORG_CREATION_FAILED' }), 'failed'],
+    [
+      '404 NOT_FOUND',
+      async () => {
+        throw Object.assign(new Error('gone'), { errorCode: 'NOT_FOUND' });
+      },
+      'not-found'
+    ]
+  ])('Tooling %s logs a distinct failureClass (%s) on deletion', async (_name, retrieveImpl, expected) => {
+    const record = baseRecord();
+    const storage = createStorage([record]);
+    const { conn } = createSourceConnection('00Dsrc000000000AAA', retrieveImpl as any);
+    mockedCreateOrg.mockResolvedValue(createOrgResult(baseRecord({ orgId: '00Dprv999999999AAA' })));
+    jest.spyOn(AuthInfo, 'create').mockResolvedValue({ update: jest.fn() } as any);
+    jest.spyOn(Connection, 'create').mockResolvedValue({ refreshAuth: jest.fn(async () => undefined) } as any);
+    const manager = new OrgManager(storage, async () => conn, createUiService(), logger);
+
+    await manager.getOrCreatePreviewOrg();
+    const deletion = (logger.info as jest.Mock).mock.calls.find(
+      ([m]) => m === 'Preview org no longer available; deleting stale record'
+    );
+    expect(deletion?.[1]).toEqual(expect.objectContaining({ failureClass: expected }));
+    expect(mockedCreateOrg).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['socket reset', Object.assign(new TypeError('fetch failed'), { cause: { code: 'UND_ERR_SOCKET' } })],
+    ['ECONNRESET', Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' })],
+    ['HTTP 503', Object.assign(new Error('Service Unavailable'), { errorCode: 'ERROR_HTTP_503' })],
+    ['DNS', Object.assign(new Error('The org cannot be found'), { name: 'DomainNotFoundError' })]
+  ])('transient Tooling retrieve failure (%s) keeps the record and is retryable', async (_name, toolingError) => {
+    const record = baseRecord();
+    const storage = createStorage([record]);
+    const { conn } = createSourceConnection('00Dsrc000000000AAA', async () => {
+      throw toolingError;
+    });
+    const manager = new OrgManager(storage, async () => conn, createUiService(), logger);
+
+    const err = await manager.getOrCreatePreviewOrg().catch(e => e);
+    expect(err).toBeInstanceOf(PreviewOrgTemporarilyUnavailableError);
+    expect(isRetryablePreviewOrgError(err)).toBe(true);
+    expect(err.errorCode).toBe('tooling-unavailable');
+    expect(storage.deleteMock).not.toHaveBeenCalled();
+    expect(mockedCreateOrg).not.toHaveBeenCalled();
+  });
+
+  it('source-session rejection on Tooling retrieve stays non-retryable and never deletes or creates', async () => {
+    const record = baseRecord();
+    const storage = createStorage([record]);
+    const authErr = Object.assign(new Error('Session expired or invalid'), { errorCode: 'INVALID_SESSION_ID' });
+    const { conn } = createSourceConnection('00Dsrc000000000AAA', async () => {
+      throw authErr;
+    });
+    const manager = new OrgManager(storage, async () => conn, createUiService(), logger);
+
+    const err = await manager.getOrCreatePreviewOrg().catch(e => e);
+    expect(err).toBe(authErr);
+    expect(isRetryablePreviewOrgError(err)).toBe(false);
+    expect(storage.deleteMock).not.toHaveBeenCalled();
+    expect(mockedCreateOrg).not.toHaveBeenCalled();
+  });
+
+  it('recreateIfUnverified: still-indeterminate org is replaced (one delete, one create)', async () => {
+    const record = baseRecord();
+    const storage = createStorage([record]);
+    const { conn } = createSourceConnection('00Dsrc000000000AAA', async () => ({
+      Status: 'CREATED',
+      AccessToken: 'fresh-token'
+    }));
+    const newRecord = baseRecord({ orgId: '00Dprv999999999AAA', recordId: 'a00recNEW' });
+    mockedCreateOrg.mockResolvedValue(createOrgResult(newRecord));
+    jest.spyOn(AuthInfo, 'create').mockResolvedValue({ update: jest.fn() } as any);
+    jest
+      .spyOn(Connection, 'create')
+      .mockResolvedValueOnce({
+        refreshAuth: jest.fn().mockRejectedValue(Object.assign(new Error('x'), { errorCode: 'ERROR_HTTP_503' }))
+      } as any)
+      .mockResolvedValue({ refreshAuth: jest.fn(async () => undefined) } as any);
+    const manager = new OrgManager(storage, async () => conn, createUiService(), logger);
+
+    const handle = await manager.getOrCreatePreviewOrg(undefined, undefined, { recreateIfUnverified: true });
+    expect(handle?.record).toBe(newRecord);
+    expect(storage.deleteMock).toHaveBeenCalledTimes(1);
+    expect(storage.deleteMock).toHaveBeenCalledWith(record.orgId);
+    expect(mockedCreateOrg).toHaveBeenCalledTimes(1);
+    expect((logger.info as jest.Mock).mock.calls.map(([m]) => m)).toContain(
+      'Preview org still unverified after retry; replacing it'
+    );
+  });
+
+  it('recreateIfUnverified does NOT recreate on a transient Tooling failure (needs the same source org)', async () => {
+    const record = baseRecord();
+    const storage = createStorage([record]);
+    const { conn } = createSourceConnection('00Dsrc000000000AAA', async () => {
+      throw Object.assign(new Error('Service Unavailable'), { errorCode: 'ERROR_HTTP_503' });
+    });
+    const manager = new OrgManager(storage, async () => conn, createUiService(), logger);
+
+    await expect(
+      manager.getOrCreatePreviewOrg(undefined, undefined, { recreateIfUnverified: true })
+    ).rejects.toBeInstanceOf(PreviewOrgTemporarilyUnavailableError);
+    expect(storage.deleteMock).not.toHaveBeenCalled();
+    expect(mockedCreateOrg).not.toHaveBeenCalled();
   });
 
   it('creates a new preview org when none exists', async () => {
