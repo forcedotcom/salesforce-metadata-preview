@@ -458,6 +458,38 @@ describe('PreviewOrchestrator', () => {
       expect(stepEvents[1].properties).toEqual({ step: StepName.DeployMetadata, status: 'success', orgId: 'x' });
     });
 
+    it('stamps attempt on the getOrCreateOrg step so retried runs can be excluded from latency', async () => {
+      const { telemetry, events } = createRecordingTelemetry();
+      const orchestrator = new PreviewOrchestrator(
+        { storage: createStorage() } as unknown as OrgManager,
+        createProjectFiles(),
+        createUiService(),
+        logger,
+        telemetry
+      );
+      const registry = orchestrator.getStepRegistry();
+      registry.clear();
+
+      const orgStep = createStep(StepName.GetOrCreateOrg);
+      orgStep.executeMock.mockImplementation(async context => {
+        context.connection = {} as Connection;
+        context.record = { orgId: 'x' } as PreviewOrgRecord;
+        return { success: true, data: { isReuse: true, attempt: 2 } };
+      });
+      registry.register(orgStep);
+
+      await orchestrator.setupPreviewOrg();
+
+      const stepEvents = events.filter(e => e.name === CoreTelemetryEvent.SetupStep);
+      expect(stepEvents[0].properties).toEqual({
+        step: StepName.GetOrCreateOrg,
+        status: 'success',
+        reused: 'true',
+        attempt: '2',
+        orgId: 'x'
+      });
+    });
+
     it('omits reused when the getOrCreateOrg step reports no isReuse', async () => {
       const { telemetry, events } = createRecordingTelemetry();
       const orchestrator = new PreviewOrchestrator(

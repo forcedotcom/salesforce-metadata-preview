@@ -110,6 +110,7 @@ describe('GetOrCreateOrgStep', () => {
 
     expect(result.success).toBe(true);
     expect(result.data?.isReuse).toBe(true);
+    expect(result.data?.attempt).toBe(1);
   });
 
   it('captures context.sourceOrgId from onSourceOrgResolved even when the org step later fails', async () => {
@@ -268,6 +269,8 @@ describe('GetOrCreateOrgStep', () => {
       expect(harness.records).toEqual([freshRecord]);
       // probe #1 (attempt 1), probe #2 (final attempt), then the new org's connection.
       expect(Connection.create).toHaveBeenCalledTimes(3);
+      // Telemetry marks this as the second attempt (its duration includes the backoff).
+      expect(result.data?.attempt).toBe(2);
     });
 
     it('young-org missing token then token on retry reuses the same org without creating', async () => {

@@ -64,8 +64,9 @@ export class GetOrCreateOrgStep extends BaseSetupStep {
     // telemetry: reusing a warm org is near-instant, creating a fresh one is the
     // slow 1-2 min path, so the split is a key performance signal.
     let isReuse: boolean | undefined;
-    // Attempts are counted on the per-run context (the step instance is shared
-    // across runs). The last allowed attempt may replace an unverified org.
+    // Attempts are counted per run in a WeakMap keyed on the run's context (the
+    // step instance is shared across runs). The last allowed attempt may replace
+    // an unverified org.
     const attempt = (attemptsByContext.get(context) ?? 0) + 1;
     attemptsByContext.set(context, attempt);
     const isFinalAttempt = attempt > (this.config.maxRetries || 0);
@@ -98,7 +99,9 @@ export class GetOrCreateOrgStep extends BaseSetupStep {
 
     log.info('Successfully obtained preview org', { username: handle.record.username });
 
-    return this.createSuccessResult('Preview org ready', { record: handle.record, isReuse });
+    // `attempt` lets telemetry separate a retried run (which includes the ~60s
+    // backoff in its duration) from a first-try reuse or create.
+    return this.createSuccessResult('Preview org ready', { record: handle.record, isReuse, attempt });
   }
 
   /**

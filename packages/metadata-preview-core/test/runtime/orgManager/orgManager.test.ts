@@ -214,7 +214,7 @@ describe('OrgManager', () => {
     expect(storage.deleteMock).not.toHaveBeenCalled();
     expect(mockedCreateOrg).not.toHaveBeenCalled();
     expect(error).toBeInstanceOf(PreviewOrgTemporarilyUnavailableError);
-    expect(error.errorCode).toBe('http-error');
+    expect(error.failureClass).toBe('http-error');
     expect(isRetryablePreviewOrgError(error)).toBe(true);
   });
 
@@ -243,7 +243,7 @@ describe('OrgManager', () => {
     expect(storage.deleteMock).not.toHaveBeenCalled();
     expect(mockedCreateOrg).not.toHaveBeenCalled();
     expect(error).toBeInstanceOf(PreviewOrgTemporarilyUnavailableError);
-    expect(error.errorCode).toBe('transport');
+    expect(error.failureClass).toBe('transport');
     expect(isRetryablePreviewOrgError(error)).toBe(true);
   });
 
@@ -270,7 +270,7 @@ describe('OrgManager', () => {
     expect(storage.deleteMock).not.toHaveBeenCalled();
     expect(mockedCreateOrg).not.toHaveBeenCalled();
     expect(error).toBeInstanceOf(PreviewOrgTemporarilyUnavailableError);
-    expect(error.errorCode).toBe('dns');
+    expect(error.failureClass).toBe('dns');
     expect(isRetryablePreviewOrgError(error)).toBe(true);
   });
 
@@ -297,7 +297,7 @@ describe('OrgManager', () => {
     expect(storage.deleteMock).not.toHaveBeenCalled();
     expect(mockedCreateOrg).not.toHaveBeenCalled();
     expect(error).toBeInstanceOf(PreviewOrgTemporarilyUnavailableError);
-    expect(error.errorCode).toBe('auth-rejected-young');
+    expect(error.failureClass).toBe('auth-rejected-young');
     expect(isRetryablePreviewOrgError(error)).toBe(true);
   });
 
@@ -347,7 +347,7 @@ describe('OrgManager', () => {
     expect(storage.deleteMock).not.toHaveBeenCalled();
     expect(mockedCreateOrg).not.toHaveBeenCalled();
     expect(firstError).toBeInstanceOf(PreviewOrgTemporarilyUnavailableError);
-    expect(firstError.errorCode).toBe('http-error');
+    expect(firstError.failureClass).toBe('http-error');
 
     const recoveredHandle = await manager.getOrCreatePreviewOrg();
     expect(recoveredHandle?.record.orgId).toBe(record.orgId);
@@ -419,7 +419,7 @@ describe('OrgManager', () => {
     const error = await manager.getOrCreatePreviewOrg().catch(err => err);
 
     expect(error).toBeInstanceOf(PreviewOrgTemporarilyUnavailableError);
-    expect(error.errorCode).toBe('transport');
+    expect(error.failureClass).toBe('transport');
     expect(storage.deleteMock).not.toHaveBeenCalled();
     expect(mockedCreateOrg).not.toHaveBeenCalled();
   });
@@ -441,7 +441,7 @@ describe('OrgManager', () => {
     const error = await manager.getOrCreatePreviewOrg().catch(err => err);
 
     expect(error).toBeInstanceOf(PreviewOrgTemporarilyUnavailableError);
-    expect(error.errorCode).toBe('http-error');
+    expect(error.failureClass).toBe('http-error');
     expect(storage.deleteMock).not.toHaveBeenCalled();
     expect(mockedCreateOrg).not.toHaveBeenCalled();
   });
@@ -469,7 +469,7 @@ describe('OrgManager', () => {
       await jest.advanceTimersByTimeAsync(30_000);
       const error = await result;
       expect(error).toBeInstanceOf(PreviewOrgTemporarilyUnavailableError);
-      expect(error.errorCode).toBe('timeout');
+      expect(error.failureClass).toBe('timeout');
       expect(storage.deleteMock).not.toHaveBeenCalled();
       rejectConnection(new Error('late build failure'));
       await Promise.resolve();
@@ -503,43 +503,7 @@ describe('OrgManager', () => {
       await jest.advanceTimersByTimeAsync(30_000);
       const error = await result;
       expect(error).toBeInstanceOf(PreviewOrgTemporarilyUnavailableError);
-      expect(error.errorCode).toBe('timeout');
-      expect(storage.deleteMock).not.toHaveBeenCalled();
-      expect(mockedCreateOrg).not.toHaveBeenCalled();
-
-      rejectRefresh(new Error('late failure'));
-      await Promise.resolve();
-      expect(storage.deleteMock).not.toHaveBeenCalled();
-    } finally {
-      jest.useRealTimers();
-    }
-  });
-
-  it('probe timeout includes Connection.create and ignores its late rejection', async () => {
-    jest.useFakeTimers();
-    try {
-      const record = baseRecord();
-      const storage = createStorage([record]);
-      const { conn } = createSourceConnection('00Dsrc000000000AAA', async () => ({
-        Status: 'CREATED',
-        AccessToken: 'FRESH-token'
-      }));
-      let rejectRefresh!: (error: Error) => void;
-      const refreshAuth = jest.fn(
-        () =>
-          new Promise<void>((_resolve, reject) => {
-            rejectRefresh = reject;
-          })
-      );
-      jest.spyOn(AuthInfo, 'create').mockResolvedValue({ update: jest.fn() } as any);
-      jest.spyOn(Connection, 'create').mockResolvedValue({ refreshAuth } as any);
-      const manager = new OrgManager(storage, async () => conn, createUiService(), logger, undefined, 30_000);
-
-      const result = manager.getOrCreatePreviewOrg().catch(error => error);
-      await jest.advanceTimersByTimeAsync(30_000);
-      const error = await result;
-      expect(error).toBeInstanceOf(PreviewOrgTemporarilyUnavailableError);
-      expect(error.errorCode).toBe('timeout');
+      expect(error.failureClass).toBe('timeout');
       expect(storage.deleteMock).not.toHaveBeenCalled();
       expect(mockedCreateOrg).not.toHaveBeenCalled();
 
@@ -578,7 +542,7 @@ describe('OrgManager', () => {
     expect(storage.deleteMock).not.toHaveBeenCalled();
     expect(mockedCreateOrg).not.toHaveBeenCalled();
     expect(error).toBeInstanceOf(PreviewOrgTemporarilyUnavailableError);
-    expect(error.errorCode).toBe('unknown');
+    expect(error.failureClass).toBe('unknown');
     expect(isRetryablePreviewOrgError(error)).toBe(true);
   });
 
@@ -607,7 +571,9 @@ describe('OrgManager', () => {
     const manager = new OrgManager(storage, async () => conn, createUiService(), logger);
     const error = await manager.getOrCreatePreviewOrg().catch(err => err);
     expect(error).toBeInstanceOf(PreviewOrgTemporarilyUnavailableError);
-    expect(error.errorCode).toBe('http-error');
+    expect(error.failureClass).toBe('http-error');
+    // A code that isn't a clean server code (here it embeds the token) is dropped.
+    expect(error.errorCode).toBeUndefined();
     expect(storage.deleteMock).not.toHaveBeenCalled();
     expect(mockedCreateOrg).not.toHaveBeenCalled();
 
@@ -839,7 +805,7 @@ describe('OrgManager', () => {
     const err = await manager.getOrCreatePreviewOrg().catch(e => e);
     expect(err).toBeInstanceOf(PreviewOrgTemporarilyUnavailableError);
     expect(isRetryablePreviewOrgError(err)).toBe(true);
-    expect(err.errorCode).toBe('missing-token-young');
+    expect(err.failureClass).toBe('missing-token-young');
     expect(storage.deleteMock).not.toHaveBeenCalled();
     expect(mockedCreateOrg).not.toHaveBeenCalled();
   });
@@ -898,7 +864,13 @@ describe('OrgManager', () => {
     ['socket reset', Object.assign(new TypeError('fetch failed'), { cause: { code: 'UND_ERR_SOCKET' } })],
     ['ECONNRESET', Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' })],
     ['HTTP 503', Object.assign(new Error('Service Unavailable'), { errorCode: 'ERROR_HTTP_503' })],
-    ['DNS', Object.assign(new Error('The org cannot be found'), { name: 'DomainNotFoundError' })]
+    ['DNS', Object.assign(new Error('The org cannot be found'), { name: 'DomainNotFoundError' })],
+    // A 5xx with a structured Salesforce body keeps the server's own code.
+    [
+      'HTTP 500 UNKNOWN_EXCEPTION',
+      Object.assign(new Error('An unexpected error occurred'), { errorCode: 'UNKNOWN_EXCEPTION' })
+    ],
+    ['HTTP 503 SERVER_UNAVAILABLE', Object.assign(new Error('Server unavailable'), { errorCode: 'SERVER_UNAVAILABLE' })]
   ])('transient Tooling retrieve failure (%s) keeps the record and is retryable', async (_name, toolingError) => {
     const record = baseRecord();
     const storage = createStorage([record]);
@@ -910,7 +882,7 @@ describe('OrgManager', () => {
     const err = await manager.getOrCreatePreviewOrg().catch(e => e);
     expect(err).toBeInstanceOf(PreviewOrgTemporarilyUnavailableError);
     expect(isRetryablePreviewOrgError(err)).toBe(true);
-    expect(err.errorCode).toBe('tooling-unavailable');
+    expect(err.failureClass).toBe('tooling-unavailable');
     expect(storage.deleteMock).not.toHaveBeenCalled();
     expect(mockedCreateOrg).not.toHaveBeenCalled();
   });
@@ -1028,6 +1000,45 @@ describe('OrgManager', () => {
     expect(Connection.create).toHaveBeenCalledTimes(1);
     expect(mockedCreateOrg).not.toHaveBeenCalled();
     expect(storage.deleteMock).not.toHaveBeenCalled();
+  });
+
+  it('errorCode carries only server codes; the local class is on failureClass', async () => {
+    // Probe failure: the server's code passes through, the class is separate.
+    const record = baseRecord({ createdAt: new Date(Date.now() - 60_000).toISOString() });
+    const storage = createStorage([record]);
+    const { conn } = createSourceConnection('00Dsrc000000000AAA', async () => ({
+      Status: 'CREATED',
+      AccessToken: 'FRESH-token'
+    }));
+    jest.spyOn(AuthInfo, 'create').mockResolvedValue({ update: jest.fn() } as any);
+    jest.spyOn(Connection, 'create').mockResolvedValue({
+      refreshAuth: jest.fn().mockRejectedValue(Object.assign(new Error('x'), { errorCode: 'ERROR_HTTP_503' }))
+    } as any);
+    const probeErr = await new OrgManager(storage, async () => conn, createUiService(), logger)
+      .getOrCreatePreviewOrg()
+      .catch(e => e);
+    expect(probeErr.failureClass).toBe('http-error');
+    expect(probeErr.errorCode).toBe('ERROR_HTTP_503');
+
+    // Transport failures have no server code, so errorCode stays unset.
+    const { conn: conn2 } = createSourceConnection('00Dsrc000000000AAA', async () => {
+      throw Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' });
+    });
+    const toolingErr = await new OrgManager(createStorage([baseRecord()]), async () => conn2, createUiService(), logger)
+      .getOrCreatePreviewOrg()
+      .catch(e => e);
+    // ECONNRESET is a local transport code, not a server one.
+    expect(toolingErr.failureClass).toBe('tooling-unavailable');
+    expect(toolingErr.errorCode).toBeUndefined();
+
+    const { conn: conn3 } = createSourceConnection('00Dsrc000000000AAA', async () => {
+      throw Object.assign(new TypeError('fetch failed'), { cause: { code: 'UND_ERR_SOCKET' } });
+    });
+    const socketErr = await new OrgManager(createStorage([baseRecord()]), async () => conn3, createUiService(), logger)
+      .getOrCreatePreviewOrg()
+      .catch(e => e);
+    expect(socketErr.failureClass).toBe('tooling-unavailable');
+    expect(socketErr.errorCode).toBeUndefined();
   });
 
   it('new outcome logs never contain the token', async () => {

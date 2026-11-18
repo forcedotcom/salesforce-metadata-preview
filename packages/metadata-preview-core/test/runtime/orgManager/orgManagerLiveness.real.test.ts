@@ -7,7 +7,11 @@ import { Connection } from '@salesforce/core';
 import { IPreviewStorage, PreviewOrgRecord } from '../../../src/sdk/previewStorage';
 import { IUIService } from '../../../src/sdk/uiService';
 import { ILogger } from '../../../src/sdk/logger';
-import { OrgManager } from '../../../src/runtime/orgManager/orgManager';
+import {
+  OrgManager,
+  PreviewOrgToolingUnavailableError,
+  PreviewOrgUnverifiedError
+} from '../../../src/runtime/orgManager/orgManager';
 import { createOrg } from '../../../src/runtime/orgManager/createOrg';
 import { PreviewOrgTemporarilyUnavailableError } from '../../../src/sdk/previewOrgErrors';
 import { createStubLogger } from '../../helpers/loggerTestUtils';
@@ -184,9 +188,92 @@ describe('OrgManager liveness classification with real @salesforce/core/jsforce'
     };
     const result = await run(makeRecord(new Date(Date.now() - 5_000).toISOString()));
     expect(result.error).toBeInstanceOf(PreviewOrgTemporarilyUnavailableError);
-    expect((result.error as PreviewOrgTemporarilyUnavailableError).errorCode).toBe('auth-rejected-young');
+    expect((result.error as PreviewOrgUnverifiedError).failureClass).toBe('auth-rejected-young');
     expect(result.storage.records).toHaveLength(1);
     expect(mockedCreateOrg).not.toHaveBeenCalled();
+  });
+
+  it('keeps the record when real jsforce parses an HTTP 503 with a structured Salesforce body', async () => {
+    // A realistic Salesforce error body: jsforce keeps the server's own code
+    // (it synthesizes ERROR_HTTP_503 only for unparseable bodies).
+    handler = (_req, res) => {
+      res.writeHead(503, { 'content-type': 'application/json' });
+      res.end(JSON.stringify([{ message: 'Server is unavailable', errorCode: 'SERVER_UNAVAILABLE' }]));
+    };
+    const result = await run(makeRecord());
+    expect(result.error).toBeInstanceOf(PreviewOrgUnverifiedError);
+    expect((result.error as PreviewOrgUnverifiedError).failureClass).toBe('http-error');
+    expect((result.error as PreviewOrgUnverifiedError).errorCode).toBe('SERVER_UNAVAILABLE');
+    expect(result.storage.records).toHaveLength(1);
+    expect(mockedCreateOrg).not.toHaveBeenCalled();
+  });
+
+  it('keeps the record when real jsforce gets an HTTP 503 HTML page (synthesized ERROR_HTTP_503)', async () => {
+    handler = (_req, res) => {
+      res.writeHead(503, { 'content-type': 'text/html' });
+      res.end('<html><body>Service Unavailable</body></html>');
+    };
+    const result = await run(makeRecord());
+    expect(result.error).toBeInstanceOf(PreviewOrgUnverifiedError);
+    expect((result.error as PreviewOrgUnverifiedError).errorCode).toBe('ERROR_HTTP_503');
+    expect(result.storage.records).toHaveLength(1);
+    expect(mockedCreateOrg).not.toHaveBeenCalled();
+  });
+
+  describe('source-org Tooling read through real jsforce', () => {
+    // Real jsforce Connection for the source org, pointed at the loopback server,
+    // so the Tooling retrieve's HTTP error parsing is the library's own.
+    const runTooling = async (status: number, contentType: string, body: string) => {
+      const { Connection: JsforceConnection } = require('@jsforce/jsforce-node') as {
+        Connection: new (opts: Record<string, unknown>) => { tooling: unknown };
+      };
+      const realSource = new JsforceConnection({ instanceUrl: origin, accessToken: 'SOURCE-token', version: '60.0' });
+      const source = {
+        getAuthInfoFields: () => ({ orgId: '00Dsrc000000000AAA' }),
+        tooling: realSource.tooling
+      } as unknown as Connection;
+      handler = (_req, res) => {
+        res.writeHead(status, { 'content-type': contentType });
+        res.end(body);
+      };
+      const storage = makeStorage(makeRecord());
+      const manager = new OrgManager(storage, async () => source, uiService(), logger, undefined, 5_000);
+      const error = await manager.getOrCreatePreviewOrg().catch(e => e);
+      return { storage, error };
+    };
+
+    it.each([
+      ['structured UNKNOWN_EXCEPTION', 500, 'UNKNOWN_EXCEPTION'],
+      ['structured SERVER_UNAVAILABLE', 503, 'SERVER_UNAVAILABLE']
+    ])('a %s 5xx keeps the record and is retryable', async (_name, status, code) => {
+      const { storage, error } = await runTooling(
+        status,
+        'application/json',
+        JSON.stringify([{ message: 'Server error', errorCode: code }])
+      );
+      expect(error).toBeInstanceOf(PreviewOrgToolingUnavailableError);
+      expect(error.errorCode).toBe(code);
+      expect(storage.records).toHaveLength(1);
+      expect(mockedCreateOrg).not.toHaveBeenCalled();
+    });
+
+    it('an HTML 503 keeps the record (jsforce synthesizes ERROR_HTTP_503)', async () => {
+      const { storage, error } = await runTooling(503, 'text/html', '<html>Service Unavailable</html>');
+      expect(error).toBeInstanceOf(PreviewOrgToolingUnavailableError);
+      expect(error.errorCode).toBe('ERROR_HTTP_503');
+      expect(storage.records).toHaveLength(1);
+    });
+
+    it('a rejected source session (401 INVALID_SESSION_ID) is not treated as transient', async () => {
+      const { storage, error } = await runTooling(
+        401,
+        'application/json',
+        JSON.stringify([{ message: 'Session expired', errorCode: 'INVALID_SESSION_ID' }])
+      );
+      expect(error).not.toBeInstanceOf(PreviewOrgTemporarilyUnavailableError);
+      expect(storage.records).toHaveLength(1);
+      expect(mockedCreateOrg).not.toHaveBeenCalled();
+    });
   });
 
   it('keeps the record when real jsforce parses an HTTP 503', async () => {
@@ -196,7 +283,7 @@ describe('OrgManager liveness classification with real @salesforce/core/jsforce'
     };
     const result = await run(makeRecord());
     expect(result.error).toBeInstanceOf(PreviewOrgTemporarilyUnavailableError);
-    expect((result.error as PreviewOrgTemporarilyUnavailableError).errorCode).toBe('http-error');
+    expect((result.error as PreviewOrgUnverifiedError).failureClass).toBe('http-error');
     expect(result.storage.records).toHaveLength(1);
     expect(mockedCreateOrg).not.toHaveBeenCalled();
   });
@@ -207,7 +294,7 @@ describe('OrgManager liveness classification with real @salesforce/core/jsforce'
     };
     const result = await run(makeRecord());
     expect(result.error).toBeInstanceOf(PreviewOrgTemporarilyUnavailableError);
-    expect((result.error as PreviewOrgTemporarilyUnavailableError).errorCode).toBe('transport');
+    expect((result.error as PreviewOrgUnverifiedError).failureClass).toBe('transport');
     expect(result.storage.records).toHaveLength(1);
     expect(mockedCreateOrg).not.toHaveBeenCalled();
   });
@@ -247,7 +334,7 @@ describe('OrgManager liveness classification with real @salesforce/core/jsforce'
     try {
       const result = await run(makeRecord(), 100);
       expect(result.error).toBeInstanceOf(PreviewOrgTemporarilyUnavailableError);
-      expect((result.error as PreviewOrgTemporarilyUnavailableError).errorCode).toBe('timeout');
+      expect((result.error as PreviewOrgUnverifiedError).failureClass).toBe('timeout');
       expect(result.storage.records).toHaveLength(1);
       expect(mockedCreateOrg).not.toHaveBeenCalled();
 
