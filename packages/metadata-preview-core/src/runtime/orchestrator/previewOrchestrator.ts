@@ -233,6 +233,16 @@ export class PreviewOrchestrator {
       if (step.name === StepName.GetOrCreateOrg && typeof result.data?.isReuse === 'boolean') {
         stepProperties.reused = String(result.data.isReuse);
       }
+      // Attempt number of the org step's successful try. Its duration includes
+      // the retry backoff, so `attempt` > 1 marks runs to exclude from reuse/create
+      // latency. A small integer string only.
+      if (
+        step.name === StepName.GetOrCreateOrg &&
+        typeof result.data?.attempt === 'number' &&
+        Number.isInteger(result.data.attempt)
+      ) {
+        stepProperties.attempt = String(result.data.attempt);
+      }
 
       // Emit best-effort: a host-supplied `ITelemetry` MUST NOT throw (documented
       // contract), but wrap the emissions so even a misbehaving third-party host
