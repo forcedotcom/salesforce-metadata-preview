@@ -1,0 +1,306 @@
+# =============================================================================
+# Release Package - Main Release Pipeline
+# =============================================================================
+# Full release pipeline triggered by merged release/hotfix PRs or manually.
+# Phases: validate -> build+test -> tag+release -> marketplace publish ->
+#         npm publish
+# Each registry publish runs only when its repo variable is 'true':
+#   VSCE_PUBLISHING_ENABLED, OVSX_PUBLISHING_ENABLED, NPM_PUBLISHING_ENABLED
+# =============================================================================
+
+name: Release Package
+
+on:
+  pull_request:
+    types: [closed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      package:
+        description: 'Package to release'
+        required: true
+        type: choice
+        options:
+          - preview-core
+          - vscode-ext
+      dry-run:
+        description: 'Dry run (skip publishing)'
+        required: false
+        default: false
+        type: boolean
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Detect package and version from branch name or inputs
+  # ---------------------------------------------------------------------------
+  detect:
+    name: Detect Release
+    runs-on: ubuntu-latest
+    if: >
+      (github.event_name == 'workflow_dispatch') ||
+      (github.event.pull_request.merged == true &&
+       (startsWith(github.event.pull_request.head.ref, 'release/') ||
+        startsWith(github.event.pull_request.head.ref, 'hotfix/')))
+    outputs:
+      package: ${{ steps.extract.outputs.package }}
+      version: ${{ steps.extract.outputs.version }}
+      dir: ${{ steps.extract.outputs.dir }}
+
+    steps:
+      - name: Extract package and version
+        id: extract
+        env:
+          # Pass github/inputs context through env vars to avoid shell injection
+          # via ${{...}} interpolation in run: steps. The PR head ref is
+          # attacker-controllable, so it must never be inlined into the script.
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_PACKAGE: ${{ inputs.package }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            echo "package=$INPUT_PACKAGE" >> "$GITHUB_OUTPUT"
+            # Version will be read from package.json in the validate step
+          else
+            BRANCH="$HEAD_REF"
+            # Extract from release/preview-core@1.2.3 or hotfix/preview-core@1.2.3
+            PACKAGE=$(echo "$BRANCH" | sed 's|^release/||;s|^hotfix/||' | cut -d'@' -f1)
+            VERSION=$(echo "$BRANCH" | cut -d'@' -f2)
+            echo "package=$PACKAGE" >> "$GITHUB_OUTPUT"
+            echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          fi
+
+          # Map package alias to actual directory name
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            PKG="$INPUT_PACKAGE"
+          else
+            PKG="$PACKAGE"
+          fi
+          case "$PKG" in
+            preview-core) echo "dir=metadata-preview-core" >> $GITHUB_OUTPUT ;;
+            vscode-ext) echo "dir=salesforcedx-vscode-metadata-preview" >> $GITHUB_OUTPUT ;;
+            *) echo "::error::Unknown package: $PKG"; exit 1 ;;
+          esac
+
+  # ---------------------------------------------------------------------------
+  # Phase 1: Validate
+  # ---------------------------------------------------------------------------
+  validate:
+    name: Validate Release
+    needs: [detect]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.read-version.outputs.version }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: '.nvmrc'
+
+      - name: Read package version
+        id: read-version
+        run: |
+          PACKAGE="${{ needs.detect.outputs.package }}"
+          DIR="${{ needs.detect.outputs.dir }}"
+          VERSION=$(node -p "require('./packages/$DIR/package.json').version")
+          echo "version=$VERSION" >> $GITHUB_OUTPUT
+
+          # If version was provided from branch name, verify it matches
+          if [ -n "${{ needs.detect.outputs.version }}" ]; then
+            if [ "$VERSION" != "${{ needs.detect.outputs.version }}" ]; then
+              echo "::error::Version mismatch: package.json has $VERSION but branch indicates ${{ needs.detect.outputs.version }}"
+              exit 1
+            fi
+          fi
+
+      - name: Verify CHANGELOG updated
+        run: |
+          DIR="${{ needs.detect.outputs.dir }}"
+          if [ ! -f "packages/$DIR/CHANGELOG.md" ]; then
+            echo "::warning::CHANGELOG.md not found for $DIR"
+          fi
+
+  # ---------------------------------------------------------------------------
+  # Phase 2: Build and Test
+  # ---------------------------------------------------------------------------
+  build:
+    name: Build
+    needs: [detect, validate]
+    uses: ./.github/workflows/build.yml
+    secrets: inherit
+    with:
+      label: vsix-${{ github.sha }}
+
+  unit-tests:
+    name: Unit Tests
+    needs: [detect, validate]
+    uses: ./.github/workflows/unitTests.yml
+    secrets: inherit
+
+  # ---------------------------------------------------------------------------
+  # Phase 3: Tag and Release
+  # ---------------------------------------------------------------------------
+  tag-and-release:
+    name: Tag and Release
+    needs: [detect, validate, build, unit-tests]
+    if: >
+      always() &&
+      inputs.dry-run != true &&
+      needs.build.result == 'success' &&
+      needs.unit-tests.result == 'success'
+    uses: ./.github/workflows/tagAndRelease.yml
+    secrets: inherit
+    with:
+      package: ${{ needs.detect.outputs.package }}
+      version: ${{ needs.validate.outputs.version || needs.detect.outputs.version }}
+      vsix-artifact-name: vsix-${{ github.sha }}
+
+  # ---------------------------------------------------------------------------
+  # Phase 4: Marketplace Publish (vscode-ext only, gated with env variable)
+  # ---------------------------------------------------------------------------
+  publish-vscode-marketplace:
+    name: Publish to VS Code Marketplace
+    needs: [detect, validate, build, unit-tests, tag-and-release]
+    if: >
+      always() &&
+      inputs.dry-run != true &&
+      needs.build.result == 'success' &&
+      needs.unit-tests.result == 'success' &&
+      needs.tag-and-release.result == 'success' &&
+      vars.VSCE_PUBLISHING_ENABLED == 'true' &&
+      needs.detect.outputs.package == 'vscode-ext'
+    uses: ./.github/workflows/publishVSCodeWithoutCTC.yml
+    secrets: inherit
+    with:
+      vsix-artifact-name: vsix-${{ github.sha }}
+      pre-release: false
+
+  publish-openvsx:
+    name: Publish to OpenVSX
+    needs: [detect, validate, build, unit-tests, tag-and-release]
+    if: >
+      always() &&
+      inputs.dry-run != true &&
+      needs.build.result == 'success' &&
+      needs.unit-tests.result == 'success' &&
+      needs.tag-and-release.result == 'success' &&
+      vars.OVSX_PUBLISHING_ENABLED == 'true' &&
+      needs.detect.outputs.package == 'vscode-ext'
+    uses: ./.github/workflows/publishOpenVSXWithoutCTC.yml
+    secrets: inherit
+    with:
+      vsix-artifact-name: vsix-${{ github.sha }}
+      pre-release: false
+
+  # ---------------------------------------------------------------------------
+  # Phase 5: npm Publish (gated with env variable)
+  # ---------------------------------------------------------------------------
+  npm-publish:
+    name: Publish to npm
+    needs: [detect, validate, tag-and-release]
+    if: >
+      always() &&
+      needs.tag-and-release.result == 'success' &&
+      vars.NPM_PUBLISHING_ENABLED == 'true' &&
+      needs.detect.outputs.package != 'vscode-ext'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout preview at tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.detect.outputs.package }}@${{ needs.validate.outputs.version || needs.detect.outputs.version }}
+          path: salesforce-metadata-preview
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: 'salesforce-metadata-preview/.nvmrc'
+          registry-url: 'https://registry.npmjs.org'
+
+      - name: Check if already published
+        id: check-published
+        working-directory: salesforce-metadata-preview/packages/${{ needs.detect.outputs.dir }}
+        run: |
+          VERSION="${{ needs.validate.outputs.version || needs.detect.outputs.version }}"
+          RESPONSE=$(npm view .@$VERSION version --json --silent 2>/dev/null || echo "not-published")
+          if [ "$RESPONSE" = "\"$VERSION\"" ]; then
+            echo "published=true" >> $GITHUB_OUTPUT
+            echo "::warning::Version $VERSION is already published to npm, skipping publish"
+          else
+            echo "published=false" >> $GITHUB_OUTPUT
+          fi
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+
+      - name: Install dependencies
+        if: steps.check-published.outputs.published == 'false'
+        working-directory: salesforce-metadata-preview
+        run: npm ci
+
+      - name: Build target package
+        if: steps.check-published.outputs.published == 'false'
+        working-directory: salesforce-metadata-preview
+        run: |
+          PACKAGE="${{ needs.detect.outputs.package }}"
+          case "$PACKAGE" in
+            preview-core)
+              npm run compile
+              ;;
+          esac
+
+      # Supply chain vulnerability check (aligned with salesforcecli/github-workflows)
+      # Scans for known compromised package versions and malicious code patterns
+      - name: Vulnerability check
+        if: steps.check-published.outputs.published == 'false'
+        working-directory: salesforce-metadata-preview/packages/${{ needs.detect.outputs.dir }}
+        run: |
+          vulns=(
+            # https://www.sonatype.com/blog/npm-chalk-and-debug-packages-hit-in-software-supply-chain-attack
+            "chalk@5.6.1"
+            "debug@4.4.2"
+            "strip-ansi@7.1.1"
+            "ansi-regex@6.2.1"
+            "ansi-styles@6.2.2"
+            "supports-color@10.2.1"
+            "color@5.0.1"
+            "color-convert@3.1.1"
+            "color-name@2.0.1"
+            "color-string@2.1.1"
+            # https://socket.dev/blog/tinycolor-supply-chain-attack-affects-40-packages
+            "@ctrl/tinycolor@4.1.1"
+            "@ctrl/tinycolor@4.1.2"
+          )
+
+          for vuln in "${vulns[@]}"; do
+            if [[ -n $(npm ls --depth=99 --parseable "$vuln" 2>/dev/null) ]]; then
+              echo "::error::VULNERABILITY FOUND: $vuln"
+              exit 1
+            else
+              echo "Known vulnerability not found: $vuln"
+            fi
+          done
+
+          # Check for known exploit strings in JS files
+          # https://github.com/chalk/chalk/issues/656#issuecomment-3266880534
+          exploit_strings=("_0x112fa8")
+          for str in "${exploit_strings[@]}"; do
+            if grep -r "$str" --include='*.js' . 2>/dev/null; then
+              echo "::error::VULNERABILITY FOUND: exploit string '$str' found in js files"
+              exit 1
+            else
+              echo "Exploit string '$str' not found in js files"
+            fi
+          done
+
+      - name: Publish to npm
+        if: steps.check-published.outputs.published == 'false'
+        working-directory: salesforce-metadata-preview/packages/${{ needs.detect.outputs.dir }}
+        run: npm publish
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
