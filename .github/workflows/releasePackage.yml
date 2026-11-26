@@ -131,7 +131,6 @@ jobs:
     name: Build
     needs: [detect, validate]
     uses: ./.github/workflows/build.yml
-    secrets: inherit
     with:
       label: vsix-${{ github.sha }}
 
@@ -139,7 +138,6 @@ jobs:
     name: Unit Tests
     needs: [detect, validate]
     uses: ./.github/workflows/unitTests.yml
-    secrets: inherit
 
   # ---------------------------------------------------------------------------
   # Phase 3: Tag and Release
@@ -153,7 +151,8 @@ jobs:
       needs.build.result == 'success' &&
       needs.unit-tests.result == 'success'
     uses: ./.github/workflows/tagAndRelease.yml
-    secrets: inherit
+    secrets:
+      IDEE_GH_TOKEN: ${{ secrets.IDEE_GH_TOKEN }}
     with:
       package: ${{ needs.detect.outputs.package }}
       version: ${{ needs.validate.outputs.version || needs.detect.outputs.version }}
@@ -174,7 +173,8 @@ jobs:
       vars.VSCE_PUBLISHING_ENABLED == 'true' &&
       needs.detect.outputs.package == 'vscode-ext'
     uses: ./.github/workflows/publishVSCodeWithoutCTC.yml
-    secrets: inherit
+    secrets:
+      VSCE_PERSONAL_ACCESS_TOKEN: ${{ secrets.VSCE_PERSONAL_ACCESS_TOKEN }}
     with:
       vsix-artifact-name: vsix-${{ github.sha }}
       pre-release: false
@@ -191,7 +191,8 @@ jobs:
       vars.OVSX_PUBLISHING_ENABLED == 'true' &&
       needs.detect.outputs.package == 'vscode-ext'
     uses: ./.github/workflows/publishOpenVSXWithoutCTC.yml
-    secrets: inherit
+    secrets:
+      IDEE_OVSX_PAT: ${{ secrets.IDEE_OVSX_PAT }}
     with:
       vsix-artifact-name: vsix-${{ github.sha }}
       pre-release: false

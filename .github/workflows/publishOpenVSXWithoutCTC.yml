@@ -20,6 +20,10 @@ on:
         required: false
         default: false
         type: boolean
+    secrets:
+      IDEE_OVSX_PAT:
+        description: 'Open VSX personal access token'
+        required: false
   workflow_dispatch:
     inputs:
       vsix-artifact-name:

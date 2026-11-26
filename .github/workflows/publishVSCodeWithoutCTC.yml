@@ -20,6 +20,10 @@ on:
         required: false
         default: false
         type: boolean
+    secrets:
+      VSCE_PERSONAL_ACCESS_TOKEN:
+        description: 'VS Code Marketplace personal access token'
+        required: false
   workflow_dispatch:
     inputs:
       vsix-artifact-name:

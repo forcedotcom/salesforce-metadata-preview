@@ -81,7 +81,7 @@ jobs:
           echo "version=$NEW_VERSION" >> $GITHUB_OUTPUT
 
       - name: Generate changelog
-        uses: TriPSs/conventional-changelog-action@v4.1.1
+        uses: TriPSs/conventional-changelog-action@05fc06b05ff372d7a3890bfe625d42a0d97844de # v4.1.1
         with:
           git-user-name: svc-idee-bot
           git-user-email: svc_idee_bot@salesforce.com

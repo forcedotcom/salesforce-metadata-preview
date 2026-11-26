@@ -33,6 +33,10 @@ on:
         required: false
         default: ''
         type: string
+    secrets:
+      IDEE_GH_TOKEN:
+        description: 'Token used to push the tag and create the GitHub Release'
+        required: true
 
 jobs:
   git-tag:
