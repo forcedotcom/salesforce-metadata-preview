@@ -124,6 +124,18 @@ jobs:
             echo "::warning::CHANGELOG.md not found for $DIR"
           fi
 
+      # Without this, 'npm publish' skips a private package with exit 0, so the
+      # release would be tagged and reported as successful without publishing.
+      - name: Verify package can be published to npm
+        if: vars.NPM_PUBLISHING_ENABLED == 'true' && needs.detect.outputs.package != 'vscode-ext'
+        env:
+          DIR: ${{ needs.detect.outputs.dir }}
+        run: |
+          if [ "$(node -p "require('./packages/$DIR/package.json').private === true")" = "true" ]; then
+            echo "::error::npm publishing is enabled but packages/$DIR is marked private"
+            exit 1
+          fi
+
   # ---------------------------------------------------------------------------
   # Phase 2: Build and Test
   # ---------------------------------------------------------------------------

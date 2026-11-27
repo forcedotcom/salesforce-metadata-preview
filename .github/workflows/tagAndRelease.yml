@@ -89,12 +89,36 @@ jobs:
           esac
 
       - name: Prepare release notes
+        env:
+          PACKAGE: ${{ inputs.package }}
+          VERSION: ${{ inputs.version }}
+          CHANGELOG_FILE: packages/${{ steps.pkg.outputs.dir }}/CHANGELOG.md
         run: |
-          CHANGELOG_FILE="packages/${{ steps.pkg.outputs.dir }}/CHANGELOG.md"
+          # Use only this version's CHANGELOG section so a release does not repeat earlier ones.
+          # Version headings look like "# 1.5.0" (hand-edited) or "# [1.5.0](url) (date)" (generated).
           if [ -f "$CHANGELOG_FILE" ]; then
-            cp "$CHANGELOG_FILE" RELEASE_NOTES.md
-          else
-            echo "Release ${{ inputs.package }}@${{ inputs.version }}" > RELEASE_NOTES.md
+            awk -v v="$VERSION" '
+              function version_heading(line,   s) {
+                if (line !~ /^##? /) return ""
+                s = line
+                sub(/^##? +\[?/, "", s)
+                if (s ~ /^[0-9]+\.[0-9]+\.[0-9]+/) return s
+                return ""
+              }
+              {
+                h = version_heading($0)
+                if (h != "") {
+                  if (on) exit
+                  c = substr(h, length(v) + 1, 1)
+                  if (index(h, v) == 1 && (c == "" || c == "]" || c == " " || c == "(")) on = 1
+                }
+                if (on) print
+              }
+            ' "$CHANGELOG_FILE" > RELEASE_NOTES.md
+          fi
+          if [ ! -s RELEASE_NOTES.md ]; then
+            echo "::warning::No CHANGELOG section found for $VERSION in $CHANGELOG_FILE"
+            echo "Release $PACKAGE@$VERSION" > RELEASE_NOTES.md
           fi
 
       - name: Download VSIX artifact
