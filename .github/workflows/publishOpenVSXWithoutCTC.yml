@@ -1,0 +1,97 @@
+# =============================================================================
+# Publish to Open VSX Registry (without CTC)
+# =============================================================================
+# Publishes a VSIX to the Open VSX Registry without CTC integration.
+# Use this when SF_CHANGE_CASE_SFDX_AUTH_URL is not available.
+# Can be called inline from releasePackage.yml or triggered manually.
+# =============================================================================
+
+name: Publish to Open VSX Registry (without CTC)
+
+on:
+  workflow_call:
+    inputs:
+      vsix-artifact-name:
+        description: 'Name of the uploaded VSIX artifact to download'
+        required: true
+        type: string
+      pre-release:
+        description: 'Publish as pre-release'
+        required: false
+        default: false
+        type: boolean
+    secrets:
+      IDEE_OVSX_PAT:
+        description: 'Open VSX personal access token'
+        required: false
+  workflow_dispatch:
+    inputs:
+      vsix-artifact-name:
+        description: 'Name of the VSIX artifact from a workflow run'
+        required: true
+        type: string
+      pre-release:
+        description: 'Publish as pre-release'
+        required: false
+        default: false
+        type: boolean
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Check if Open VSX publishing is enabled
+  # ---------------------------------------------------------------------------
+  check-secret:
+    name: Check Publishing Availability
+    runs-on: ubuntu-latest
+    outputs:
+      has-secret: ${{ steps.check.outputs.has-secret }}
+
+    steps:
+      - name: Check for OVSX token
+        id: check
+        run: |
+          if [ -n "${{ secrets.IDEE_OVSX_PAT }}" ]; then
+            echo "has-secret=true" >> $GITHUB_OUTPUT
+          else
+            echo "has-secret=false" >> $GITHUB_OUTPUT
+            echo "::warning::IDEE_OVSX_PAT not set. Open VSX publishing is disabled."
+          fi
+
+  # ---------------------------------------------------------------------------
+  # Publish
+  # ---------------------------------------------------------------------------
+  publish:
+    name: Publish Extension
+    needs: [check-secret]
+    if: needs.check-secret.outputs.has-secret == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install ovsx CLI
+        # Pinned because the registry token is passed to this tool; bump deliberately
+        run: npm install -g ovsx@1.3.0
+
+      - name: Download VSIX artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.vsix-artifact-name }}
+          path: ./artifacts
+
+      - name: Publish to Open VSX Registry
+        run: |
+          PRERELEASE_FLAG=""
+          if [ "${{ inputs.pre-release }}" = "true" ]; then
+            PRERELEASE_FLAG="--pre-release"
+          fi
+          for vsix_file in ./artifacts/*.vsix; do
+            ovsx publish "$vsix_file" --skip-duplicate -p "${{ secrets.IDEE_OVSX_PAT }}" $PRERELEASE_FLAG
+          done

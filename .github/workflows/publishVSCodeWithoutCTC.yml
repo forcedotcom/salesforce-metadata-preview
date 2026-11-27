@@ -1,0 +1,93 @@
+# =============================================================================
+# Publish to VS Code Marketplace (without CTC)
+# =============================================================================
+# Publishes a VSIX to the VS Code Marketplace without CTC integration.
+# Use this when SF_CHANGE_CASE_SFDX_AUTH_URL is not available.
+# Can be called inline from releasePackage.yml or triggered manually.
+# =============================================================================
+
+name: Publish to VS Code Marketplace (without CTC)
+
+on:
+  workflow_call:
+    inputs:
+      vsix-artifact-name:
+        description: 'Name of the uploaded VSIX artifact to download'
+        required: true
+        type: string
+      pre-release:
+        description: 'Publish as pre-release'
+        required: false
+        default: false
+        type: boolean
+    secrets:
+      VSCE_PERSONAL_ACCESS_TOKEN:
+        description: 'VS Code Marketplace personal access token'
+        required: false
+  workflow_dispatch:
+    inputs:
+      vsix-artifact-name:
+        description: 'Name of the VSIX artifact from a workflow run'
+        required: true
+        type: string
+      pre-release:
+        description: 'Publish as pre-release'
+        required: false
+        default: false
+        type: boolean
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Check if marketplace publishing is enabled
+  # ---------------------------------------------------------------------------
+  check-secret:
+    name: Check Publishing Availability
+    runs-on: ubuntu-latest
+    outputs:
+      has-secret: ${{ steps.check.outputs.has-secret }}
+
+    steps:
+      - name: Check for VSCE token
+        id: check
+        run: |
+          if [ -n "${{ secrets.VSCE_PERSONAL_ACCESS_TOKEN }}" ]; then
+            echo "has-secret=true" >> $GITHUB_OUTPUT
+          else
+            echo "has-secret=false" >> $GITHUB_OUTPUT
+            echo "::warning::VSCE_PERSONAL_ACCESS_TOKEN not set. Marketplace publishing is disabled."
+          fi
+
+  # ---------------------------------------------------------------------------
+  # Publish
+  # ---------------------------------------------------------------------------
+  publish:
+    name: Publish Extension
+    needs: [check-secret]
+    if: needs.check-secret.outputs.has-secret == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Download VSIX artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.vsix-artifact-name }}
+          path: ./artifacts
+
+      - name: Publish to VS Code Marketplace
+        run: |
+          PRERELEASE_FLAG=""
+          if [ "${{ inputs.pre-release }}" = "true" ]; then
+            PRERELEASE_FLAG="--pre-release"
+          fi
+          npx vsce publish --skip-duplicate --packagePath ./artifacts/*.vsix $PRERELEASE_FLAG
+        env:
+          VSCE_PAT: ${{ secrets.VSCE_PERSONAL_ACCESS_TOKEN }}
