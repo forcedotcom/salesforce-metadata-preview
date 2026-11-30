@@ -260,6 +260,13 @@ describe('seed usage extractors', () => {
         expect(apply('Name', undefined, 'plain').fields.size).toBe(0);
       });
 
+      it('plain skips cross-object paths and ALL_CAPS list-view tokens', () => {
+        expect(apply('Owner.Alias', 'Account', 'plain').fields.size).toBe(0);
+        expect(apply('FULL_NAME', 'Account', 'plain').fields.size).toBe(0);
+        expect(apply('Record.Industry', 'Account', 'plain').fields.get('Account')).toEqual(new Set(['Industry']));
+        expect(fieldsOf(apply('NAME', 'Account', 'plain'), 'Account')).toEqual(['NAME']);
+      });
+
       it('qualified handles bare, Obj.Field and relationship paths', () => {
         expect(fieldsOf(apply('Rating', 'Lead', 'qualified'), 'Lead')).toEqual(['Rating']);
         expect(apply('Rating', undefined, 'qualified').fields.size).toBe(0);
@@ -349,6 +356,17 @@ describe('seed usage extractors', () => {
       });
       expect(fieldsOf(metadata, 'Car__c')).toEqual(['Name__c', 'Vin__c']);
       expect(metadata.fields.has('Account')).toBe(false);
+    });
+
+    it('EmailTemplate also reads custom-object merge fields from the html and text body', () => {
+      const html = run('EmailTemplate', 'T', { xml: '<htmlValue>Hi {!Car__c.Body__c} {!Account.Name}</htmlValue>' });
+      expect(fieldsOf(html.metadata, 'Car__c')).toEqual(['Body__c']);
+      const text = run('EmailTemplate', 'T2', {
+        xml: '<name>x</name>',
+        content: 'Dear {{{Car__c.Owner__c}}} {!Account.Name}'
+      });
+      expect(fieldsOf(text.metadata, 'Car__c')).toEqual(['Owner__c']);
+      expect(text.metadata.fields.has('Account')).toBe(false);
     });
 
     it('Layout reads object from the name, related entity and fields', () => {
@@ -753,6 +771,16 @@ describe('seed usage extractors', () => {
       }
     });
 
+    it('keeps a non-test class that has an @IsTest inner class or method, skipping only the test members', () => {
+      const outer = apex(
+        'public class C { void m() { List<Account> a = [SELECT Name FROM Account]; }' +
+          ' @IsTest static void t() { List<Lead> l = [SELECT Email FROM Lead]; }' +
+          ' @IsTest class Inner { void x() { List<Case> c = [SELECT Origin FROM Case]; } }' +
+          ' void n() { List<Contact> k = [SELECT Phone FROM Contact]; } }'
+      );
+      expect([...outer.objects].sort()).toEqual(['Account', 'Contact']);
+    });
+
     it('still counts a non-test class', () => {
       expect([
         ...apex('public class C { void m() { List<Account> a = [SELECT Name FROM Account]; } }').objects
@@ -806,6 +834,25 @@ describe('seed usage extractors', () => {
     it('reads sObject constructor assignments', () => {
       const r = apex("insert new Lead(LastName = 'x', Company = f(1), Flag = a == b);");
       expect(fieldsOf(r, 'Lead')).toEqual(['Company', 'Flag', 'LastName']);
+    });
+
+    it('reads a standard-object constructor on its own', () => {
+      const r = apex("insert new Opportunity(StageName = 'x');");
+      expect(fieldsOf(r, 'Opportunity')).toEqual(['StageName']);
+    });
+
+    it('does not treat a class, interface or enum declared in the file as an sObject', () => {
+      const r = apex(
+        'public class C { class Foo {} void m() { Foo f = new Foo(bar = 1); Baz b = new baz(qux = 1); } enum Baz {} }'
+      );
+      expect(r.objects.has('Foo')).toBe(false);
+      expect(r.fields.has('Foo')).toBe(false);
+      expect(r.fields.has('baz')).toBe(false);
+    });
+
+    it('does not register a local variable as an object for .SObjectType', () => {
+      const r = apex('Account acc = new Account(); x = acc.SObjectType; y = Contact.SObjectType;');
+      expect([...r.objects]).toEqual(['Contact']);
     });
 
     it('reads SObjectType tokens and schema describes', () => {

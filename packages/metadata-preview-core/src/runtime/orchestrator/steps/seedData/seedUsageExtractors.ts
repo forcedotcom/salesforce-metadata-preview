@@ -12,7 +12,7 @@ export interface Use {
 export interface ExtractContext {
   component: SourceComponent;
   fullName: string;
-  /** From declarative metadata (the object-meta.xml, a layout, ...). Its casing wins over code. */
+  /** From declarative metadata (the object-meta.xml, a layout, ...). Its casing wins over code, except that names are compared lowercased. */
   metadata: Use;
   /** From code heuristics (Apex, Flow, markup). */
   code: Use;
@@ -185,7 +185,8 @@ export const dashPrefix = (fullName: string): string | undefined =>
   fullName.includes('-') ? safeDecode(fullName.split('-')[0]) : undefined;
 
 /** Reference modes for a field value:
- * - plain: a field of the primary object. `ACCOUNT.NAME` and `Record.Industry` keep the last segment; deeper paths are skipped.
+ * - plain: a field of the primary object. `Name`, `ACCOUNT.NAME` (the primary object) and `Record.Industry` are kept;
+ *   other paths (`Owner.Alias`, `A.B.C`) and ALL_CAPS list-view tokens like `FULL_NAME` are skipped.
  * - qualified: `Obj.Field`, `Obj$Field` or a bare `Field` (primary). `Obj.Rel__r.Field` yields the relationship field.
  * - loose: like qualified, but only trusts custom names (reports mix `ACCOUNT.NAME` with `Obj__c.Field__c`). */
 export type RefMode = 'plain' | 'qualified' | 'loose';
@@ -213,8 +214,12 @@ function applyRefUnsafe(use: Use, value: string, primary: string | undefined, mo
   const parts = v.split(/[.$]/).filter(Boolean);
   if (parts.length === 0) return; // only separators, e.g. '.' or '..'
   if (mode === 'plain') {
-    if (primary && parts.length <= 2 && !(parts.length === 2 && parts[0].endsWith('__r')))
-      use.field(primary, parts[parts.length - 1]);
+    if (!primary || parts.length > 2) return;
+    const last = parts[parts.length - 1];
+    if (isAllUpper(last) && last.includes('_')) return; // list-view tokens such as FULL_NAME are not API names
+    // A two-part path is this object's field only when it starts with the object itself or `Record`.
+    if (parts.length === 2 && ![primary.toLowerCase(), 'record'].includes(parts[0].toLowerCase())) return;
+    use.field(primary, last);
     return;
   }
   if (parts.length === 1) {
@@ -468,7 +473,6 @@ const XML_SPECS: Record<string, XmlSpec> = {
   },
   Dashboard: { fields: { loose: ['column', 'fieldName'] } },
   AnalyticSnapshot: { object: tagObject('targetObject'), fields: { plain: ['targetField'] } },
-  EmailTemplate: { customMergeTags: ['subject', 'description'] },
 
   // --- apps, tabs, paths ---------------------------------------------------
   CustomApplication: {
@@ -649,10 +653,33 @@ function soslReturning(body: string, use: Use): void {
   }
 }
 
-/** Apex test class: `@IsTest` (class or method level, any case, with or without arguments) or the old `testMethod` keyword. */
-const APEX_TEST_RE = /@isTest\b|\btestMethod\b/i;
-/** True when the source is an Apex test class. Test data factories say nothing about what the app uses. */
-export const isApexTest = (source: string): boolean => APEX_TEST_RE.test(source);
+/** Apex test marker: `@IsTest` (class or method level, any case, with or without arguments) or the old `testMethod` keyword. */
+const APEX_TEST_RE = /@isTest\b|\btestMethod\b/gi;
+/**
+ * Blank every `@IsTest` / `testMethod` block (an annotated class, or a test method) from masked source.
+ * Test data factories say nothing about what the app uses, but a non-test class keeps its other members
+ * even when it has an `@IsTest` inner class or method. A marker with `;` before its `{` (a field) blanks nothing.
+ */
+export function stripApexTests(source: string): string {
+  let out = '';
+  let pos = 0;
+  APEX_TEST_RE.lastIndex = 0;
+  for (let m = APEX_TEST_RE.exec(source); m; m = APEX_TEST_RE.exec(source)) {
+    if (m.index < pos) continue; // inside a block already blanked
+    const open = source.slice(m.index).search(/[{;]/);
+    if (open < 0 || source[m.index + open] === ';') continue;
+    let depth = 0;
+    let end = m.index + open;
+    for (; end < source.length; end++) {
+      if (source[end] === '{') depth++;
+      else if (source[end] === '}' && --depth === 0) break;
+    }
+    end = Math.min(end + 1, source.length);
+    out += source.slice(pos, m.index) + source.slice(m.index, end).replace(/[^\r\n]/g, ' ');
+    pos = end;
+  }
+  return out + source.slice(pos);
+}
 
 /** Calls whose string argument is dynamic SOQL/SOSL. Matched against the text just before a literal. */
 const APEX_DYNAMIC_CALL_TAIL_RE =
@@ -747,6 +774,8 @@ function soqlUse(body: string, use: Use): void {
 const APEX_TRIGGER_RE = /\btrigger\s+\w+\s+on\s+(\w+)/i;
 /** `new Obj(Field = ...)`; name=value constructor args only exist for sObjects. */
 const APEX_NEW_SOBJECT_RE = /\bnew\s+(\w+)\s*\(((?:[^()]|\([^()]*\))*)\)/g;
+/** `class Foo`, `interface Foo`, `enum Foo` (inner ones too): a type declared in the file is not an sObject. */
+const APEX_TYPE_DECL_RE = /\b(?:class|interface|enum)\s+(\w+)/gi;
 const APEX_ASSIGN_RE = /(\w+)\s*=(?!=)/g;
 /** `Account.SObjectType`, `Schema.SObjectType.Account.fields.Name`. Case-insensitive (Apex is). */
 const APEX_SOBJECTTYPE_RE = /\b(\w+)\.SObjectType\b/gi;
@@ -755,6 +784,11 @@ const APEX_SOBJECTTYPE_RE = /\b(\w+)\.SObjectType\b/gi;
 const APEX_SCHEMA_RE = /(?:\bSchema\.|(?<![\w.]))SObjectType\.(\w+)(?:\.fields\.(\w+))?/gi;
 /** `Car__c.Name__c`: a custom field on a custom object, written out. */
 const APEX_CUSTOM_FIELD_RE = /\b(\w+__c)\.(\w+__c)\b/g;
+
+/** True when `name` is declared as a variable or parameter in the source (`Account acc;`, `Account acc = ...`, `for (Account acc : l)`). */
+function isDeclaredVariable(source: string, name: string): boolean {
+  return new RegExp(`[\\w>]\\s+${name}\\s*[=;,):]`, 'i').test(source);
+}
 
 /** Remove balanced `(SELECT ...)` subqueries (nested ones included). Unbalanced input drops the rest, never loops. */
 export function stripSubqueries(query: string): string {
@@ -838,8 +872,9 @@ export function splitSelect(select: string): string[] {
 
 /** Apex heuristic: comments and ordinary string contents are masked first. Static and dynamic SOQL/SOSL select lists, triggers, sObject constructors, type tokens. Plain fields only. */
 export function scanApex(raw: string, use: Use): void {
-  const { text: source, queries } = maskApex(raw);
-  if (isApexTest(source)) return;
+  const masked = maskApex(raw);
+  const source = stripApexTests(masked.text);
+  const queries = masked.queries;
   const trigger = source.match(APEX_TRIGGER_RE);
   if (trigger) use.object(trigger[1]);
   for (const body of bracketBodies(source, APEX_SOQL_START_RE)) soqlUse(body, use);
@@ -849,11 +884,15 @@ export function scanApex(raw: string, use: Use): void {
     else soqlUse(q, use);
   }
   for (const body of bracketBodies(source, APEX_SOSL_START_RE)) soslReturning(body, use);
+  // Apex named-field constructor syntax only works for sObjects; describe filters leftovers. Skip types declared in this file.
+  const declared = new Set([...source.matchAll(APEX_TYPE_DECL_RE)].map(m => m[1].toLowerCase()));
   for (const [, object, args] of source.matchAll(APEX_NEW_SOBJECT_RE)) {
+    if (declared.has(object.toLowerCase())) continue;
     for (const [, field] of args.matchAll(APEX_ASSIGN_RE)) use.field(object, field);
   }
   for (const [, object] of source.matchAll(APEX_SOBJECTTYPE_RE)) {
-    if (!['schema', 'fields'].includes(object.toLowerCase())) use.object(object);
+    if (['schema', 'fields'].includes(object.toLowerCase()) || isDeclaredVariable(source, object)) continue;
+    use.object(object);
   }
   for (const [, object, field] of source.matchAll(APEX_SCHEMA_RE)) {
     use.object(object);
@@ -1009,8 +1048,18 @@ const codeExtractors: Record<string, Extractor> = {
   })
 };
 
+/** Custom-object merge fields (`{!Car__c.Name__c}`) in the template body. Subject and description come from the XML spec. */
+const emailTemplateXml = xmlExtractor({ customMergeTags: ['subject', 'description', 'content', 'htmlValue'] });
+const emailTemplate: Extractor = needing(['xml', 'content'], ctx => {
+  emailTemplateXml(ctx);
+  for (const [, object, field] of ctx.read(ctx.component.content).matchAll(MERGE_FIELD_RE)) {
+    if (object.endsWith('__c')) ctx.metadata.field(object, field);
+  }
+});
+
 /** One extractor per SDR metadata type name. Add a row to teach the scanner a new type. */
 export const EXTRACTORS: Record<string, Extractor> = {
   ...Object.fromEntries(Object.entries(XML_SPECS).map(([type, spec]) => [type, xmlExtractor(spec)])),
-  ...codeExtractors
+  ...codeExtractors,
+  EmailTemplate: emailTemplate
 };
