@@ -3,7 +3,7 @@ import { ILogger } from '../../../../sdk/logger';
 import { decodeBase64 } from './decodeBase64';
 import { SeedField, SeedFieldKind, SeedObject, SeedReference } from './seedTypes';
 import { ProjectUsage, seedObjectKind } from './seedUsage';
-import { LocalFieldDef } from './seedUsageExtractors';
+import { messageOf } from '../../../utils/utils';
 
 /** The slice of a describe field result the seeder reads. */
 export interface DescribeFieldLike {
@@ -87,7 +87,8 @@ function dependency(
   if (!f.dependentPicklist || !controller) return undefined;
   const controllerValues =
     controller.type === 'boolean' ? ['false', 'true'] : (controller.picklistValues ?? []).map(p => p.value);
-  const rules: Record<string, string[]> = {};
+  // Picklist values come from the org: no prototype, so "__proto__" and "constructor" are plain keys.
+  const rules: Record<string, string[]> = Object.create(null);
   for (const p of f.picklistValues ?? []) {
     if (!p.active) continue;
     const bytes = p.validFor ? decodeBase64(p.validFor) : undefined;
@@ -113,8 +114,6 @@ function derivedFromCodes(describe: DescribeSObjectLike): Set<string> {
   return out;
 }
 
-const messageOf = (e: unknown): string => (e instanceof Error ? e.message : String(e));
-
 /** Describes run in waves of this many at once. */
 const DESCRIBE_CONCURRENCY = 5;
 
@@ -124,6 +123,9 @@ const DESCRIBE_CONCURRENCY = 5;
  * included) so a project full of unusable objects cannot eat the step timeout.
  */
 export const DESCRIBE_BUDGET_FACTOR = 3;
+
+/** Safety net on required parents pulled past `maxObjects`; far above any real parent chain. */
+const MAX_PULLED = 50;
 
 /**
  * The one rule for which target a lookup uses, shared by {@link toSeedObject}
@@ -137,6 +139,15 @@ export function lookupTarget(referenceTo: string[] | undefined, present: Readonl
 }
 
 /**
+ * A required lookup that can point at User (not `OwnerId`) is filled with the preview user, never
+ * with another target. A polymorphic one (`User` plus `Account`, say) must not pull the other
+ * target into the seed set just to satisfy it. Shared by {@link toSeedObject}, {@link requiredParents}
+ * and the alternate-target retry so all three agree.
+ */
+const isRequiredUserRef = (f: DescribeFieldLike, required: boolean): boolean =>
+  required && f.name !== 'OwnerId' && !!f.referenceTo?.some(t => t.toLowerCase() === 'user');
+
+/**
  * Map a describe to a {@link SeedObject}. Keeps only fields the user can set on
  * insert. A reference is kept when it points at an object in `seedSet`
  * (polymorphic lookups: see {@link lookupTarget}); a required one to an object
@@ -148,11 +159,15 @@ export function lookupTarget(referenceTo: string[] | undefined, present: Readonl
  * uses: a field is kept if it's in the set, required, an identity field
  * (Name, Subject, ...), or the controller of a kept dependent picklist. Used for standard objects, which have
  * dozens of fields the user never touches. Omit it to keep every field.
+ *
+ * A required field of a kind the seeder cannot fill (id, base64, long, ...) is skipped with a
+ * warning to `logger`; the object stays seedable, but its inserts will likely fail.
  */
 export function toSeedObject(
   describe: DescribeSObjectLike,
   seedSet: ReadonlySet<string>,
-  fieldsInUse?: ReadonlySet<string>
+  fieldsInUse?: ReadonlySet<string>,
+  logger?: ILogger
 ): SeedObject {
   const fields: SeedField[] = [];
   const references: SeedReference[] = [];
@@ -182,6 +197,10 @@ export function toSeedObject(
     if (!wanted(f) && !forcedControllers.has(f.name)) continue;
 
     if (f.type === 'reference') {
+      if (isRequiredUserRef(f, required)) {
+        userReferences.push(f.name);
+        continue;
+      }
       const target = lookupTarget(f.referenceTo, seedSet);
       if (target && seedSet.has(target)) references.push({ field: f.name, target, required });
       // OwnerId defaults to the running user; other User lookups point at the preview user.
@@ -195,7 +214,14 @@ export function toSeedObject(
     }
 
     const kind = KIND_BY_DESCRIBE_TYPE[f.type];
-    if (!kind) continue;
+    if (!kind) {
+      if (required) {
+        logger?.warn(
+          `Required field ${describe.name}.${f.name} has unsupported type "${f.type}" and is skipped; inserts of ${describe.name} will likely fail`
+        );
+      }
+      continue;
+    }
 
     const field: SeedField = { name: f.name, label: f.label, kind, required };
     if (f.length) field.length = f.length;
@@ -210,6 +236,18 @@ export function toSeedObject(
       if (field.picklistValues.length === 0) continue;
       // A non-createable controller is never kept: drop the dependency, the value is then unconstrained.
       const controller = f.controllerName ? byName.get(f.controllerName) : undefined;
+      // A controller with no active values is dropped above and can never hold a value, so no value of
+      // this dependent is valid. Dropping the dependent (the org defaults it) keeps inserts valid; keeping
+      // it as independent would write values the org rejects for a restricted dependent.
+      if (
+        f.dependentPicklist &&
+        controller &&
+        writable(controller) &&
+        controller.type !== 'boolean' &&
+        !(controller.picklistValues ?? []).some(p => p.active)
+      ) {
+        continue;
+      }
       const validFor = controller && writable(controller) ? dependency(f, byName) : undefined;
       if (validFor) Object.assign(field, { controller: f.controllerName!, validFor });
     }
@@ -242,8 +280,8 @@ export function toSeedObject(
  * - parents of parents are followed only while each link is required;
  * - pulled parents count toward the describe budget but not the `maxObjects` cap
  *   (without them the child could not be seeded at all).
- * A custom parent the org cannot describe falls back to the schema built from
- * project source (see {@link localSeedObject}).
+ * The target follows {@link lookupTarget}; a required lookup that can point at User is
+ * filled with the preview user instead and pulls nothing (see {@link isRequiredUserRef}).
  */
 function requiredParents(describe: DescribeSObjectLike, present: ReadonlySet<string>): string[] {
   const out: string[] = [];
@@ -251,42 +289,10 @@ function requiredParents(describe: DescribeSObjectLike, present: ReadonlySet<str
     if (f.type !== 'reference' || !f.createable) continue;
     const required = !f.nillable && !f.defaultedOnCreate;
     const target = lookupTarget(f.referenceTo, present);
-    if (!required || !target || f.name === 'OwnerId') continue;
+    if (!required || !target || f.name === 'OwnerId' || isRequiredUserRef(f, required)) continue;
     if (seedObjectKind(target) !== 'excluded') out.push(target);
   }
   return out;
-}
-
-/** Length of the Name field in the source-built fallback schema. */
-const LOCAL_NAME_LENGTH = 80;
-
-/**
- * Fallback schema for a custom object the preview org could not describe
- * (not found by describe, e.g. not deployed yet). Built only from project
- * source, with no further org calls: a required `Name` (omitted when it is AutoNumber) plus the referenced
- * custom fields whose type the project source defines as text, date or number.
- * Fields of any other or unknown type are dropped. No lookups: their targets are unknown.
- */
-export function localSeedObject(
-  name: string,
-  fieldsInUse: ReadonlySet<string> = new Set(),
-  localFields: ReadonlyMap<string, LocalFieldDef> = new Map(),
-  nameType?: string
-): SeedObject {
-  // An AutoNumber Name is generated by the org and rejects writes, so it is left out.
-  const fields: SeedField[] =
-    nameType === 'AutoNumber'
-      ? []
-      : [{ name: 'Name', label: 'Name', kind: 'string', required: true, length: LOCAL_NAME_LENGTH }];
-  for (const lower of [...fieldsInUse].sort()) {
-    // Lowercased in `fieldsInUse`; only custom fields are safe to write blind.
-    if (!lower.endsWith('__c')) continue;
-    const def = localFields.get(lower);
-    // Only text, date and number types are modeled. Anything else (checkbox, picklist, lookup,
-    // email, formula, roll-up, unknown) has no definition and is dropped, never defaulted to text.
-    if (def) fields.push({ name: lower, label: lower, required: false, ...def });
-  }
-  return { name: name.toLowerCase(), label: name, fields, references: [] };
 }
 
 /**
@@ -297,11 +303,11 @@ export function localSeedObject(
  * referenced standard objects) plus the required parents of whatever was
  * described (see {@link requiredParents} for the minimal pull: describe only,
  * required lookups only, no setup objects; exempt from the cap, counted in the describe budget). Never
- * enumerates org objects. A custom object that describe cannot find falls back
- * to the source-built {@link localSeedObject}; a standard one is skipped.
+ * enumerates org objects. An object describe cannot find is skipped: there is no local
+ * fallback schema.
  * Objects the project defines keep every field; everything else keeps only the
  * fields the project references plus required and identity fields. Capped at
- * `maxObjects` in queue order. Objects past the cap or not createable are
+ * `maxObjects` in queue order: most-used objects first (`usage.objectUseCounts`, a missing entry is 0), then by name. Objects past the cap or not createable are
  * dropped with a log.
  *
  * When `signal` aborts, no further describe wave starts; what was described so far is returned.
@@ -313,8 +319,10 @@ export function localSeedObject(
  */
 export async function buildSeedObjects(
   connection: Connection,
-  usage: Pick<ProjectUsage, 'customObjects' | 'standardObjects' | 'definedObjects' | 'fieldsInUse'> &
-    Partial<Pick<ProjectUsage, 'localFields' | 'localNameTypes'>>,
+  usage: Pick<ProjectUsage, 'customObjects' | 'standardObjects' | 'definedObjects' | 'fieldsInUse'> & {
+    /** Per object, how many times the project uses it; orders the queue so the cap keeps the most-used. */
+    objectUseCounts?: ReadonlyMap<string, number>;
+  },
   maxObjects: number,
   logger: ILogger,
   signal?: AbortSignal
@@ -324,13 +332,19 @@ export async function buildSeedObjects(
   const lowered = (names: string[]): string[] => names.map(n => n.toLowerCase());
   const defined = new Set(lowered(usage.definedObjects));
   const describes = new Map<string, DescribeSObjectLike>();
-  const local = new Map<string, SeedObject>();
   const tried = new Set<string>();
-  let queue = [...new Set(lowered([...usage.customObjects, ...usage.standardObjects]))];
-  const projectObjects = new Set(queue);
-  const built = (): number => describes.size + local.size;
-  // Required parents pulled in from the org: exempt from `maxObjects`, still bounded by the describe budget.
+  const counts = new Map<string, number>();
+  for (const [k, v] of usage.objectUseCounts ?? []) counts.set(k.toLowerCase(), (counts.get(k.toLowerCase()) ?? 0) + v);
+  const uses = (n: string): number => counts.get(n) ?? 0;
+  // Most-used first so the `maxObjects` cut keeps them; name breaks ties.
+  let queue = [...new Set(lowered([...usage.customObjects, ...usage.standardObjects]))].sort(
+    (a, b) => uses(b) - uses(a) || (a < b ? -1 : a > b ? 1 : 0)
+  );
+  // Required parents are exempt from `maxObjects`: they do not count against it, even when the project
+  // also references them (without them the child cannot insert). Two bounds remain: the describe budget,
+  // and MAX_PULLED as a safety net against a runaway chain of required parents.
   const pulled = new Set<string>();
+  const built = (): number => [...describes.keys()].filter(k => !pulled.has(k)).length;
   const budget = Math.ceil(maxObjects * DESCRIBE_BUDGET_FACTOR);
   let budgetHit = false;
 
@@ -365,24 +379,9 @@ export async function buildSeedObjects(
       results.forEach((result, i) => {
         const name = wave[i];
         if (result.status === 'rejected') {
-          // Only objects the project defines get a source-built schema; others (e.g. an uninstalled
-          // `ns__Thing__c`) have nothing to build from and are skipped.
-          if (seedObjectKind(name) === 'custom' && defined.has(name)) {
-            logger.warn(
-              `Describe failed for ${name} (${messageOf(result.reason)}); using a schema built from project source`
-            );
-            local.set(
-              name,
-              localSeedObject(
-                name,
-                fieldsFor(usage.fieldsInUse, name),
-                localFor(usage.localFields, name),
-                usage.localNameTypes?.get(name)
-              )
-            );
-          } else {
-            logger.warn(`Skipping ${name}: describe failed: ${messageOf(result.reason)}`);
-          }
+          // No local fallback schema: seeding runs after a successful deploy, so describe is the source of
+          // truth, and a describe failure means the writes would fail too.
+          logger.warn(`Skipping ${name}: describe failed: ${messageOf(result.reason)}`);
           return;
         }
         if (!result.value.createable) {
@@ -394,12 +393,18 @@ export async function buildSeedObjects(
           return;
         }
         describes.set(name, result.value);
-        const present = new Set([...describes.keys(), ...local.keys(), ...queue]);
+        const present = new Set([...describes.keys(), ...queue]);
         for (const parent of requiredParents(result.value, present)) {
           if (tried.has(parent)) continue;
-          if (queue.includes(parent)) continue;
-          queue.push(parent);
-          if (!projectObjects.has(parent)) pulled.add(parent);
+          if (!pulled.has(parent)) {
+            if (pulled.size >= MAX_PULLED) {
+              logger.warn(`Seed required-parent limit (${MAX_PULLED}) reached; not pulling ${parent}`);
+              continue;
+            }
+            pulled.add(parent);
+          }
+          // Exempt and first in line, even when the project already queued it behind the cap.
+          queue = [parent, ...queue.filter(n => n !== parent)];
         }
       });
     }
@@ -409,11 +414,18 @@ export async function buildSeedObjects(
   // the budget) may have other `referenceTo` candidates: try those once so the child is not dropped needlessly.
   if (!signal?.aborted) {
     const alternates = new Set<string>();
-    const described = new Set([...describes.keys(), ...local.keys()]);
+    const described = new Set(describes.keys());
     for (const d of describes.values()) {
       for (const f of d.fields) {
         const required = !f.nillable && !f.defaultedOnCreate;
-        if (f.type !== 'reference' || !f.createable || !required || f.name === 'OwnerId') continue;
+        if (
+          f.type !== 'reference' ||
+          !f.createable ||
+          !required ||
+          f.name === 'OwnerId' ||
+          isRequiredUserRef(f, required)
+        )
+          continue;
         const targets = (f.referenceTo ?? []).map(t => t.toLowerCase());
         if (targets.length < 2 || targets.some(t => described.has(t))) continue;
         const next = targets.find(t => !tried.has(t) && !queue.includes(t) && seedObjectKind(t) !== 'excluded');
@@ -437,13 +449,12 @@ export async function buildSeedObjects(
     if (left.length > 0) logger.warn(`Seed object cap (${maxObjects}) reached; not seeding: ${left.join(', ')}`);
   }
 
-  const seedSet = new Set([...describes.keys(), ...local.keys()]);
-  const described = [...describes].map(([key, d]) => {
+  const seedSet = new Set(describes.keys());
+  return [...describes].map(([key, d]) => {
     // Objects the project defines keep every field; the rest only what the project uses.
     const all = seedObjectKind(d.name) === 'custom' && defined.has(key);
-    return toSeedObject(d, seedSet, all ? undefined : fieldsFor(usage.fieldsInUse, key));
+    return toSeedObject(d, seedSet, all ? undefined : fieldsFor(usage.fieldsInUse, key), logger);
   });
-  return [...described, ...local.values()];
 }
 
 const fieldsFor = (map: ReadonlyMap<string, ReadonlySet<string>>, name: string): ReadonlySet<string> => {
@@ -452,12 +463,4 @@ const fieldsFor = (map: ReadonlyMap<string, ReadonlySet<string>>, name: string):
     if (key.toLowerCase() === name) fields.forEach(f => out.add(f.toLowerCase()));
   }
   return out;
-};
-
-const localFor = (
-  map: ReadonlyMap<string, ReadonlyMap<string, LocalFieldDef>> | undefined,
-  name: string
-): ReadonlyMap<string, LocalFieldDef> | undefined => {
-  for (const [key, fields] of map ?? []) if (key.toLowerCase() === name) return fields;
-  return undefined;
 };

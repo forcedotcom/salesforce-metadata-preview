@@ -33,26 +33,29 @@ The runtime classes (`OrgManager`, `PreviewOrchestrator`, the steps, `OrgUtilsIm
 
 Salesforce object and field API names are case-insensitive. The seed-data step lowercases all names internally, so `FROM account` in Apex and `referenceTo: ['Account']` in a describe resolve to the same object.
 
-Note: `fieldsInUse` only drives the local-type fallback (when describe fails); described objects populate all fields.
+There is no local fallback: seeding runs after a successful deploy, so describe is the source of truth. `fieldsInUse` narrows the fields of standard objects and of custom objects the project does not define (required and identity fields are always kept). Objects the project defines keep every described field.
 
 Lowercased structures:
 
-- `ProjectUsage`: `customObjects`, `standardObjects`, `definedObjects`, and the keys of `fieldsInUse` and `localFields` (field names too).
+- `ProjectUsage`: `customObjects`, `standardObjects`, `definedObjects`, and the keys of `fieldsInUse` (field names too).
 - `BLOCKED_STANDARD_OBJECTS`; `seedObjectKind` compares case-insensitively.
 - `buildSeedObjects`: describe queue, `tried`, `seedSet`, required-parent targets.
 - `SeedObject.name`, `SeedReference.target` and planner node keys (`planSeedOrder`).
 
-Describe, insert and SOQL accept any case. Field names of described objects keep describe casing. The source-built fallback schema uses lowercased field names (except `Name`); Salesforce field API names are case-insensitive on write, so this is safe.
+Describe, insert and SOQL accept any case. Field names of described objects keep describe casing.
 
 ## Seed data: required lookups and describe budget
 
 - A required lookup pulls its target into the seed set (describe + include), even past `maxObjects`, transitively and cycle-safe. If it cannot (target not createable, describe failed, setup object such as User/Group, cycle), the object is dropped, dependents cascade, and all are listed in `plan.dropped`. Dropped objects must be reported as failed by the writer.
 - Polymorphic lookups use one rule (`lookupTarget`): first target already in the set, else first seedable target, else `referenceTo[0]`.
+- Seeding can be turned off by a host with `preview({ seedData: { enabled: false } })`.
+- The object cap keeps the most-used objects (use counts from the scan, name breaks ties). Required parents are exempt from the cap, up to a ceiling of 50.
+- Step telemetry carries an `outcome` plus `succeeded` and `failed` counters.
 - Describes are budgeted at `DESCRIBE_BUDGET_FACTOR` (3) x `maxObjects`. Every attempted describe counts, including failed and non-createable ones. At the limit describing stops with one warning. Pulled required parents count toward the budget, not the `maxObjects` cap (they are exempt from it).
 - After the describe loop, a required polymorphic lookup whose chosen target was never described is retried once against its other `referenceTo` candidates, so the child is not dropped needlessly.
 - `buildSeedObjects` and `scanProjectUsage` take an optional `AbortSignal`. The scan stops before reading, and describing stops between waves; what is done so far is returned. A scan looks at most `MAX_SCAN_FILES` (50,000) files and components, with a logged warning.
 - Scan memory: each component is read, extracted and dropped. Only paths used by several components (a CustomObject file and its fields) stay cached. Results are applied in component order, so they do not depend on read timing.
-- Source-built fallback schema (`localSeedObject`): writes only text (Text, TextArea, LongTextArea, Phone), date, datetime and number types. Fields of any other or unknown type (checkbox, picklist, lookup, master-detail, email, url, formula, roll-up) are dropped, not defaulted to text. `Name` is kept (required text) unless the object's `<nameField>` is AutoNumber, in which case it is omitted. The fallback is built only for objects the project defines; an undefined custom object (e.g. an uninstalled package object) whose describe fails is skipped. `maxObjects <= 0` seeds nothing and logs no cap warning, and an abort logs no cap warning.
+- `maxObjects <= 0` seeds nothing and logs no cap warning, and an abort logs no cap warning.
 - Apex test classes (`@IsTest` at class or method level, any case, or `testMethod`) add no objects or fields to usage.
 - Apex scan masks first: `//` and block comments are blanked, and so is the content of string literals, except dynamic SOQL/SOSL (arguments of `Database.query` and friends, or text starting with `SELECT`/`FIND`), which is read like static queries. `@IsTest` detection runs on the masked text.
 - Apex scan: the closing `]` of a static SOQL query skips quoted strings and balances inner brackets (`:ids[0]`). SOSL `[FIND ... RETURNING Obj(Field), Obj2]` adds the objects and fields. Bracket matching is capped for adversarial input.
@@ -66,14 +69,16 @@ Describe, insert and SOQL accept any case. Field names of described objects keep
 
 - Each extractor declares `needs: 'xml' | 'content' | 'bundle' | 'none'`. The scan loads only those paths.
 - The extractor is looked up first. Types without one (StaticResource, CustomLabels, docs, images) are never read and never walked.
-- One scan-wide read cache keyed by path (shared promises) and one parsed-XML cache. A parent file shared by many children (Workflow, SharingRules) is read and parsed once, and a malformed file logs once.
+- One scan-wide read cache keyed by path (shared promises) and one parsed-XML cache. Only paths used by several components stay cached; a parent file shared by many children (Workflow, SharingRules) is read and parsed once, and a malformed file logs once. Other files are dropped after use.
 - Reads run with a concurrency of 16.
 - If `statPath` exists, files over 1 MiB are skipped with a warning. `statPath` is lstat-style, so a symlink is resolved with `realPath` and its target is sized. Without `realPath` (or if it fails) the linked file is skipped.
 - Not done: skipping children of Workflow-like parents. Children still get walked.
+- A host without `statPath` and `realPath` gets no file reads (fails closed). The VS Code host provides both.
+- An SDR failure skips only the failing directory, not the whole scan.
 
 ### Host contract: `listFiles`
 
-`IProjectFiles.listFiles?(roots: string[], limit?: number): Promise<string[]>` is optional. It returns all file paths (recursive, files only) under the roots. When present, the seed scan builds an SDR `VirtualTreeContainer` from it, so virtual workspaces and hosts with their own file system work. When absent (or it rejects), the scan uses SDR's node-fs default. SDR still reads `.forceignore` through node fs. Hosts should skip `node_modules` and `.git`, stay inside the roots and guard against symlink loops. The seed scan passes `limit = MAX_SCAN_FILES + 1`: stop walking once `limit` files are collected, in a deterministic order. The VS Code host walks breadth first (roots in the order given, then each level's directories in discovery order, entries of one directory sorted by name), so shallower files win under a cap. Symlinked files are read only when their real target is inside a scanned source root.
+`IProjectFiles.listFiles?(roots: string[], limit?: number): Promise<string[]>` is optional. It returns all file paths (recursive, files only) under the roots. When present, the seed scan builds an SDR `VirtualTreeContainer` from it, so virtual workspaces and hosts with their own file system work. When absent (or it rejects), the scan uses SDR's node-fs default. SDR still reads `.forceignore` through node fs. Hosts should skip `node_modules` and `.git`, stay inside the roots and guard against symlink loops. The seed scan passes `limit = MAX_SCAN_FILES + 1`: stop walking once `limit` files are collected, in a deterministic order. The VS Code host walks breadth first (roots in the order given, then each level's directories in discovery order, entries of one directory sorted by name), so shallower files win under a cap, except that `objects` folders (with their object folders and `fields`) are walked first so object files survive the cap. Symlinked files are read only when their real target is inside a scanned source root.
 
 The scan passes SDR only the roots that have at least one listed file, and returns an empty usage when none do. `VirtualTreeContainer.fromFilePaths` creates only directories that contain a listed file, and `ComponentSet.fromSource` throws on a root it does not know. An empty root (or one emptied by the 50,000-file cap) would otherwise lose the whole scan.
 

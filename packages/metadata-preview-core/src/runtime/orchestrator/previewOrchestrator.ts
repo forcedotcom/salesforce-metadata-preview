@@ -15,6 +15,7 @@ import { DeployMetadataStep } from './steps/deployMetadata';
 import { AssignPermissionsStep } from './steps/assignPermissions';
 import { SeedDataStep } from './steps/seedData';
 import { StagePlanner } from './stagePlanner';
+import { messageOf } from '../../utils/utils';
 
 /**
  * Handle returned by `setupPreviewOrg`: the connection to the prepared
@@ -232,6 +233,11 @@ export class PreviewOrchestrator {
       // Create-vs-reuse: the org step reports whether an existing warm org was
       // reused (near-instant) or a fresh one was created (the slow provisioning
       // path). A boolean string only — never an org id, url, or username.
+      if (typeof result.data?.outcome === 'string') {
+        stepProperties.outcome = result.data.outcome;
+        if (typeof result.data.succeeded === 'number') stepProperties.succeeded = String(result.data.succeeded);
+        if (typeof result.data.failed === 'number') stepProperties.failed = String(result.data.failed);
+      }
       if (step.name === StepName.GetOrCreateOrg && typeof result.data?.isReuse === 'boolean') {
         stepProperties.reused = String(result.data.isReuse);
       }
@@ -264,11 +270,7 @@ export class PreviewOrchestrator {
           }
         }
       } catch (telemetryError) {
-        this.logger.debug(
-          `Telemetry emission failed (ignored, best-effort): ${
-            telemetryError instanceof Error ? telemetryError.message : String(telemetryError)
-          }`
-        );
+        this.logger.debug(`Telemetry emission failed (ignored, best-effort): ${messageOf(telemetryError)}`);
       }
 
       if (!result.success) {

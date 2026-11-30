@@ -59,4 +59,29 @@ describe('SeedDataStep (skeleton)', () => {
     expect(result.success).toBe(true);
     expect(context.storage.save).not.toHaveBeenCalled();
   });
+
+  it('runs by default and skips when the host config sets enabled: false', () => {
+    const step = new SeedDataStep();
+    expect(step.shouldExecute(createContext())).toBe(true);
+    const off = createContext({ stepConfigs: { seedData: { enabled: false } } });
+    expect(step.shouldExecute(off)).toBe(false);
+    const on = createContext({ stepConfigs: { seedData: { enabled: true } } });
+    expect(step.shouldExecute(on)).toBe(true);
+  });
+
+  it('reports outcome skipped with zero counters from the stub', async () => {
+    const result = await new SeedDataStep().execute(createContext());
+    expect(result.data).toMatchObject({ outcome: 'skipped', succeeded: 0, failed: 0 });
+  });
+
+  it('keeps the pipeline successful and reports outcome failed when doExecute throws', async () => {
+    const step = new SeedDataStep();
+    jest
+      .spyOn(step as unknown as { doExecute: () => Promise<unknown> }, 'doExecute')
+      .mockRejectedValue(new Error('boom'));
+    const result = await step.execute(createContext());
+    expect(result.success).toBe(true);
+    expect(result.data).toMatchObject({ outcome: 'failed', succeeded: 0, failed: 0 });
+    expect(result.message).toContain('boom');
+  });
 });

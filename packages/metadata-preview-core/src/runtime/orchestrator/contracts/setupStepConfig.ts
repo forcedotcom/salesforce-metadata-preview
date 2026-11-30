@@ -59,6 +59,12 @@ export interface AssignPermissionsConfig extends BaseStepConfig {
 /** Configuration for the seed-data step. */
 export interface SeedDataConfig extends BaseStepConfig {
   /**
+   * Set to `false` to turn seeding off for this run. Default true. Checked in
+   * the step's `shouldExecute`, so the step is skipped and the preview carries on.
+   */
+  enabled?: boolean;
+
+  /**
    * Cap on objects described and seeded. Default 200. Required parents of a
    * seeded object are pulled in. They are exempt from this cap and count toward
    * the describe budget (3 x this value). That pull is the only

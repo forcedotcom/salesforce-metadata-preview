@@ -8,14 +8,6 @@ export interface Use {
   field(object: string, field: string): void;
 }
 
-/** A custom field type read from project source; only string, date and number kinds. */
-export interface LocalFieldDef {
-  kind: 'string' | 'date' | 'datetime' | 'int' | 'double' | 'currency' | 'percent';
-  length?: number;
-  precision?: number;
-  scale?: number;
-}
-
 /** What an extractor gets for one source component. */
 export interface ExtractContext {
   component: SourceComponent;
@@ -29,10 +21,6 @@ export interface ExtractContext {
    * only keeps its fields, and only for objects other extractors found.
    */
   security: Use;
-  /** Records the typed definition of a custom field of `object`. */
-  localField: (object: string, field: string, def: LocalFieldDef) => void;
-  /** Records the type of the `<nameField>` of `object` (`Text`, `AutoNumber`). */
-  localNameType: (object: string, type: string) => void;
   /** Text of a file the scanner already loaded through `IProjectFiles`; '' when unknown or unreadable. */
   read: ReadText;
   /** Where malformed files are reported. */
@@ -127,7 +115,7 @@ export function descendants(node: XmlNode, tag: string): XmlNode[] {
     if (typeof n === 'string') return;
     if (Array.isArray(n)) return n.forEach(visit);
     for (const [name, child] of Object.entries(n)) {
-      if (name === tag) found.push(...ensureArray(child));
+      if (name === tag) for (const c of ensureArray(child)) found.push(c); // no spread: huge sibling lists overflow the stack
       visit(child);
     }
   };
@@ -252,8 +240,6 @@ interface XmlContext {
   /** The parsed document element. */
   xml: XmlNode;
   use: Use;
-  localField: ExtractContext['localField'];
-  localNameType: ExtractContext['localNameType'];
 }
 
 interface XmlSpec {
@@ -284,39 +270,36 @@ const fromDot = (ctx: XmlContext): string | undefined => dotPrefix(ctx.fullName)
 const fromDash = (ctx: XmlContext): string | undefined => dashPrefix(ctx.fullName);
 
 function xmlExtractor(spec: XmlSpec): Extractor {
-  return needing(
-    'xml',
-    ({ component, fullName, metadata: declared, security, localField, localNameType, read, logger, xmlCache }) => {
-      const metadata = spec.security ? security : declared;
-      const xml = parseXml(read, component.xml, logger, xmlCache);
-      if (xml === undefined) return;
-      const ctx: XmlContext = { fullName, xml, use: metadata, localField, localNameType };
-      let warned = false; // log once per component, not per ref
-      const onRefError = (error: unknown): void => {
-        if (warned) return;
-        warned = true;
-        logger?.warn(`Skipping a bad reference in ${component.xml ?? fullName} for seed usage: ${String(error)}`);
-      };
-      const primary = spec.object?.(ctx);
-      if (primary) metadata.object(primary);
-      for (const o of spec.objects?.(ctx) ?? []) if (o) metadata.object(o);
-      for (const tag of spec.objectTags ?? []) for (const o of tagValues(xml, tag)) metadata.object(o);
-      for (const [mode, tags] of Object.entries(spec.fields ?? {}) as [RefMode, string[]][]) {
-        for (const tag of tags) for (const v of tagValues(xml, tag)) applyRef(metadata, v, primary, mode, onRefError);
-      }
-      for (const tag of [...(spec.mergeTags ?? []), ...(spec.customMergeTags ?? [])]) {
-        const customOnly = spec.customMergeTags?.includes(tag) ?? false;
-        for (const text of tagValues(xml, tag)) {
-          for (const [, object, field] of text.matchAll(MERGE_FIELD_RE)) {
-            if (customOnly ? object.endsWith('__c') : primary && object.toLowerCase() === primary.toLowerCase()) {
-              metadata.field(object, field);
-            }
+  return needing('xml', ({ component, fullName, metadata: declared, security, read, logger, xmlCache }) => {
+    const metadata = spec.security ? security : declared;
+    const xml = parseXml(read, component.xml, logger, xmlCache);
+    if (xml === undefined) return;
+    const ctx: XmlContext = { fullName, xml, use: metadata };
+    let warned = false; // log once per component, not per ref
+    const onRefError = (error: unknown): void => {
+      if (warned) return;
+      warned = true;
+      logger?.warn(`Skipping a bad reference in ${component.xml ?? fullName} for seed usage: ${String(error)}`);
+    };
+    const primary = spec.object?.(ctx);
+    if (primary) metadata.object(primary);
+    for (const o of spec.objects?.(ctx) ?? []) if (o) metadata.object(o);
+    for (const tag of spec.objectTags ?? []) for (const o of tagValues(xml, tag)) metadata.object(o);
+    for (const [mode, tags] of Object.entries(spec.fields ?? {}) as [RefMode, string[]][]) {
+      for (const tag of tags) for (const v of tagValues(xml, tag)) applyRef(metadata, v, primary, mode, onRefError);
+    }
+    for (const tag of [...(spec.mergeTags ?? []), ...(spec.customMergeTags ?? [])]) {
+      const customOnly = spec.customMergeTags?.includes(tag) ?? false;
+      for (const text of tagValues(xml, tag)) {
+        for (const [, object, field] of text.matchAll(MERGE_FIELD_RE)) {
+          if (customOnly ? object.endsWith('__c') : primary && object.toLowerCase() === primary.toLowerCase()) {
+            metadata.field(object, field);
           }
         }
       }
-      spec.custom?.(ctx, primary);
     }
-  );
+    spec.custom?.(ctx, primary);
+  });
 }
 
 /** `X` or `Xs` for a `ns__Obj__ChangeEvent` selected entity -> the object. */
@@ -344,35 +327,8 @@ const pairInBlocks = (
 
 const COMPONENT_PROPERTIES = new Set(['objectApiName', 'entityName', 'parentFieldApiName']);
 
-/** Text types only. Email and Url are left out: the org validates their format, so generic text would fail. */
-const STRING_TYPES = new Set(['Text', 'TextArea', 'LongTextArea', 'Phone']);
-const LOCAL_TEXT_LENGTH = 255;
-
-const toInt = (text: string | undefined): number | undefined => {
-  const n = text === undefined ? NaN : Number(text);
-  return Number.isInteger(n) && n >= 0 ? n : undefined;
-};
-
-/** Typed definition of a CustomField; undefined for kinds the fallback does not model (such fields are dropped from the fallback schema). */
-export function localFieldDef(xml: XmlNode): LocalFieldDef | undefined {
-  // Formula and roll-up fields are not writable.
-  if (firstTag(xml, 'formula') !== undefined || firstTag(xml, 'summaryForeignKey') !== undefined) return undefined;
-  const type = firstTag(xml, 'type');
-  if (!type) return undefined;
-  if (STRING_TYPES.has(type)) return { kind: 'string', length: toInt(firstTag(xml, 'length')) || LOCAL_TEXT_LENGTH };
-  if (type === 'Date') return { kind: 'date' };
-  if (type === 'DateTime') return { kind: 'datetime' };
-  if (type === 'Number' || type === 'Currency' || type === 'Percent') {
-    const precision = toInt(firstTag(xml, 'precision'));
-    const scale = toInt(firstTag(xml, 'scale'));
-    const kind = type === 'Currency' ? 'currency' : type === 'Percent' ? 'percent' : scale ? 'double' : 'int';
-    const def: LocalFieldDef = { kind };
-    if (precision) def.precision = precision;
-    if (kind !== 'int' && scale !== undefined) def.scale = scale;
-    return def;
-  }
-  return undefined;
-}
+// No local fallback for field types: seeding runs after a successful deploy, so describe is the source of
+// truth, and if describe fails the writes would fail too.
 
 const PERMISSION_SPEC: XmlSpec = {
   security: true,
@@ -386,13 +342,6 @@ const XML_SPECS: Record<string, XmlSpec> = {
     object: fromFullName,
     fields: {
       plain: ['customTabListAdditionalFields', 'searchResultsAdditionalFields', 'lookupDialogsAdditionalFields']
-    },
-    custom: (ctx, primary) => {
-      // The Name field is AutoNumber on some objects; the fallback schema must not write to it.
-      const nameType = blocks(ctx.xml, 'nameField')
-        .map(b => firstTag(b, 'type'))
-        .find(Boolean);
-      if (primary && nameType) ctx.localNameType(primary, nameType);
     }
   },
   CustomField: {
@@ -409,8 +358,6 @@ const XML_SPECS: Record<string, XmlSpec> = {
       const target = firstTag(ctx.xml, 'referenceTo');
       const targetField = firstTag(ctx.xml, 'referenceTargetField');
       if (target && targetField) ctx.use.field(target, targetField);
-      const def = localFieldDef(ctx.xml);
-      if (def && dot > 0) ctx.localField(ctx.fullName.slice(0, dot), ctx.fullName.slice(dot + 1), def);
     }
   },
   ValidationRule: { object: fromDot, fields: { plain: ['errorDisplayField'] } },
@@ -714,6 +661,21 @@ const APEX_QUERY_TEXT_RE = /^\s*(SELECT|FIND)\b/i;
 /** How far back from a literal the call name is looked for. */
 const DYNAMIC_CALL_LOOKBEHIND = 80;
 
+/** One select-list item: a field path or function call, with an optional alias. */
+const SELECT_ITEM_RE = /^[\w.]+(?:\s+(?:as\s+)?\w+)?$/i;
+
+/** True when a literal starting with SELECT/FIND has the shape of a real query, not prose like `Select at least one record from the list`. */
+function looksLikeQuery(text: string): boolean {
+  const body = stripTypeof(stripSubqueries(text)).replace(/\s+/g, ' ');
+  if (/^\s*FIND\b/i.test(body)) {
+    return /\bRETURNING \w+/i.test(body);
+  }
+  const m = /^\s*SELECT (.+?) FROM \w+/i.exec(body);
+  if (!m) return false;
+  const items = m[1].replace(/\([^()]*\)/g, '').split(',');
+  return items.every(item => SELECT_ITEM_RE.test(item.trim()));
+}
+
 interface MaskedApex {
   /** Same length and offsets as the input; comments and non-query literal contents are blanked. */
   text: string;
@@ -755,11 +717,13 @@ export function maskApex(source: string): MaskedApex {
       const closed = end < n && source[end] === "'";
       const content = source.slice(i + 1, end);
       const tail = source.slice(Math.max(0, i - DYNAMIC_CALL_LOOKBEHIND), i);
-      const keep = APEX_QUERY_TEXT_RE.test(content.slice(0, 200)) || APEX_DYNAMIC_CALL_TAIL_RE.test(tail);
+      const viaCall = APEX_DYNAMIC_CALL_TAIL_RE.test(tail);
+      // A query-looking literal is kept when it reaches Database.query/Search.query, or has a real query shape.
+      const isQuery = APEX_QUERY_TEXT_RE.test(content.slice(0, 200)) && (viaCall || looksLikeQuery(content));
       out.push("'");
-      if (keep) {
+      if (isQuery || viaCall) {
         out.push(content);
-        if (APEX_QUERY_TEXT_RE.test(content.slice(0, 200))) queries.push(content);
+        if (isQuery) queries.push(content);
       } else blank(i + 1, end);
       if (closed) out.push("'");
       i = closed ? end + 1 : end;
@@ -814,13 +778,32 @@ export function stripSubqueries(query: string): string {
   return out;
 }
 
+/** Remove `TYPEOF ... END` blocks. One forward pass; a `TYPEOF` with no `END` is left as is. */
+function stripTypeof(text: string): string {
+  const start = /\bTYPEOF\b/gi;
+  const end = /\bEND\b/gi;
+  let out = '';
+  let pos = 0;
+  for (;;) {
+    start.lastIndex = pos;
+    const s = start.exec(text);
+    if (!s) break;
+    end.lastIndex = s.index + s[0].length;
+    const e = end.exec(text);
+    if (!e) break;
+    out += text.slice(pos, s.index);
+    pos = e.index + e[0].length;
+  }
+  return out + text.slice(pos);
+}
+
 /**
  * Plain field names in a SOQL select list (the text between SELECT and FROM). Subqueries are removed, the
  * list is split at paren depth 0, trailing aliases dropped and single-argument functions `fn(Field)` unwrapped.
  * Multi-arg functions, `COUNT()`, `FIELDS(...)`, TYPEOF and relationship paths yield nothing.
  */
 export function splitSelect(select: string): string[] {
-  const list = stripSubqueries(select).replace(/\bTYPEOF\b[\s\S]*?\bEND\b/gi, '');
+  const list = stripTypeof(stripSubqueries(select));
   const tokens: string[] = [];
   let depth = 0;
   let current = '';
@@ -917,7 +900,6 @@ export function scanFlow(xml: string, use: Use, logger?: ILogger, label = 'flow'
   const startObject = textsAt(root, 'start', 'object')[0];
   if (startObject) {
     use.object(startObject);
-    // fieldsInUse only drives the local-type fallback (when describe fails); described objects populate all fields.
     for (const field of textsAt(root, 'start', 'filters', 'field'))
       if (PLAIN_FIELD_RE.test(field)) use.field(startObject, field);
     for (const text of allStrings(root)) {
@@ -928,8 +910,24 @@ export function scanFlow(xml: string, use: Use, logger?: ILogger, label = 'flow'
 
 const LWC_SCHEMA_RE = /@salesforce\/schema\/(\w+)(?:\.(\w+))?/g;
 const FORM_ELEMENT_RE =
-  /<(?:lightning-(?:record-form|record-edit-form|record-view-form)|(?:lightning|force):(?:recordForm|recordEdit|recordData|recordEditForm|recordViewForm))\b[^>]*>/g;
-const FIELD_ELEMENT_RE = /<lightning-(?:input|output)-field\b[^>]*>/g;
+  /<(?:lightning-(?:record-form|record-edit-form|record-view-form)|(?:lightning|force):(?:recordForm|recordEdit|recordData|recordEditForm|recordViewForm))\b/g;
+const FIELD_ELEMENT_RE = /<lightning-(?:input|output)-field\b/g;
+
+/**
+ * Every tag matching `startRe` (the `<name` part), up to its first `>`. Linear: the `>` is found with indexOf
+ * and the scan resumes after it, so there is no backtracking over long or unterminated tags.
+ */
+function tagsMatching(markup: string, startRe: RegExp): string[] {
+  const tags: string[] = [];
+  startRe.lastIndex = 0;
+  for (let m = startRe.exec(markup); m; m = startRe.exec(markup)) {
+    const end = markup.indexOf('>', m.index + m[0].length);
+    if (end < 0) break;
+    tags.push(markup.slice(m.index, end + 1));
+    startRe.lastIndex = end + 1;
+  }
+  return tags;
+}
 
 const escapeRe = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
@@ -945,19 +943,19 @@ const attr = (element: string, names: string[]): string | undefined => {
 /** Markup with record forms: literal `object-api-name`, `fields="A,B"`, and `<lightning-input-field field-name>`. */
 function scanForms(markup: string, use: Use): void {
   const objects = new Set<string>();
-  for (const el of markup.matchAll(FORM_ELEMENT_RE)) {
-    const object = attr(el[0], ['object-api-name', 'objectApiName', 'sObjectName']);
+  for (const el of tagsMatching(markup, FORM_ELEMENT_RE)) {
+    const object = attr(el, ['object-api-name', 'objectApiName', 'sObjectName']);
     if (!object) continue;
     use.object(object);
     objects.add(object);
-    const fields = attr(el[0], ['fields']);
+    const fields = attr(el, ['fields']);
     for (const f of fields?.split(',') ?? []) if (PLAIN_FIELD_RE.test(f.trim())) use.field(object, f.trim());
   }
   // Field elements only when the file has exactly one literal form object to attach them to.
   if (objects.size !== 1) return;
   const [object] = [...objects];
-  for (const el of markup.matchAll(FIELD_ELEMENT_RE)) {
-    const field = attr(el[0], ['field-name']);
+  for (const el of tagsMatching(markup, FIELD_ELEMENT_RE)) {
+    const field = attr(el, ['field-name']);
     if (field && PLAIN_FIELD_RE.test(field)) use.field(object, field);
   }
 }
@@ -971,7 +969,8 @@ function scanVisualforce(source: string, use: Use): void {
   for (const m of source.matchAll(new RegExp(`\\{!\\s*${object}\\.(\\w+)\\s*\\}`, 'gi'))) use.field(object, m[1]);
 }
 
-const AURA_TYPE_RE = /<aura:attribute\b[^>]*\btype\s*=\s*"(\w+__c)"/g;
+const AURA_ATTRIBUTE_RE = /<aura:attribute\b/g;
+const AURA_TYPE_RE = /\btype\s*=\s*"(\w+__c)"/;
 const AURA_DESIGN_OBJECT_RE = /<sfdc:object>\s*(\w+)\s*<\/sfdc:object>/g;
 
 const codeExtractors: Record<string, Extractor> = {
@@ -1000,7 +999,10 @@ const codeExtractors: Record<string, Extractor> = {
     for (const file of component.walkContent()) {
       const text = /\.(cmp|app|design)$/.test(file) ? read(file) : '';
       if (!text) continue;
-      for (const m of text.matchAll(AURA_TYPE_RE)) code.object(m[1]);
+      for (const tag of tagsMatching(text, AURA_ATTRIBUTE_RE)) {
+        const m = AURA_TYPE_RE.exec(tag);
+        if (m) code.object(m[1]);
+      }
       for (const m of text.matchAll(AURA_DESIGN_OBJECT_RE)) code.object(m[1]);
       scanForms(text, code);
     }

@@ -1189,4 +1189,93 @@ describe('seed usage extractors', () => {
       }
     });
   });
+
+  describe('linear-time scans and query shape', () => {
+    const FAST_MS = 500;
+    const timed = (fn: () => void): number => {
+      const t = Date.now();
+      fn();
+      return Date.now() - t;
+    };
+    const scanAura = (text: string): Recorder => run('AuraDefinitionBundle', 'B', { walk: [file('x.cmp', text)] }).code;
+    const scanHtml = (text: string): Recorder =>
+      run('LightningComponentBundle', 'B', { walk: [file('x.html', text)] }).code;
+
+    it('form, field and aura markup scans stay fast on unterminated tags (~400 KB)', () => {
+      const forms = '<lightning-record-form '.repeat(18_000);
+      const fields = '<lightning-input-field '.repeat(18_000);
+      const aura = '<aura:attribute '.repeat(25_000);
+      expect(timed(() => scanHtml(forms))).toBeLessThan(FAST_MS);
+      expect(timed(() => scanHtml(fields))).toBeLessThan(FAST_MS);
+      expect(timed(() => scanAura(aura))).toBeLessThan(FAST_MS);
+      // many starts, one far `>`: each tag consumes the rest, so still linear
+      expect(timed(() => scanHtml(`${forms}>`))).toBeLessThan(FAST_MS);
+    });
+
+    it('markup scans still read attributes on long inputs', () => {
+      const pad = '<div></div>'.repeat(20_000);
+      const r = scanHtml(
+        `${pad}<lightning-record-form object-api-name="Car__c" fields="A__c"></lightning-record-form>`
+      );
+      expect([...r.objects]).toEqual(['Car__c']);
+      expect(fieldsOf(r, 'Car__c')).toEqual(['A__c']);
+      expect([...scanAura(`${pad}<aura:attribute name="c" type="Car__c"/>`).objects]).toEqual(['Car__c']);
+    });
+
+    it('TYPEOF handling is linear and a TYPEOF without END keeps the text', () => {
+      expect(timed(() => splitSelect(`Name, ${'TYPEOF '.repeat(125_000)}`))).toBeLessThan(FAST_MS);
+      expect(splitSelect('Name, TYPEOF What WHEN Account THEN Phone ELSE Name END, Industry')).toEqual([
+        'Name',
+        'Industry'
+      ]);
+    });
+
+    it('a huge dynamic SOQL literal is scanned in linear time without dropping content', () => {
+      const fieldsList = Array.from({ length: 60_000 }, (_, i) => `F${i}__c`).join(', ');
+      const src = `String q = 'SELECT ${fieldsList} FROM Big__c'; Database.query(q);`;
+      const r = recorder();
+      expect(timed(() => scanApex(src, r))).toBeLessThan(FAST_MS * 2);
+      expect([...r.objects]).toEqual(['Big__c']);
+      expect(r.fields.get('Big__c')!.has('F59999__c')).toBe(true);
+      const typeofs = `String q = 'SELECT ${'TYPEOF '.repeat(140_000)} FROM Big__c';`;
+      expect(timed(() => scanApex(typeofs, recorder()))).toBeLessThan(FAST_MS * 2);
+    });
+
+    it('does not read prose starting with Select/Find as dynamic SOQL', () => {
+      for (const text of [
+        "System.debug('Select at least one record from the list');",
+        "String m = 'Find the record in the list'; "
+      ]) {
+        const r = recorder();
+        scanApex(text, r);
+        expect([...r.objects]).toEqual([]);
+      }
+    });
+
+    it('still reads real dynamic queries, by shape or by call', () => {
+      const a = recorder();
+      scanApex("String q = 'SELECT Id, Name FROM Account WHERE Id = :x'; ", a);
+      expect([...a.objects]).toEqual(['Account']);
+      const b = recorder();
+      scanApex("Database.query('SELECT Name FROM thing');", b);
+      expect([...b.objects]).toEqual(['thing']);
+      const c = recorder();
+      scanApex("List<List<SObject>> r = Search.query('FIND {x} RETURNING Contact(Email)');", c);
+      expect([...c.objects]).toEqual(['Contact']);
+    });
+
+    it('reads a lowercase target, direct or held in a variable', () => {
+      const a = recorder();
+      scanApex("String q = 'select id from account'; Database.query(q);", a);
+      expect([...a.objects]).toEqual(['account']);
+      const b = recorder();
+      scanApex("String q = 'select id, name from contact where id = :x'; List<SObject> r = Database.query(q);", b);
+      expect([...b.objects]).toEqual(['contact']);
+    });
+
+    it('descendants handles a huge sibling list without a RangeError', () => {
+      const root = { x: Array.from({ length: 300_000 }, () => 'v') };
+      expect(descendants(root, 'x')).toHaveLength(300_000);
+    });
+  });
 });

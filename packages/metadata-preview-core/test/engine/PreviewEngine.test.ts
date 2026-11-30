@@ -477,6 +477,10 @@ describe('PreviewEngine', () => {
       frontdoorUrl: 'https://example.salesforce.com/secur/frontdoor.jsp',
       orgId: 'org'
     });
+
+    // Host turns seeding off: the option is forwarded as stepConfigs.seedData.
+    await engine.preview({ filePath: '/foo.cls', seedData: { enabled: false } });
+    expect(setupSpy).toHaveBeenLastCalledWith(true, { seedData: { enabled: false } });
   });
 
   it('surfaces BOTH sourceOrgId and orgId on an ok result when the record carries a source org', async () => {

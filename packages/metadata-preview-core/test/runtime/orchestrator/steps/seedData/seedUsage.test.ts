@@ -336,21 +336,28 @@ describe('scanProjectUsage loading', () => {
     expect(l.warn).toHaveBeenCalledWith(expect.stringContaining('exceeds'));
   });
 
-  it('skips a symlink when the host has no realPath, but still reads a real file next to it', async () => {
-    const target = join(root, 'force-app/other/target.txt');
-    mkdirSync(dirname(target), { recursive: true });
-    writeFileSync(target, 'public class T { void f(){ List<Contact> a = [SELECT Name FROM Contact]; } }');
-    write(
-      'force-app/classes/Real.cls',
-      'public class Real { void f(){ List<Account> a = [SELECT Name FROM Account]; } }'
-    );
-    write('force-app/classes/Real.cls-meta.xml', `<ApexClass ${NS}><apiVersion>62.0</apiVersion></ApexClass>`);
-    if (!trySymlink(target, join(root, 'force-app/classes/Link.cls'))) return;
-    write('force-app/classes/Link.cls-meta.xml', `<ApexClass ${NS}><apiVersion>62.0</apiVersion></ApexClass>`);
-    const usage = await scanProjectUsage([join(root, 'force-app')], createNodeProjectFiles({ realPath: undefined }));
-    expect(usage.standardObjects).toContain('account');
-    expect(usage.standardObjects).not.toContain('contact');
-  });
+  it.each([['realPath'], ['statPath']] as const)(
+    'fails closed: reads no file when the host has readFile but no %s',
+    async missing => {
+      write(
+        'force-app/classes/Real.cls',
+        'public class Real { void f(){ List<Account> a = [SELECT Name FROM Account]; } }'
+      );
+      write('force-app/classes/Real.cls-meta.xml', `<ApexClass ${NS}><apiVersion>62.0</apiVersion></ApexClass>`);
+      const readFile = jest.fn(
+        async () => 'public class Real { void f(){ List<Account> a = [SELECT Name FROM Account]; } }'
+      );
+      const l = logger();
+      const usage = await scanProjectUsage(
+        [join(root, 'force-app')],
+        createNodeProjectFiles({ [missing]: undefined, readFile }),
+        l
+      );
+      expect(readFile).not.toHaveBeenCalled();
+      expect(usage.standardObjects).toEqual([]);
+      expect(l.warn).toHaveBeenCalledWith(expect.stringContaining('statPath/realPath'));
+    }
+  );
 
   describe.each([
     // A host listing that does NOT refuse links (the reader must still contain them).
@@ -389,14 +396,57 @@ describe('scanProjectUsage loading', () => {
       expect(usage.standardObjects).toContain('account');
       expect(usage.standardObjects).not.toContain('contact');
     });
+
+    it('skips a file reached through a symlinked directory that leaves the source roots', async () => {
+      write('force-app/classes/Plain.cls', cls('Opportunity'));
+      write('force-app/classes/Plain.cls-meta.xml', apexMeta);
+      // outside/ holds real files; force-app/linked is a directory link to it. The files themselves are not links.
+      const outsideDir = join(root, 'outside');
+      mkdirSync(outsideDir, { recursive: true });
+      writeFileSync(join(outsideDir, 'Esc.cls'), cls('Contact'));
+      writeFileSync(join(outsideDir, 'Esc.cls-meta.xml'), apexMeta);
+      if (!trySymlink(outsideDir, join(root, 'force-app/linked'), 'dir')) return;
+      const usage = await scanProjectUsage([join(root, 'force-app')], make());
+      expect(usage.standardObjects).toContain('opportunity');
+      expect(usage.standardObjects).not.toContain('contact');
+    });
   });
 
-  it('stops listing at the cap and keeps the tail out of the scan', async () => {
+  it('asks the host for one past the cap', async () => {
     write('force-app/objects/Car__c/Car__c.object-meta.xml', `<CustomObject ${NS}/>`);
     const listFiles = jest.fn(async () => [join(root, 'force-app/objects/Car__c/Car__c.object-meta.xml')]);
     await scanProjectUsage([join(root, 'force-app')], createNodeProjectFiles({ listFiles }));
     // The host is asked for one more than the cap, so an over-cap tree is still detectable.
     expect(listFiles.mock.calls[0]).toEqual([[join(root, 'force-app')], MAX_SCAN_FILES + 1]);
+  });
+
+  it('over the cap, scans object folders first, cuts the path-order tail, and warns', async () => {
+    write('force-app/objects/Car__c/Car__c.object-meta.xml', `<CustomObject ${NS}/>`);
+    write(
+      'force-app/workflows/Lead.workflow-meta.xml',
+      `<Workflow ${NS}><rules><fullName>R</fullName><criteriaItems><field>Lead.Industry</field><operation>equals</operation><value>x</value></criteriaItems></rules></Workflow>`
+    );
+    write('force-app/aaa/Cut.flow-meta.xml', `<Flow ${NS}><start><object>Case</object></start></Flow>`);
+    const junk = Array.from({ length: MAX_SCAN_FILES - 1 }, (_, i) =>
+      join(root, `force-app/junk/f${String(i).padStart(6, '0')}.txt`)
+    );
+    // MAX_SCAN_FILES + 2 files. The object file is listed last; the workflow sorts after the junk.
+    const listed = [
+      join(root, 'force-app/workflows/Lead.workflow-meta.xml'),
+      ...junk,
+      join(root, 'force-app/objects/Car__c/Car__c.object-meta.xml')
+    ];
+    expect(listed.length).toBe(MAX_SCAN_FILES + 1);
+    const l = logger();
+    const usage = await scanProjectUsage(
+      [join(root, 'force-app')],
+      createNodeProjectFiles({ listFiles: async () => listed }),
+      l
+    );
+    expect(l.warn).toHaveBeenCalledWith(expect.stringContaining('object folders first'));
+    expect(usage.customObjects).toEqual(['car__c']);
+    // Cut: sorted after 'junk', beyond the cap.
+    expect(usage.standardObjects).not.toContain('lead');
   });
 
   it('still picks up Workflow field refs on the listFiles path (virtual tree reads empty contents)', async () => {
@@ -580,6 +630,55 @@ describe('scanProjectUsage loading', () => {
     expect(l.warn).not.toHaveBeenCalled();
   });
 
+  describe.each([
+    ['email', 'email/Folder/T.email-meta.xml'],
+    ['document', 'documents/Folder/D.document-meta.xml'],
+    ['asset', 'contentassets/A.asset-meta.xml'],
+    ['site', 'sites/S.site-meta.xml'],
+    ['unknown type', 'widgets/W.widget-meta.xml']
+  ])('orphan %s meta file', (_label, rel) => {
+    it('costs only its own directory, not the scan', async () => {
+      write('force-app/objects/Car__c/Car__c.object-meta.xml', `<CustomObject ${NS}/>`);
+      write('force-app/flows/F.flow-meta.xml', `<Flow ${NS}><start><object>Case</object></start></Flow>`);
+      write(`force-app/${rel}`, `<Orphan ${NS}/>`);
+      // The unknown type has nothing for SDR to reject, so make SDR throw on it like it does for the real orphans.
+      const orig = ComponentSet.fromSource.bind(ComponentSet);
+      jest.spyOn(ComponentSet, 'fromSource').mockImplementation((input: any) => {
+        const tree = input.tree;
+        if (tree?.exists(join(root, `force-app/${rel}`))) throw new Error('orphan boom');
+        return orig(input);
+      });
+      const listFiles = async () => [
+        join(root, 'force-app/objects/Car__c/Car__c.object-meta.xml'),
+        join(root, 'force-app/flows/F.flow-meta.xml'),
+        join(root, `force-app/${rel}`)
+      ];
+      const l = logger();
+      const usage = await scanProjectUsage([join(root, 'force-app')], createNodeProjectFiles({ listFiles }), l);
+      expect(usage.customObjects).toEqual(['car__c']);
+      expect(usage.standardObjects).toEqual(['case']);
+      expect(l.warn).toHaveBeenCalledWith(expect.stringContaining(dirname(join(root, `force-app/${rel}`))));
+    });
+  });
+
+  it('retries per source root: one bad root does not cost the other', async () => {
+    write('force-app/objects/Car__c/Car__c.object-meta.xml', `<CustomObject ${NS}/>`);
+    write('other/widgets/W.widget-meta.xml', `<Orphan ${NS}/>`);
+    const bad = join(root, 'other/widgets/W.widget-meta.xml');
+    const orig = ComponentSet.fromSource.bind(ComponentSet);
+    jest.spyOn(ComponentSet, 'fromSource').mockImplementation((input: any) => {
+      if (input.tree?.exists(bad)) throw new Error('orphan boom');
+      return orig(input);
+    });
+    const listFiles = async () => [join(root, 'force-app/objects/Car__c/Car__c.object-meta.xml'), bad];
+    const usage = await scanProjectUsage(
+      [join(root, 'force-app'), join(root, 'other')],
+      createNodeProjectFiles({ listFiles }),
+      logger()
+    );
+    expect(usage.customObjects).toEqual(['car__c']);
+  });
+
   it('still scans when one root has no listed files', async () => {
     write('force-app/objects/Car__c/Car__c.object-meta.xml', `<CustomObject ${NS}/>`);
     mkdirSync(join(root, 'empty-app'), { recursive: true });
@@ -676,7 +775,7 @@ describe('scanProjectUsage memory, abort and caps', () => {
         while (waiting.length > 0) waiting.pop()!();
       }
       const b = await pending;
-      expect(b.customObjects).toEqual(a.customObjects);
+      expect(b).toEqual(a);
       expect(a.customObjects).toHaveLength(12);
     });
 
@@ -703,6 +802,40 @@ describe('scanProjectUsage memory, abort and caps', () => {
       };
       await scanProjectUsage([join(root, 'force-app')], createNodeProjectFiles({ readFile }), undefined, ac.signal);
       expect(reads).toBeLessThan(60);
+    });
+
+    it('does not queue every component: an abort early on stops later waves', async () => {
+      for (let i = 0; i < 300; i++) {
+        write(`force-app/classes/C${i}.cls`, 'public class C {}');
+        write(`force-app/classes/C${i}.cls-meta.xml`, `<ApexClass ${NS}><apiVersion>62.0</apiVersion></ApexClass>`);
+      }
+      const ac = new AbortController();
+      let reads = 0;
+      const readFile = async (): Promise<string> => {
+        if (++reads === 3) ac.abort();
+        await Promise.resolve();
+        return '';
+      };
+      await scanProjectUsage([join(root, 'force-app')], createNodeProjectFiles({ readFile }), undefined, ac.signal);
+      expect(reads).toBeLessThan(40);
+    });
+
+    it('counts how often source names each object, never from Profile or PermissionSet', async () => {
+      write(
+        'force-app/classes/C.cls',
+        'public class C { void f(){ a = [SELECT Name FROM Real__c]; b = [SELECT Id FROM Real__c]; c = [SELECT Id FROM Account]; } }'
+      );
+      write('force-app/classes/C.cls-meta.xml', `<ApexClass ${NS}><apiVersion>62.0</apiVersion></ApexClass>`);
+      write(
+        'force-app/permissionsets/P.permissionset-meta.xml',
+        `<PermissionSet ${NS}><objectPermissions><object>Real__c</object></objectPermissions><objectPermissions><object>Contact</object></objectPermissions></PermissionSet>`
+      );
+      const usage = await scanProjectUsage([join(root, 'force-app')], createNodeProjectFiles());
+      expect(usage.objectUseCounts.get('real__c')).toBeGreaterThanOrEqual(2);
+      expect(usage.objectUseCounts.get('real__c')).toBeGreaterThan(usage.objectUseCounts.get('account') ?? 0);
+      expect(usage.objectUseCounts.get('account')).toBeGreaterThanOrEqual(1);
+      expect(usage.objectUseCounts.has('contact')).toBe(false);
+      expect([...usage.objectUseCounts.keys()].sort()).toEqual(['account', 'real__c']);
     });
 
     it('counts @IsTest classes as no usage', async () => {

@@ -10,7 +10,7 @@ import {
   PREVIEW_TEMPORARILY_UNAVAILABLE_CODE,
   PREVIEW_TEMPORARILY_UNAVAILABLE_MESSAGE
 } from '../../sdk/previewOrgErrors';
-import { convertTo15CharId, convertTo18CharId } from '../utils/utils';
+import { convertTo15CharId, convertTo18CharId, messageOf } from '../utils/utils';
 import { PREVIEW_ORG_POLL_TIMEOUT_MS, PREVIEW_ORG_POLL_FREQUENCY_MS } from './previewOrgPollConfig';
 
 type PreviewOrgInfoRecord = {
@@ -112,7 +112,7 @@ export const createOrg = async (
           .sobject('PreviewOrgInfo')
           .retrieve(recordId)) as unknown as PreviewOrgInfoRecord;
       } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
+        const msg = messageOf(err);
         if (/ETIMEDOUT|ENOTFOUND|ECONNRESET|socket hang up/.test(msg)) {
           logger.debug('Transient network error while polling; continuing', { recordId });
           return { completed: false };
@@ -206,9 +206,9 @@ export const createOrg = async (
       error
     );
     const wrapped = new Error(
-      `Preview org ${previewOrgInfo.PreviewOrg} was created but failed to save locally: ${
-        error instanceof Error ? error.message : String(error)
-      }. Manual cleanup may be required.`
+      `Preview org ${previewOrgInfo.PreviewOrg} was created but failed to save locally: ${messageOf(
+        error
+      )}. Manual cleanup may be required.`
     );
     if (error instanceof Error) {
       (wrapped as Error & { cause?: unknown }).cause = error;

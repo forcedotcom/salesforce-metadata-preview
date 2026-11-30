@@ -1,8 +1,18 @@
 import * as path from 'path';
 import * as fs from 'fs';
 import * as vscode from 'vscode';
-import { IProjectFiles, isPathInside, type ILogger, type ProjectFileStat } from '@salesforce/metadata-preview-core';
+import type { IProjectFiles, ILogger, ProjectFileStat } from '@salesforce/metadata-preview-core';
 import { DEFAULT_PROJECT_SOURCE } from '../constants/constants';
+
+/**
+ * True when `file` is `root` or lies under it. Uses `path.relative`, so it is correct for
+ * trailing or mixed separators, a filesystem root, and prefix-sharing siblings
+ * (`/proj` vs `/proj-other`). Case is folded by `path.win32` itself, never on POSIX.
+ */
+const isPathInside = (root: string, file: string): boolean => {
+  const rel = path.relative(root, file);
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
+};
 
 /**
  * Read the project's source roots from `sfdx-project.json` `packageDirectories`.
@@ -181,22 +191,8 @@ export function getPackageDirectories(
   return unique.length > 0 ? unique : fallback();
 }
 
-/** Directories read in parallel per level by {@link VSCodeProjectFiles.listFiles}. */
+/** Directories read in parallel per batch by {@link VSCodeProjectFiles.listFiles}. */
 const LIST_FILES_CONCURRENCY = 8;
-
-/** Map `items` with at most `limit` calls in flight; results keep the input order. */
-async function mapWithLimit<T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
-  const results: R[] = new Array(items.length);
-  let next = 0;
-  const worker = async (): Promise<void> => {
-    while (next < items.length) {
-      const i = next++;
-      results[i] = await fn(items[i]);
-    }
-  };
-  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
-  return results;
-}
 
 /**
  * VS Code host implementation of {@link IProjectFiles}.
@@ -248,7 +244,19 @@ export class VSCodeProjectFiles implements IProjectFiles {
     return [...names];
   }
 
+  /** Reads a file whose real path (symlinks resolved) is inside the workspace; throws otherwise. */
   async readFile(filePath: string): Promise<string> {
+    const folder = vscode.workspace.workspaceFolders?.[0];
+    if (!folder) {
+      throw new Error('No workspace folder open');
+    }
+    const [realRoot, realFile] = await Promise.all([
+      fs.promises.realpath(folder.uri.fsPath),
+      fs.promises.realpath(filePath)
+    ]);
+    if (!isPathInside(realRoot, realFile)) {
+      throw new Error(`Refusing to read a file outside the workspace: ${filePath}`);
+    }
     return fs.promises.readFile(filePath, 'utf-8');
   }
 
@@ -271,25 +279,30 @@ export class VSCodeProjectFiles implements IProjectFiles {
    * Every file under the package roots (recursive, files only). `node_modules` and
    * `.git` are skipped. Symlinks are followed only when their real path stays inside
    * the workspace root, and a visited-realpath set stops loops. Unreadable
-   * directories are skipped. The walk goes level by level: directories of one level are
-   * read in parallel (at most {@link LIST_FILES_CONCURRENCY} at a time), then their
-   * results are applied in order, so the output and the loop guard do not depend on
-   * I/O timing.
+   * directories are skipped (a failure other than ENOENT is logged). The walk goes level by
+   * level: the directories of a level are read in batches of {@link LIST_FILES_CONCURRENCY}
+   * in parallel, and each batch is applied in order, so the output and the loop guard do not
+   * depend on I/O timing. No further batch is read once `limit` is reached. A directory
+   * whose real path was already visited is not read again.
    *
-   * Traversal order: breadth first. Roots in the order given, then each level's
-   * directories in discovery order; entries of a directory are sorted by name. Within
-   * the output, files of shallower directories come first. When `limit` is given, the
-   * walk stops reading further levels once `limit` files are collected, and the result
-   * is the first `limit` files in that order.
+   * Traversal order: breadth first, but object folders go first. Roots in the order given, then each
+   * level's directories in discovery order; entries of a directory are sorted by name. Directories
+   * named `objects`, their child folders and those folders' `fields` subfolders are walked to the
+   * end before any other pending directory, so object and field files survive a cap. When `limit`
+   * is given, the walk stops once `limit` files are collected, and the result is the first `limit`
+   * files in that order.
    */
   async listFiles(roots: string[], limit = Infinity): Promise<string[]> {
     const folder = vscode.workspace.workspaceFolders?.[0];
     let realRoot: string | undefined;
     try {
       realRoot = folder ? await fs.promises.realpath(folder.uri.fsPath) : undefined;
-    } catch {
+    } catch (error) {
+      this.logger?.warn(`listFiles: could not resolve the workspace root, listing nothing. ${String(error)}`);
       realRoot = undefined;
     }
+    const out: string[] = [];
+    const visited = new Set<string>();
     const inside = (p: string): boolean => !!realRoot && isPathInside(realRoot, p);
     type Listing = { real: string; entries: Array<{ full: string; isDir: boolean }> };
     // Real path plus the usable entries of one directory (symlinks resolved and confined); undefined when unreadable.
@@ -298,9 +311,12 @@ export class VSCodeProjectFiles implements IProjectFiles {
       let dirents: fs.Dirent[];
       try {
         real = await fs.promises.realpath(dir);
-        if (!inside(real)) return undefined;
+        if (!inside(real) || visited.has(real)) return undefined;
         dirents = await fs.promises.readdir(dir, { withFileTypes: true });
-      } catch {
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+          this.logger?.warn(`listFiles: skipping unreadable directory ${dir}. ${String(error)}`);
+        }
         return undefined;
       }
       const entries: Listing['entries'] = [];
@@ -325,22 +341,33 @@ export class VSCodeProjectFiles implements IProjectFiles {
       }
       return { real, entries };
     };
-    const out: string[] = [];
-    const visited = new Set<string>();
-    let level = roots;
-    while (level.length > 0) {
-      const listings = await mapWithLimit(level, LIST_FILES_CONCURRENCY, read);
-      const next: string[] = [];
-      for (const listing of listings) {
-        if (!listing || visited.has(listing.real)) continue;
-        visited.add(listing.real);
-        for (const { full, isDir } of listing.entries) {
-          if (isDir) next.push(full);
-          else if (out.length < limit) out.push(full);
-        }
+    // Depth below an `objects` folder: 0 = objects, 1 = an object folder, 2 = its `fields`. Undefined elsewhere.
+    type Pending = { dir: string; objDepth?: number };
+    const childDepth = (name: string, parent?: number): number | undefined =>
+      name === 'objects' ? 0 : parent === 0 ? 1 : parent === 1 && name === 'fields' ? 2 : undefined;
+    let objectLevel: Pending[] = [];
+    let otherLevel: Pending[] = roots.map(dir => ({ dir }));
+    while ((objectLevel.length > 0 || otherLevel.length > 0) && out.length < limit) {
+      const fromObjects = objectLevel.length > 0;
+      const level = fromObjects ? objectLevel : otherLevel;
+      const nextObjects: Pending[] = [];
+      const nextOthers: Pending[] = [];
+      for (let i = 0; i < level.length && out.length < limit; i += LIST_FILES_CONCURRENCY) {
+        const batch = level.slice(i, i + LIST_FILES_CONCURRENCY);
+        const listings = await Promise.all(batch.map(p => read(p.dir)));
+        listings.forEach((listing, j) => {
+          if (!listing || visited.has(listing.real)) return;
+          visited.add(listing.real);
+          for (const { full, isDir } of listing.entries) {
+            if (isDir) {
+              const objDepth = childDepth(path.basename(full), batch[j].objDepth);
+              (objDepth === undefined ? nextOthers : nextObjects).push({ dir: full, objDepth });
+            } else if (out.length < limit) out.push(full);
+          }
+        });
       }
-      if (out.length >= limit) break;
-      level = next;
+      objectLevel = nextObjects;
+      otherLevel = fromObjects ? [...otherLevel, ...nextOthers] : nextOthers;
     }
     return out;
   }

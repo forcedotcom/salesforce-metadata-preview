@@ -47,48 +47,6 @@ describe('scanProjectUsage metadata types', () => {
     expect(usage.definedObjects).toEqual([]);
   });
 
-  it('types custom fields for the local fallback and skips the rest', async () => {
-    const field = (name: string, body: string): void =>
-      write(`objects/Car__c/fields/${name}.field-meta.xml`, xml('CustomField', `<fullName>${name}</fullName>${body}`));
-    field('Txt__c', '<type>Text</type><length>40</length>');
-    field('Area__c', '<type>LongTextArea</type><length>32768</length>');
-    field('Mail__c', '<type>Email</type>');
-    field('Qty__c', '<type>Number</type><precision>5</precision><scale>0</scale>');
-    field('Price__c', '<type>Currency</type><precision>10</precision><scale>2</scale>');
-    field('Pct__c', '<type>Percent</type><precision>5</precision><scale>1</scale>');
-    field('Dec__c', '<type>Number</type><precision>8</precision><scale>3</scale>');
-    field('Day__c', '<type>Date</type>');
-    field('When__c', '<type>DateTime</type>');
-    field('Pick__c', '<type>Picklist</type>');
-    field('Flag__c', '<type>Checkbox</type>');
-    field('Auto__c', '<type>AutoNumber</type>');
-    field('Calc__c', '<type>Number</type><precision>5</precision><scale>0</scale><formula>1+1</formula>');
-    const defs = (await scan()).localFields.get('car__c')!;
-    expect(defs.get('txt__c')).toEqual({ kind: 'string', length: 40 });
-    expect(defs.get('area__c')).toEqual({ kind: 'string', length: 32768 });
-    expect(defs.get('qty__c')).toEqual({ kind: 'int', precision: 5 });
-    expect(defs.get('price__c')).toEqual({ kind: 'currency', precision: 10, scale: 2 });
-    expect(defs.get('pct__c')).toEqual({ kind: 'percent', precision: 5, scale: 1 });
-    expect(defs.get('dec__c')).toEqual({ kind: 'double', precision: 8, scale: 3 });
-    expect(defs.get('day__c')).toEqual({ kind: 'date' });
-    expect(defs.get('when__c')).toEqual({ kind: 'datetime' });
-    for (const k of ['mail__c', 'pick__c', 'flag__c', 'auto__c', 'calc__c']) expect(defs.has(k)).toBe(false);
-  });
-
-  it('reads the Name field type from the CustomObject', async () => {
-    write(
-      'objects/Car__c/Car__c.object-meta.xml',
-      xml('CustomObject', '<label>Car</label><nameField><label>Car No</label><type>AutoNumber</type></nameField>')
-    );
-    write(
-      'objects/Van__c/Van__c.object-meta.xml',
-      xml('CustomObject', '<label>Van</label><nameField><label>Name</label><type>Text</type></nameField>')
-    );
-    const usage = await scan();
-    expect(usage.localNameTypes.get('car__c')).toBe('AutoNumber');
-    expect(usage.localNameTypes.get('van__c')).toBe('Text');
-  });
-
   it('reports objects defined in the project separately from referenced ones', async () => {
     write('objects/Car__c/Car__c.object-meta.xml', xml('CustomObject', '<label>Car</label>'));
     write('triggers/T.trigger', 'trigger T on Ghost__c (before insert) {}');

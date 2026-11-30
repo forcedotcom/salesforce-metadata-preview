@@ -7,9 +7,11 @@ import { PreviewResult, PreviewProvisionResult, PreviewDeployResult, PreviewAppU
 import { isPreviewOrgError } from '../sdk/previewOrgErrors';
 import { OrgManager } from '../runtime/orgManager/orgManager';
 import { PreviewOrchestrator } from '../runtime/orchestrator/previewOrchestrator';
+import { SeedDataConfig } from '../runtime/orchestrator/contracts/setupStepConfig';
 import { StepName } from '../runtime/orchestrator/steps/stepNameEnum';
 import { PluginManager } from '../runtime/pluginManager';
 import { OrgUtilsImpl } from '../runtime/utils/orgUtilsImpl';
+import { messageOf } from '../runtime/utils/utils';
 
 /**
  * Map a pipeline error into a `failed` {@link PreviewResult}. When the error is
@@ -188,7 +190,7 @@ export class PreviewEngine {
    * home page. When `filePath` is present, behavior is unchanged: `findPlugin`
    * resolves the file-backed plugin, guarding `no-plugin` when none matches.
    */
-  async preview({ filePath }: { filePath?: string }): Promise<PreviewResult> {
+  async preview({ filePath, seedData }: { filePath?: string; seedData?: SeedDataConfig }): Promise<PreviewResult> {
     if (filePath === undefined) {
       // No-file invocation → home-page preview. The home plugin ignores the
       // file argument, so pass an empty string; the shared runner provisions
@@ -203,7 +205,7 @@ export class PreviewEngine {
         this.ui.showError('Preview is unavailable: the home-page plugin is not registered');
         return { status: 'no-plugin' };
       }
-      return this.runPreview(homePlugin, '');
+      return this.runPreview(homePlugin, '', seedData);
     }
 
     const plugin = this.findPlugin(filePath);
@@ -212,7 +214,7 @@ export class PreviewEngine {
       return { status: 'no-plugin' };
     }
 
-    return this.runPreview(plugin, filePath);
+    return this.runPreview(plugin, filePath, seedData);
   }
 
   /**
@@ -220,7 +222,7 @@ export class PreviewEngine {
    * the file-backed path and the no-file home path route here so the org
    * setup, stage reporting, URL resolution, and failure mapping stay identical.
    */
-  private async runPreview(plugin: PreviewPlugin, filePath: string): Promise<PreviewResult> {
+  private async runPreview(plugin: PreviewPlugin, filePath: string, seedData?: SeedDataConfig): Promise<PreviewResult> {
     // Hold the run's org IDs at function scope so a throw AFTER a successful
     // provision (the URL/frontdoor resolution below lands in the catch, past the
     // point `outcome` is in scope) still carries them onto the failed result,
@@ -229,7 +231,10 @@ export class PreviewEngine {
     let sourceOrgId: string | undefined;
     let orgId: string | undefined;
     try {
-      const outcome = await this.orchestrator.setupPreviewOrg(plugin.metadata.assignPermsets ?? false);
+      const assignPermsets = plugin.metadata.assignPermsets ?? false;
+      const outcome = seedData
+        ? await this.orchestrator.setupPreviewOrg(assignPermsets, { seedData })
+        : await this.orchestrator.setupPreviewOrg(assignPermsets);
       if (!outcome.ok) {
         // Carry the typed classification out so the host can route on
         // code/retryable; falls back to the failing step's message (`reason`) so
@@ -414,7 +419,7 @@ export class PreviewEngine {
         );
       } catch (mintError) {
         this.logger.info('Frontdoor mint unavailable; returning stable appUrl without auto-auth', {
-          reason: mintError instanceof Error ? mintError.message : String(mintError)
+          reason: messageOf(mintError)
         });
       }
 

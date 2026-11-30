@@ -6,9 +6,9 @@ import { symlinkSync } from 'node:fs';
  * Returns false in those cases so the caller can return early (a skip, not a failure); any
  * other error is rethrown.
  */
-export const trySymlink = (target: string, linkPath: string): boolean => {
+export const trySymlink = (target: string, linkPath: string, type?: 'dir' | 'file'): boolean => {
   try {
-    symlinkSync(target, linkPath);
+    symlinkSync(target, linkPath, type);
     return true;
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;

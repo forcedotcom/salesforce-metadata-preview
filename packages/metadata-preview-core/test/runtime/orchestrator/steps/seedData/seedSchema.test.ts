@@ -3,7 +3,6 @@ import {
   DescribeSObjectLike,
   DESCRIBE_BUDGET_FACTOR,
   buildSeedObjects,
-  localSeedObject,
   lookupTarget,
   toSeedObject
 } from '../../../../../src/runtime/orchestrator/steps/seedData/seedSchema';
@@ -327,14 +326,56 @@ describe('buildSeedObjects', () => {
   });
 
   it('honors the object cap', async () => {
+    const logger = createStubLogger();
     const capped = await buildSeedObjects(
       { describe: jest.fn(async (name: string) => lookup(name)) } as unknown as Connection,
       usage(['car__c'], ['contact']),
-      2,
+      1,
+      logger
+    );
+    // Contact is trimmed; Car__c's required parent Lot__c is pulled in beyond the cap.
+    expect(capped.map(o => o.name).sort()).toEqual(['car__c', 'lot__c']);
+    expect(logger.warn).toHaveBeenCalledWith('Seed object cap (1) reached; not seeding: contact');
+  });
+
+  it('keeps the more-used object under the cap over an alphabetically earlier one', async () => {
+    const describe = jest.fn(async (name: string) => lookup(name));
+    const out = await buildSeedObjects(
+      { describe } as unknown as Connection,
+      { ...usage(['car__c'], ['contact']), objectUseCounts: new Map([['Contact', 5]]) },
+      1,
       createStubLogger()
     );
-    // Car__c's required parent Lot__c is pulled in beyond the cap of 2: 3 objects.
-    expect(capped.map(o => o.name).sort()).toEqual(['car__c', 'contact', 'lot__c']);
+    expect(describe.mock.calls.map(c => c[0])).toContain('contact');
+    expect(out.map(o => o.name)).toEqual(['contact']);
+  });
+
+  it('exempts a required parent the project already queued from the cap', async () => {
+    const out = await buildSeedObjects(
+      { describe: jest.fn(async (name: string) => lookup(name)) } as unknown as Connection,
+      // Cap 1: Car__c is first by name; Lot__c is queued behind it but required by Car__c.
+      usage(['car__c', 'lot__c']),
+      1,
+      createStubLogger()
+    );
+    expect(out.map(o => o.name).sort()).toEqual(['car__c', 'lot__c']);
+  });
+
+  it('fills a required polymorphic lookup that includes User with the user, and pulls no other target', async () => {
+    const d: Record<string, DescribeSObjectLike> = {
+      w__c: {
+        name: 'W__c',
+        label: 'W',
+        createable: true,
+        fields: [text('Name'), { ...ref('Who__c', 'x', true), referenceTo: ['Account', 'User'] }]
+      },
+      account: describes.Account
+    };
+    const describe = jest.fn(async (n: string) => d[n]);
+    const out = await buildSeedObjects({ describe } as unknown as Connection, usage(['w__c']), 200, createStubLogger());
+    expect(describe.mock.calls.map(c => c[0])).toEqual(['w__c']);
+    expect(out[0].references).toEqual([]);
+    expect(out[0].userReferences).toEqual(['Who__c']);
   });
 
   it('pulls required parents transitively, beyond the cap', async () => {
@@ -456,7 +497,7 @@ describe('buildSeedObjects', () => {
     });
   });
 
-  it('falls back to a source-built schema for a custom object describe cannot find, and skips a standard one', async () => {
+  it('skips objects whose describe fails, with no local fallback schema', async () => {
     const logger = createStubLogger();
     const describe = jest.fn(async (name: string) => {
       if (name === 'ghost__c' || name === 'contact') throw new Error('NOT_FOUND');
@@ -464,32 +505,13 @@ describe('buildSeedObjects', () => {
     });
     const objects = await buildSeedObjects(
       { describe } as unknown as Connection,
-      {
-        ...usage(['ghost__c'], ['contact'], ['ghost__c'], { ghost__c: ['color__c', 'name', 'standardthing'] }),
-        localFields: new Map([['ghost__c', new Map([['color__c', { kind: 'string' as const, length: 20 }]])]])
-      },
+      usage(['ghost__c', 'car__c'], ['contact'], ['ghost__c']),
       200,
       logger
     );
-    expect(objects.map(o => o.name)).toEqual(['ghost__c']);
-    expect(objects[0].fields.map(f => f.name)).toEqual(['Name', 'color__c']);
+    expect(objects.map(o => o.name)).not.toContain('ghost__c');
+    expect(logger.warn).toHaveBeenCalledWith('Skipping ghost__c: describe failed: NOT_FOUND');
     expect(logger.warn).toHaveBeenCalledWith('Skipping contact: describe failed: NOT_FOUND');
-  });
-
-  it('does not build a local schema for an undefined custom object whose describe fails', async () => {
-    const logger = createStubLogger();
-    const describe = jest.fn(async (name: string) => {
-      if (name === 'ns__thing__c') throw new Error('NOT_FOUND');
-      return lookup(name);
-    });
-    const objects = await buildSeedObjects(
-      { describe } as unknown as Connection,
-      usage(['ns__thing__c', 'car__c'], [], ['car__c']),
-      200,
-      logger
-    );
-    expect(objects.map(o => o.name)).not.toContain('ns__thing__c');
-    expect(logger.warn).toHaveBeenCalledWith('Skipping ns__thing__c: describe failed: NOT_FOUND');
   });
 
   it('does not log the cap warning after an abort', async () => {
@@ -514,22 +536,6 @@ describe('buildSeedObjects', () => {
     expect(logger.warn).not.toHaveBeenCalled();
   });
 
-  it('wires a lookup to a source-built object', async () => {
-    const describe = jest.fn(async (name: string) => {
-      if (name === 'lot__c') throw new Error('NOT_FOUND');
-      return lookup(name);
-    });
-    const objects = await buildSeedObjects(
-      { describe } as unknown as Connection,
-      usage(['car__c'], [], ['car__c', 'lot__c']),
-      200,
-      createStubLogger()
-    );
-    const car = objects.find(o => o.name === 'car__c')!;
-    expect(car.references.map(r => r.target)).toContain('lot__c');
-    expect(objects.map(o => o.name)).toContain('lot__c');
-  });
-
   it('logs a failed standard describe as text, not an error object', async () => {
     const logger = createStubLogger();
     const describe = jest.fn(async () => {
@@ -537,47 +543,6 @@ describe('buildSeedObjects', () => {
     });
     await buildSeedObjects({ describe } as unknown as Connection, usage([], ['contact']), 200, logger);
     expect(logger.warn).toHaveBeenCalledWith('Skipping contact: describe failed: no access');
-  });
-});
-
-describe('localSeedObject', () => {
-  it('has a required Name and only custom fields from source', () => {
-    const o = localSeedObject(
-      'Ghost__c',
-      new Set(['color__c', 'name', 'rating']),
-      new Map([['color__c', { kind: 'string' as const, length: 20 }]])
-    );
-    expect(o.fields.map(f => f.name)).toEqual(['Name', 'color__c']);
-    expect(o.fields[0].required).toBe(true);
-    expect(o.references).toEqual([]);
-  });
-
-  it('omits Name when it is AutoNumber and keeps it for Text', () => {
-    const fields = new Map([['color__c', { kind: 'string' as const, length: 20 }]]);
-    const auto = localSeedObject('Ghost__c', new Set(['color__c']), fields, 'AutoNumber');
-    expect(auto.fields.map(f => f.name)).toEqual(['color__c']);
-    const text = localSeedObject('Ghost__c', new Set(['color__c']), fields, 'Text');
-    expect(text.fields.map(f => f.name)).toEqual(['Name', 'color__c']);
-  });
-
-  it('uses local typed definitions and drops fields without one', () => {
-    const o = localSeedObject(
-      'Ghost__c',
-      new Set(['qty__c', 'day__c', 'txt__c', 'pick__c', 'none__c']),
-      new Map([
-        ['qty__c', { kind: 'double' as const, precision: 8, scale: 2 }],
-        ['day__c', { kind: 'date' as const }],
-        ['txt__c', { kind: 'string' as const, length: 40 }]
-      ])
-    );
-    const by = (n: string) => o.fields.find(f => f.name === n);
-    expect(by('qty__c')).toMatchObject({ kind: 'double', precision: 8, scale: 2, required: false });
-    expect(by('day__c')?.kind).toBe('date');
-    expect(by('txt__c')).toMatchObject({ kind: 'string', length: 40 });
-    // Unknown or unmodeled types (picklist, checkbox, lookup, formula, roll-up, ...) are dropped, not defaulted to text.
-    expect(by('pick__c')).toBeUndefined();
-    expect(by('none__c')).toBeUndefined();
-    expect(o.fields.map(f => f.name)).toEqual(['Name', 'day__c', 'qty__c', 'txt__c']);
   });
 });
 
@@ -730,6 +695,64 @@ describe('fields the seeder cannot or may not write', () => {
   it('does not force the controller in for a non-writable dependent', () => {
     const o = toSeedObject(dep({ nillable: false, createable: false }), new Set(['Thing__c']), new Set(['zone__c']));
     expect(o.fields.map(x => x.name)).toEqual([]);
+  });
+
+  it('drops a dependent whose controller has no active values', () => {
+    const o = toSeedObject(
+      dep({ nillable: false }, { picklistValues: [{ value: 'A', active: false }] }),
+      new Set(['Thing__c'])
+    );
+    expect(o.fields.map(x => x.name)).toEqual([]);
+  });
+
+  it('treats "__proto__" and "constructor" picklist values as plain keys', () => {
+    const o = toSeedObject(
+      {
+        name: 'Thing__c',
+        label: 'Thing',
+        createable: true,
+        fields: [
+          f('Region__c', 'picklist', {
+            picklistValues: [
+              { value: '__proto__', active: true },
+              { value: 'constructor', active: true }
+            ]
+          }),
+          f('Zone__c', 'picklist', {
+            dependentPicklist: true,
+            controllerName: 'Region__c',
+            picklistValues: [
+              { value: '__proto__', active: true, validFor: 'gA==' },
+              { value: 'constructor', active: true, validFor: 'QA==' }
+            ]
+          })
+        ]
+      },
+      new Set(['Thing__c'])
+    );
+    const rules = o.fields.find(x => x.name === 'Zone__c')!.validFor!;
+    expect(Object.prototype.hasOwnProperty.call(rules, '__proto__')).toBe(true);
+    expect(rules['__proto__']).toEqual(['__proto__']);
+    expect(rules['constructor']).toEqual(['constructor']);
+  });
+
+  it('warns about a required field of an unsupported kind and keeps the object', () => {
+    const logger = createStubLogger();
+    const o = toSeedObject(
+      {
+        name: 'Thing__c',
+        label: 'Thing',
+        createable: true,
+        fields: [f('Name', 'string'), f('Big__c', 'long', { nillable: false }), f('Opt__c', 'long')]
+      },
+      new Set(['Thing__c']),
+      undefined,
+      logger
+    );
+    expect(o.fields.map(x => x.name)).toEqual(['Name']);
+    expect(logger.warn).toHaveBeenCalledTimes(1);
+    expect((logger.warn as jest.Mock).mock.calls[0][0]).toContain('Thing__c.Big__c');
+    expect((logger.warn as jest.Mock).mock.calls[0][0]).toContain('"long"');
   });
 
   it('does not add a non-createable controller and drops the dependency', () => {

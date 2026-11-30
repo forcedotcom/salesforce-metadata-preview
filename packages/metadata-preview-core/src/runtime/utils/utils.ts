@@ -115,3 +115,6 @@ const SECRET_PATTERNS: ReadonlyArray<readonly [RegExp, string]> = [
 export function scrubSecrets(value: string): string {
   return SECRET_PATTERNS.reduce((acc, [pattern, replacement]) => acc.replace(pattern, replacement), value);
 }
+
+/** Message of an unknown thrown value: `error.message` for an Error, else its string form. */
+export const messageOf = (e: unknown): string => (e instanceof Error ? e.message : String(e));

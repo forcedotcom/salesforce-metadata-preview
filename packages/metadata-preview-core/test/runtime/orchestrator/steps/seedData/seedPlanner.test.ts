@@ -159,4 +159,46 @@ describe('planSeedOrder', () => {
     expect(plan.order.at(-1)).toBe('X');
     expect(plan.order).toHaveLength(objs.length);
   });
+
+  it('keeps the shared-ancestor edge and defers nothing when no cycle closes', () => {
+    const plan = planSeedOrder([
+      obj('A1'),
+      obj('B1', [{ field: 'A__c', target: 'A1', required: true }]),
+      obj('C1', [{ field: 'A__c', target: 'A1', required: true }]),
+      obj('X', [
+        { field: 'B__c', target: 'B1', required: false },
+        { field: 'C__c', target: 'C1', required: false }
+      ])
+    ]);
+    expect(plan.deferred).toEqual([]);
+    expect(plan.dropped).toEqual([]);
+    expect(plan.order).toEqual(['A1', 'B1', 'C1', 'X']);
+    expect(plan.insertReferences.get('X')).toEqual([
+      { field: 'B__c', target: 'B1', required: false },
+      { field: 'C__c', target: 'C1', required: false }
+    ]);
+  });
+
+  it('defers the optional edge that closes a cycle through a shared ancestor, with exact refs', () => {
+    const plan = planSeedOrder([
+      obj('A1', [{ field: 'X__c', target: 'X', required: false }]),
+      obj('B1', [{ field: 'A__c', target: 'A1', required: true }]),
+      obj('C1', [{ field: 'A__c', target: 'A1', required: true }]),
+      obj('X', [
+        { field: 'B__c', target: 'B1', required: true },
+        { field: 'C__c', target: 'C1', required: true }
+      ])
+    ]);
+    expect(plan.deferred).toEqual([{ object: 'A1', field: 'X__c', target: 'X' }]);
+    expect(plan.order).toEqual(['A1', 'B1', 'C1', 'X']);
+    expect(plan.insertReferences.get('A1')).toEqual([]);
+  });
+
+  it('returns an empty plan for no objects', () => {
+    const plan = planSeedOrder([]);
+    expect(plan.order).toEqual([]);
+    expect(plan.dropped).toEqual([]);
+    expect(plan.deferred).toEqual([]);
+    expect(plan.insertReferences.size).toBe(0);
+  });
 });

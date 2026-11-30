@@ -2,6 +2,7 @@ import { BaseSetupStep } from '../../base/baseSetupStep';
 import { SetupContext, SetupStepResult } from '../../contracts/setupContext';
 import { SeedDataConfig } from '../../contracts/setupStepConfig';
 import { StepName } from '../stepNameEnum';
+import { messageOf } from '../../../utils/utils';
 
 /**
  * Setup step that fills the preview org with generated sample records for the
@@ -20,6 +21,11 @@ export class SeedDataStep extends BaseSetupStep {
   shouldExecute(context: SetupContext): boolean {
     if (!context.connection || !context.record) return false;
 
+    if (this.getStepConfig<SeedDataConfig>(context)?.enabled === false) {
+      this.log(context).info('Skipping data seeding - disabled by the host');
+      return false;
+    }
+
     if (context.record.isSeedDone === true) {
       this.log(context).info('Skipping data seeding - already done for this org');
       return false;
@@ -32,13 +38,13 @@ export class SeedDataStep extends BaseSetupStep {
     const validationError = this.requireConnection(context);
     if (validationError) return validationError;
 
-    return this.createSuccessResult('No objects to seed', { inserted: 0 });
+    return this.createBestEffortResult('skipped', 'No objects to seed', { inserted: 0, succeeded: 0, failed: 0 });
   }
 
   /** Never fails the run: the reason goes to the log and the step reports success. */
   protected handleError(error: unknown, context: SetupContext, duration: number): SetupStepResult {
-    const reason = error instanceof Error ? error.message : String(error);
+    const reason = messageOf(error);
     this.log(context).warn(`Data seeding failed; continuing without sample data: ${reason} (${duration}ms)`);
-    return this.createSuccessResult(`Data seeding failed: ${reason}`);
+    return this.createBestEffortResult('failed', `Data seeding failed: ${reason}`, { succeeded: 0, failed: 0 });
   }
 }
