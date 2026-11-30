@@ -113,6 +113,18 @@ export const BLOCKED_STANDARD_OBJECTS = new Set([
   'setupaudittrail'
 ]);
 
+/**
+ * Standard objects that cannot be seeded from generated data alone (a required parent record
+ * that seeding never creates). Never queued or pulled in as parents. Value is the reason.
+ */
+export const UNSEEDABLE_STANDARD_OBJECTS: ReadonlyMap<string, string> = new Map([
+  ['pricebookentry', 'needs a standard price'],
+  ['opportunitylineitem', 'needs a PricebookEntry'],
+  ['orderitem', 'needs a PricebookEntry'],
+  ['quotelineitem', 'needs a PricebookEntry'],
+  ['campaignmember', 'needs a Lead or Contact']
+]);
+
 /** Objects and fields the project uses, read from its source. All names are lowercased (API names are case-insensitive). */
 export interface ProjectUsage {
   /** Custom objects (`__c`) the project defines or references. */
@@ -130,6 +142,8 @@ export interface ProjectUsage {
    * and when describe fails the writes fail too.
    */
   objectUseCounts: ReadonlyMap<string, number>;
+  /** Objects the project uses that cannot be seeded, with the reason. Lowercased names, sorted. */
+  unseedable?: Array<{ name: string; reason: string }>;
 }
 
 /** How the seeder treats an sObject API name. */
@@ -151,7 +165,8 @@ export function isCustomName(name: string): boolean {
 export function seedObjectKind(name: string): SeedObjectKind {
   const lower = name.toLowerCase();
   if (isCustomName(lower)) return 'custom';
-  if (!lower.includes('__') && !BLOCKED_STANDARD_OBJECTS.has(lower)) return 'standard';
+  if (!lower.includes('__') && !BLOCKED_STANDARD_OBJECTS.has(lower) && !UNSEEDABLE_STANDARD_OBJECTS.has(lower))
+    return 'standard';
   return 'excluded';
 }
 
@@ -613,6 +628,10 @@ export async function scanProjectUsage(
     standardObjects: sorted.filter(n => seedObjectKind(n) === 'standard'),
     definedObjects: sorted.filter(n => defined.has(n)),
     fieldsInUse: fields,
-    objectUseCounts: useCounts
+    objectUseCounts: useCounts,
+    unseedable: sorted.flatMap(name => {
+      const reason = UNSEEDABLE_STANDARD_OBJECTS.get(name);
+      return reason ? [{ name, reason }] : [];
+    })
   };
 }

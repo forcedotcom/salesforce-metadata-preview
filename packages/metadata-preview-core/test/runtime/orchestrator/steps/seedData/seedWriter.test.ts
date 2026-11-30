@@ -1,7 +1,11 @@
 import { Connection } from '@salesforce/core';
 import { planSeedOrder } from '../../../../../src/runtime/orchestrator/steps/seedData/seedPlanner';
 import { SeedObject, SeedRecord } from '../../../../../src/runtime/orchestrator/steps/seedData/seedTypes';
-import { WriteOptions, writeSeedRecords } from '../../../../../src/runtime/orchestrator/steps/seedData/seedWriter';
+import {
+  MAX_PICKLIST_RETRIES,
+  WriteOptions,
+  writeSeedRecords
+} from '../../../../../src/runtime/orchestrator/steps/seedData/seedWriter';
 import { createStubLogger } from '../../../../helpers/loggerTestUtils';
 
 const obj = (name: string, refs: SeedObject['references'] = [], extra: Partial<SeedObject> = {}): SeedObject => ({
@@ -790,5 +794,132 @@ describe('short result arrays, timeout and org limits', () => {
     const { results } = await write(connection, [pl], { Case: rows('a', 'b') }, { ...options, regenerate: () => ({}) });
     expect(calls).toHaveLength(1);
     expect(results[0]).toMatchObject({ inserted: 0, failed: 2 });
+  });
+});
+
+describe('error-code retries', () => {
+  const caseObj = obj('Case', [{ field: 'AccountId', target: 'Account', required: false }], {
+    fields: [
+      { name: 'Name', label: 'Name', kind: 'string', required: true },
+      { name: 'Subject', label: 'Subject', kind: 'string', required: true },
+      { name: 'Note__c', label: 'Note', kind: 'string', required: false }
+    ]
+  });
+  const account = obj('Account');
+
+  /** Account rows succeed. Case rows with `Bad` set fail with `code` naming `fields`; others succeed. */
+  const go = async (
+    target: SeedObject,
+    code: string,
+    fields: string[],
+    regenerate: WriteOptions['regenerate'],
+    extra: Partial<WriteOptions> = {},
+    row: SeedRecord = { Name: 'c', Subject: 's', Note__c: 'n', Bad: true }
+  ) => {
+    const calls: Array<Array<Record<string, unknown>>> = [];
+    let n = 0;
+    const connection = {
+      sobject: (name: string) => ({
+        create: jest.fn(async (recs: Array<Record<string, unknown>>) => {
+          if (name === 'Case') calls.push(recs);
+          return recs.map(r =>
+            name === 'Case' && r.Bad
+              ? { success: false, errors: [{ statusCode: code, message: 'nope', fields }] }
+              : { success: true, id: `${name}-${++n}` }
+          );
+        })
+      })
+    } as unknown as Connection;
+    const objects = [account, target];
+    const results = await writeSeedRecords(
+      connection,
+      planSeedOrder(objects),
+      new Map(objects.map(o => [o.name, o])),
+      new Map([
+        ['Account', rows('a')],
+        ['Case', [row]]
+      ]),
+      { ...options, regenerate, ...extra },
+      createStubLogger()
+    );
+    return { r: results.find(x => x.object === 'Case')!, calls };
+  };
+  const fresh = (): SeedRecord => ({ Subject: 'fresh', Bad: undefined });
+
+  it('REQUIRED_FIELD_MISSING on a planned ref sets it from the parent ids', async () => {
+    // An optional lookup that was left unset (fill ratio 0) turns out to be required by the org.
+    const { r, calls } = await go(caseObj, 'REQUIRED_FIELD_MISSING', ['AccountId'], undefined, {
+      optionalLookupFillRatio: 0
+    });
+    expect(calls[0][0]).not.toHaveProperty('AccountId');
+    expect(calls[1][0]).toMatchObject({ AccountId: 'Account-1' });
+    expect(r.failed).toBe(1);
+  });
+
+  it('REQUIRED_FIELD_MISSING on a field regenerates it once', async () => {
+    const regenerate = jest.fn(fresh);
+    const { r, calls } = await go(caseObj, 'REQUIRED_FIELD_MISSING', ['Subject'], regenerate);
+    expect(regenerate).toHaveBeenCalledWith(caseObj, expect.objectContaining({ Name: 'c' }), ['Subject']);
+    expect(calls[1]).toEqual([expect.objectContaining({ Subject: 'fresh' })]);
+    expect(r).toMatchObject({ inserted: 1, failed: 0 });
+  });
+
+  it('FIELD_FILTER_VALIDATION_EXCEPTION drops an optional ref', async () => {
+    const { r, calls } = await go(caseObj, 'FIELD_FILTER_VALIDATION_EXCEPTION', ['AccountId'], undefined);
+    expect(calls[0][0]).toHaveProperty('AccountId');
+    expect(calls[1][0]).not.toHaveProperty('AccountId');
+    expect(r.inserted).toBe(0);
+  });
+
+  it('FIELD_FILTER_VALIDATION_EXCEPTION on a non-ref is not retried', async () => {
+    const { r, calls } = await go(caseObj, 'FIELD_FILTER_VALIDATION_EXCEPTION', ['Subject'], jest.fn(fresh));
+    expect(calls).toHaveLength(1);
+    expect(r.failed).toBe(1);
+  });
+
+  it('does not retry FIELD_CUSTOM_VALIDATION_EXCEPTION', async () => {
+    const regenerate = jest.fn(fresh);
+    const { r, calls } = await go(caseObj, 'FIELD_CUSTOM_VALIDATION_EXCEPTION', ['Note__c'], regenerate);
+    expect(calls).toHaveLength(1);
+    expect(regenerate).not.toHaveBeenCalled();
+    expect(r.failed).toBe(1);
+  });
+
+  it('does not retry an error that names no fields', async () => {
+    const regenerate = jest.fn(fresh);
+    const { r, calls } = await go(caseObj, 'REQUIRED_FIELD_MISSING', [], regenerate);
+    expect(calls).toHaveLength(1);
+    expect(regenerate).not.toHaveBeenCalled();
+    expect(r.failed).toBe(1);
+  });
+
+  it('resends a row at most MAX_PICKLIST_RETRIES times and never inserts it twice', async () => {
+    const { r, calls } = await go(caseObj, 'REQUIRED_FIELD_MISSING', ['Subject'], () => ({ Subject: 'x' }));
+    expect(calls).toHaveLength(1 + MAX_PICKLIST_RETRIES);
+    expect(r).toMatchObject({ inserted: 0, failed: 1 });
+    expect(r.firstError).toContain('REQUIRED_FIELD_MISSING');
+  });
+
+  it('a limit code still stops the run', async () => {
+    const connection = {
+      sobject: () => ({
+        create: jest.fn(async (recs: unknown[]) =>
+          recs.map(() => ({
+            success: false,
+            errors: [{ statusCode: 'STORAGE_LIMIT_EXCEEDED', message: 'full', fields: ['Subject'] }]
+          }))
+        )
+      })
+    } as unknown as Connection;
+    const regenerate = jest.fn(fresh);
+    await writeSeedRecords(
+      connection,
+      planSeedOrder([caseObj]),
+      new Map([['Case', caseObj]]),
+      new Map([['Case', rows('c')]]),
+      { ...options, regenerate },
+      createStubLogger()
+    );
+    expect(regenerate).not.toHaveBeenCalled();
   });
 });

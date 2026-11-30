@@ -48,8 +48,13 @@ describe('SeedDataStep', () => {
   let root: string;
   let query: jest.Mock;
 
-  const usage = (customObjects: string[] = ['Car__c'], standardObjects: string[] = []) => ({
+  const usage = (
+    customObjects: string[] = ['Car__c'],
+    standardObjects: string[] = [],
+    unseedable: Array<{ name: string; reason: string }> = []
+  ) => ({
     customObjects,
+    unseedable,
     standardObjects,
     definedObjects: customObjects,
     fieldsInUse: new Map(),
@@ -155,6 +160,7 @@ describe('SeedDataStep', () => {
         expect.anything(),
         200,
         expect.anything(),
+        expect.anything(),
         expect.anything()
       );
       await new SeedDataStep().execute(
@@ -164,6 +170,7 @@ describe('SeedDataStep', () => {
         expect.anything(),
         expect.anything(),
         7,
+        expect.anything(),
         expect.anything(),
         expect.anything()
       );
@@ -253,13 +260,36 @@ describe('SeedDataStep', () => {
       }
     });
 
+    it('logs each unseedable object and passes them as caveats', async () => {
+      mockScan.mockResolvedValue(usage(['Car__c'], [], [{ name: 'pricebookentry', reason: 'needs a standard price' }]));
+      const context = createContext();
+      const result = await new SeedDataStep().execute(context);
+      expect(context.logger.child('x').info).toHaveBeenCalledWith(
+        expect.stringContaining('pricebookentry: needs a standard price')
+      );
+      expect(result.detail).toEqual(['Not seeding pricebookentry: needs a standard price']);
+    });
+
+    it('logs and reports objects left out because every record type was dropped', async () => {
+      mockBuild.mockImplementation(async (_c, _u, _m, _l, _s, skipped) => {
+        skipped?.push('Case');
+        return [seedObject('Car__c')];
+      });
+      const context = createContext();
+      const result = await new SeedDataStep().execute(context);
+      expect(context.logger.child('x').info).toHaveBeenCalledWith('Not seeding Case: every record type was dropped');
+      expect(result.detail).toEqual(['Not seeding Case: every record type was dropped']);
+    });
+
     it('warns about objects dropped for a required lookup cycle', async () => {
       const a = { ...seedObject('A'), references: [{ field: 'B__c', target: 'B', required: true }] };
       const b = { ...seedObject('B'), references: [{ field: 'A__c', target: 'A', required: true }] };
       mockBuild.mockResolvedValue([a, b]);
       const context = createContext();
       await new SeedDataStep().execute(context);
-      expect(context.logger.child('x').warn).toHaveBeenCalledWith(expect.stringContaining('B'));
+      expect(context.logger.child('x').warn).toHaveBeenCalledWith(
+        expect.stringContaining('required lookup cycle or unseedable parent')
+      );
     });
 
     // The schema step is mocked here, so this covers only the step's own code: it never queries.

@@ -339,7 +339,9 @@ export async function buildSeedObjects(
   },
   maxObjects: number,
   logger: ILogger,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  /** Receives the names of objects left out because every record type was dropped. */
+  skippedForRecordTypes?: string[]
 ): Promise<SeedObject[]> {
   // Nothing may be seeded: no describes, and no cap warning for a deliberate zero.
   if (maxObjects <= 0) return [];
@@ -475,11 +477,91 @@ export async function buildSeedObjects(
     }
     described.push(obj);
   }
-  return described;
+  return withRecordTypePicklists(connection, described, logger, signal, skippedForRecordTypes);
+}
+
+/**
+ * Narrow each object's picklists per record type from `layouts()`, in waves of
+ * {@link DESCRIBE_CONCURRENCY}. A failed call warns and keeps the object-wide values. An object whose
+ * custom record types are all dropped is left out, so the planner drops its required children too.
+ */
+async function withRecordTypePicklists(
+  connection: Connection,
+  objects: SeedObject[],
+  logger: ILogger,
+  signal?: AbortSignal,
+  skippedNames?: string[]
+): Promise<SeedObject[]> {
+  const withTypes = objects.filter(o => (o.recordTypeIds ?? []).length > 0);
+  const skipped = new Set<SeedObject>();
+  for (let i = 0; i < withTypes.length && !signal?.aborted; i += DESCRIBE_CONCURRENCY) {
+    const wave = withTypes.slice(i, i + DESCRIBE_CONCURRENCY);
+    // An async wrapper turns a synchronous throw into a rejection too.
+    const results = await Promise.allSettled(
+      wave.map(async o => (await connection.sobject(o.name).layouts()) as unknown as DescribeLayoutsLike)
+    );
+    results.forEach((result, j) => {
+      const obj = wave[j];
+      if (result.status === 'rejected') {
+        logger.warn(
+          `Could not read record type picklists for ${obj.name} (${messageOf(result.reason)}); keeping all values`
+        );
+        return;
+      }
+      narrowByRecordType(obj, result.value, logger);
+      if (obj.recordTypeIds!.length === 0) {
+        logger.warn(`Skipping ${obj.name}: every record type was dropped`);
+        skipped.add(obj);
+        skippedNames?.push(obj.name);
+      }
+    });
+  }
+  return objects.filter(o => !skipped.has(o));
 }
 
 /** 15-char form of an id, so 15 and 18-char ids compare equal. */
 const id15 = (id: string): string => id.slice(0, 15);
+
+/** The slice of a describe layouts result the seeder reads: per record type picklist values. */
+export interface DescribeLayoutsLike {
+  recordTypeMappings?: Array<{
+    recordTypeId: string;
+    picklistsForRecordType?: Array<{ picklistName: string; picklistValues?: Array<{ value: string }> }>;
+  }>;
+}
+
+/**
+ * Limit each record type's picklist values to what the layouts allow. A field the mapping does
+ * not list keeps all values. A record type left with no value for a required picklist is dropped.
+ */
+function narrowByRecordType(obj: SeedObject, layouts: DescribeLayoutsLike, logger: ILogger): void {
+  const picklists = obj.fields.filter(f => f.picklistValues && (f.kind === 'picklist' || f.kind === 'multipicklist'));
+  const mappings = new Map((layouts.recordTypeMappings ?? []).map(m => [id15(m.recordTypeId), m]));
+  const narrowed: Record<string, Record<string, string[]>> = {};
+  const kept: string[] = [];
+  for (const rt of obj.recordTypeIds ?? []) {
+    const allowed = new Map(
+      (mappings.get(id15(rt))?.picklistsForRecordType ?? []).map(p => [
+        p.picklistName,
+        new Set((p.picklistValues ?? []).map(v => v.value))
+      ])
+    );
+    const values: Record<string, string[]> = {};
+    for (const f of picklists) {
+      const ok = allowed.get(f.name);
+      if (ok) values[f.name] = f.picklistValues!.filter(v => ok.has(v));
+    }
+    const empty = picklists.find(f => f.required && values[f.name]?.length === 0);
+    if (empty) {
+      logger.warn(`Dropping record type ${rt} of ${obj.name}: no allowed value for required picklist ${empty.name}`);
+      continue;
+    }
+    kept.push(rt);
+    if (Object.keys(values).length > 0) narrowed[rt] = values;
+  }
+  obj.recordTypeIds = kept;
+  if (Object.keys(narrowed).length > 0) obj.recordTypePicklists = narrowed;
+}
 
 /**
  * With Person Accounts on, some Account record types are person types; business

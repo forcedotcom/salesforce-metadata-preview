@@ -871,3 +871,83 @@ describe('regeneratePicklists dedupe against the run', () => {
     expect(next).toEqual({ Status: 'A' });
   });
 });
+
+describe('record type picklists', () => {
+  const { regeneratePicklists, createFaker } = jest.requireActual(
+    '../../../../../src/runtime/orchestrator/steps/seedData/seedGenerator'
+  );
+  const object: SeedObject = {
+    name: 'case',
+    label: 'Case',
+    references: [],
+    recordTypeIds: ['rtA', 'rtB'],
+    recordTypePicklists: { rtA: { Status: ['A1', 'A2'] }, rtB: { Status: ['B1'] } },
+    fields: [
+      field({ name: 'Subject', kind: 'string', length: 40 }),
+      field({ name: 'Status', kind: 'picklist', required: true, picklistValues: ['A1', 'A2', 'B1', 'X'] })
+    ]
+  };
+  const gen = (o: SeedObject, count = 6, onShortfall?: jest.Mock) =>
+    generateSeedRecords([o], new Map([[o.name, count]]), createStubLogger(), { seed: 3, onShortfall }).get(o.name)!;
+
+  it('gives row k the record type ids[k % n] and only its picklist values', () => {
+    gen(object).forEach((row, k) => {
+      const rt = object.recordTypeIds![k % 2];
+      expect(row.RecordTypeId).toBe(rt);
+      expect(object.recordTypePicklists![rt].Status).toContain(row.Status);
+    });
+  });
+
+  it('keeps row and record type aligned after a shortfall', () => {
+    // 'Subject' is unique and 1 char long: only a few distinct values, so rows get dropped.
+    const tight: SeedObject = {
+      ...object,
+      fields: [field({ name: 'Subject', kind: 'string', length: 1, unique: true }), object.fields[1]]
+    };
+    const onShortfall = jest.fn();
+    const rows = gen(tight, 60, onShortfall);
+    expect(onShortfall).toHaveBeenCalled();
+    rows.forEach((row, k) => {
+      const rt = tight.recordTypeIds![k % 2];
+      expect(row.RecordTypeId).toBe(rt);
+      expect(tight.recordTypePicklists![rt].Status).toContain(row.Status);
+    });
+  });
+
+  it('leaves objects without narrowed values alone', () => {
+    const plain: SeedObject = { ...object, recordTypePicklists: undefined };
+    gen(plain).forEach(row => expect(plain.fields[1].picklistValues).toContain(row.Status));
+  });
+
+  it('regeneratePicklists draws only from the row record type', () => {
+    for (let s = 1; s <= 10; s++) {
+      const next = regeneratePicklists(createFaker(s), object, { Subject: 'x', Status: 'A1', RecordTypeId: 'rtA' }, [
+        'Status'
+      ]);
+      if (next.Status !== undefined) expect(['A1', 'A2']).toContain(next.Status);
+    }
+  });
+
+  it('keeps a dependent picklist valid inside the view', () => {
+    const dep: SeedObject = {
+      ...object,
+      recordTypeIds: ['rtA'],
+      recordTypePicklists: { rtA: { Tier: ['Gold'] } },
+      fields: [
+        field({ name: 'Region', kind: 'picklist', required: true, picklistValues: ['East', 'West'] }),
+        field({
+          name: 'Tier',
+          kind: 'picklist',
+          required: true,
+          picklistValues: ['Gold', 'Basic'],
+          controller: 'Region',
+          validFor: { Gold: ['East'], Basic: ['West'] }
+        })
+      ]
+    };
+    gen(dep).forEach(row => {
+      expect(row.Tier).toBe('Gold');
+      expect(row.Region).toBe('East');
+    });
+  });
+});

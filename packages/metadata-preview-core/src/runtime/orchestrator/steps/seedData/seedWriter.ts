@@ -2,7 +2,7 @@ import { Connection } from '@salesforce/core';
 import { ILogger } from '../../../../sdk/logger';
 import { messageOf } from '../../../utils/utils';
 import { SeedPlan } from './seedPlanner';
-import { SeedObject, SeedRecord } from './seedTypes';
+import { SeedObject, SeedRecord, SeedReference } from './seedTypes';
 
 /** sObject Collections ceiling per call. */
 const CHUNK_SIZE = 200;
@@ -65,6 +65,9 @@ export interface WriteOptions {
 export const MAX_PICKLIST_RETRIES = 2;
 const PICKLIST_ERROR = 'INVALID_OR_NULL_FOR_RESTRICTED_PICKLIST';
 const DUPLICATE_ERROR = 'DUPLICATE_VALUE';
+const REQUIRED_MISSING = 'REQUIRED_FIELD_MISSING';
+const FILTER_ERROR = 'FIELD_FILTER_VALIDATION_EXCEPTION';
+const DEGRADE_CODES = [REQUIRED_MISSING, FILTER_ERROR];
 /** Org-wide limits: more writes would fail the same way (or, for the daily request limit, can't succeed). */
 const LIMIT_CODES = ['STORAGE_LIMIT_EXCEEDED', 'REQUEST_LIMIT_EXCEEDED', 'TOTAL_REQUESTS_LIMIT_EXCEEDED'];
 const NO_RESULT = 'no result returned';
@@ -113,6 +116,53 @@ function duplicateFields(result: SaveResultLike, object: SeedObject): string[] {
   return object.fields.map(f => f.name).filter(n => named.includes(n));
 }
 
+/** Errors with a degradable code that name at least one field. */
+const degradeErrors = (result: SaveResultLike): SaveError[] =>
+  (result.errors ?? []).filter(
+    (e): e is SaveError =>
+      typeof e !== 'string' && DEGRADE_CODES.includes(e.statusCode ?? e.errorCode ?? '') && !!e.fields?.length
+  );
+
+/**
+ * A new row for a rejected row, or undefined when nothing can change (no retry).
+ * - REQUIRED_FIELD_MISSING: a planned ref gets a parent id; a known field is regenerated.
+ * - FIELD_FILTER_VALIDATION_EXCEPTION: an optional ref is dropped.
+ */
+function degrade(
+  row: SeedRecord,
+  result: SaveResultLike,
+  object: SeedObject,
+  refs: SeedReference[],
+  ids: ReadonlyMap<string, string[]>,
+  options: WriteOptions
+): SeedRecord | undefined {
+  const next: SeedRecord = { ...row };
+  let changed = false;
+  for (const error of degradeErrors(result)) {
+    const code = error.statusCode ?? error.errorCode;
+    for (const name of error.fields ?? []) {
+      const ref = refs.find(r => r.field === name);
+      const field = object.fields.find(f => f.name === name);
+      const regenerate = (): void => {
+        if (!field || !options.regenerate) return;
+        Object.assign(next, options.regenerate(object, next, [name]));
+        changed = true;
+      };
+      if (code === REQUIRED_MISSING) {
+        const parents = ref ? (ids.get(ref.target) ?? []) : [];
+        if (parents.length > 0) {
+          next[name] = parents[Math.floor((options.random ?? Math.random)() * parents.length)];
+          changed = true;
+        } else regenerate();
+      } else if (ref && !ref.required) {
+        delete next[name];
+        changed = true;
+      }
+    }
+  }
+  return changed ? next : undefined;
+}
+
 /** Fields to regenerate for a rejected row. */
 const retryFields = (result: SaveResultLike, object: SeedObject): string[] =>
   isPicklistError(result) ? picklistFields(result, object) : duplicateFields(result, object);
@@ -144,6 +194,9 @@ async function create(connection: Connection, name: string, rows: SeedRecord[]):
  * - A row rejected for a restricted picklist value is retried up to {@link MAX_PICKLIST_RETRIES}
  *   times with fresh values from `options.regenerate`; only that row is resent.
  *   A row rejected as DUPLICATE_VALUE on known fields gets fresh values for just those fields, once.
+ *   A row rejected as REQUIRED_FIELD_MISSING or FIELD_FILTER_VALIDATION_EXCEPTION
+ *   on named fields is changed (see `degrade`) and resent, within
+ *   the same retry budget.
  *
  * After the inserts, the optional lookups the planner deferred are set by updating the created rows.
  *
@@ -193,6 +246,11 @@ export async function writeSeedRecords(
     const rows: SeedRecord[] = [];
 
     const refs = plan.insertReferences.get(name) ?? [];
+    // A degradable error that names a field we know: a planned ref or one of the object's fields.
+    const degradable = (r: SaveResultLike): boolean =>
+      degradeErrors(r).some(e =>
+        e.fields?.some(n => refs.some(ref => ref.field === n) || object.fields.some(f => f.name === n))
+      );
     // Does not depend on the row: a required parent with no ids fails every row once.
     const missing = refs.find(ref => ref.required && (ids.get(ref.target) ?? []).length === 0);
     if (missing) {
@@ -232,7 +290,10 @@ export async function writeSeedRecords(
           if (i >= chunk.length) return;
           limitHit ??= limitCodeOf(r);
           if (r.success && r.id) accept(r.id, chunk[i]);
-          else if (options.regenerate && (isPicklistError(r) || duplicateFields(r, object).length > 0))
+          else if (
+            (options.regenerate && (isPicklistError(r) || duplicateFields(r, object).length > 0)) ||
+            degradable(r)
+          )
             pending.push({ row: chunk[i], error: r });
           else fail(errorText(r));
         });
@@ -245,23 +306,30 @@ export async function writeSeedRecords(
         for (let i = 0; i < chunk.length; i++) fail(messageOf(error));
       }
 
-      // Retry only the rejected rows, each time with newly generated picklist values.
-      // Rows the org accepted are never resent, so nothing is created twice.
+      // Retry only the rejected rows, each time with a changed row (new values, a set parent or a
+      // dropped optional field). All retry kinds share one budget. Rows the org accepted are never
+      // resent, so nothing is created twice. A row that cannot change is not resent.
       for (let attempt = 0; attempt < MAX_PICKLIST_RETRIES && pending.length > 0 && !limitHit; attempt++) {
         if (options.signal?.aborted) break;
-        const retry = pending.map(({ row, error }) => ({
-          ...row,
-          ...options.regenerate!(object, row, retryFields(error, object))
-        }));
-        const before = pending;
+        const before: typeof pending = [];
+        for (const { row, error } of pending) {
+          const next =
+            isPicklistError(error) || duplicateFields(error, object).length > 0
+              ? options.regenerate && { ...row, ...options.regenerate(object, row, retryFields(error, object)) }
+              : degrade(row, error, object, refs, ids, options);
+          if (next) before.push({ row: next, error });
+          else fail(errorText(error));
+        }
         pending = [];
+        if (before.length === 0) break;
+        const retry = before.map(b => b.row);
         try {
           const saved = await create(connection, name, retry);
           saved.forEach((r, i) => {
             if (i >= retry.length) return;
             limitHit ??= limitCodeOf(r);
             if (r.success && r.id) accept(r.id, retry[i]);
-            else if (isPicklistError(r)) pending.push({ row: retry[i], error: r });
+            else if (isPicklistError(r) || degradable(r)) pending.push({ row: retry[i], error: r });
             else fail(errorText(r));
           });
           for (let i = saved.length; i < before.length; i++) fail(NO_RESULT);

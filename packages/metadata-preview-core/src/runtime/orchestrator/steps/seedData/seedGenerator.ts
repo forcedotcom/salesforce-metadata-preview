@@ -675,6 +675,21 @@ export function fakeValue(
   }
 }
 
+/**
+ * The object as one record type sees it: picklists hold only that type's values, and an
+ * optional picklist left with none is dropped. Without narrowed values it is the object itself.
+ */
+export function recordTypeView(object: SeedObject, recordTypeId: string | undefined): SeedObject {
+  const narrowed = recordTypeId ? object.recordTypePicklists?.[recordTypeId] : undefined;
+  if (!narrowed) return object;
+  const fields = object.fields.flatMap(f => {
+    const values = narrowed[f.name];
+    if (!values) return [f];
+    return values.length === 0 && !f.required ? [] : [{ ...f, picklistValues: values }];
+  });
+  return { ...object, fields };
+}
+
 /** One raw record for an object: optional fields are sometimes left blank. */
 export function fakeRecord(faker: Faker, object: SeedObject): SeedRecord {
   const persona = createPersona(faker);
@@ -708,6 +723,7 @@ export function regeneratePicklists(
   fields: string[],
   seenKeys: Set<string> = new Set()
 ): SeedRecord {
+  object = recordTypeView(object, row.RecordTypeId as string | undefined);
   const ownKeys = dedupeKeys(object, row);
   const picklists = object.fields.filter(f => fields.includes(f.name));
   let next: SeedRecord = {};
@@ -761,10 +777,15 @@ export function generateSeedRecords(
     const seenKeys = new Set<string>();
     options.seenKeysByObject?.set(object.name, seenKeys);
     const out: SeedRecord[] = [];
+    const recordTypes = object.recordTypeIds ?? [];
     for (let i = 0; i < count; i++) {
+      // Same pick as the writer (`index % n` over the output), so a row's picklists match its record type.
+      const rt = recordTypes.length > 0 ? recordTypes[out.length % recordTypes.length] : undefined;
+      const view = recordTypeView(object, rt);
       for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
-        const [clean] = sanitizeRecords(object, [fakeRecord(faker, object)], seenKeys, () => faker.number.float());
+        const [clean] = sanitizeRecords(view, [fakeRecord(faker, view)], seenKeys, () => faker.number.float());
         if (clean) {
+          if (rt) clean.RecordTypeId = rt;
           out.push(clean);
           break;
         }

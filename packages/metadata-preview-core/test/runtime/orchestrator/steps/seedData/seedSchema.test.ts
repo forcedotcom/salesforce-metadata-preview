@@ -937,3 +937,167 @@ describe('dependent picklist controllers', () => {
     expect(tier.validFor).toBeUndefined();
   });
 });
+
+describe('buildSeedObjects record type picklists', () => {
+  const RT1 = '012000000000001AAA';
+  const RT2 = '012000000000002AAA';
+  const field = (name: string, extra: Record<string, unknown> = {}) => ({
+    name,
+    label: name,
+    type: 'string',
+    createable: true,
+    nillable: true,
+    defaultedOnCreate: false,
+    ...extra
+  });
+  const pick = (name: string, values: string[], extra: Record<string, unknown> = {}) =>
+    field(name, { type: 'picklist', picklistValues: values.map(value => ({ value, active: true })), ...extra });
+  const rt = (recordTypeId: string) => ({ recordTypeId, available: true, master: false, active: true });
+  const usage = (names: string[] = ['Case']) => ({
+    customObjects: [],
+    standardObjects: names,
+    definedObjects: [],
+    fieldsInUse: new Map([['case', new Set(['subject', 'status', 'origin'])]])
+  });
+  const caseDescribe = (ids: string[] = [RT1, RT2]): DescribeSObjectLike => ({
+    name: 'Case',
+    label: 'Case',
+    createable: true,
+    fields: [
+      field('Subject'),
+      pick('Status', ['New', 'Working', 'Closed'], { nillable: false }),
+      pick('Origin', ['Web', 'Phone'])
+    ],
+    recordTypeInfos: ids.map(rt)
+  });
+  const mapping = (recordTypeId: string, lists: Record<string, string[]>) => ({
+    recordTypeId,
+    picklistsForRecordType: Object.entries(lists).map(([picklistName, vs]) => ({
+      picklistName,
+      picklistValues: vs.map(value => ({ value }))
+    }))
+  });
+  const run = async (layouts: jest.Mock, describes: DescribeSObjectLike[] = [caseDescribe()], signal?: AbortSignal) => {
+    const logger = createStubLogger();
+    const warn = jest.spyOn(logger, 'warn');
+    const skipped: string[] = [];
+    const objects = await buildSeedObjects(
+      {
+        describe: jest.fn(async (n: string) => describes.find(d => d.name.toLowerCase() === n)),
+        sobject: jest.fn(() => ({ layouts }))
+      } as unknown as Connection,
+      usage(describes.map(d => d.name)),
+      200,
+      logger,
+      signal,
+      skipped
+    );
+    return { objects, warn, skipped };
+  };
+
+  it('narrows values per record type in describe order, and keeps unlisted fields whole', async () => {
+    const layouts = jest.fn(async () => ({
+      recordTypeMappings: [mapping(RT1, { Status: ['Closed', 'New'] }), mapping(RT2, { Status: ['Working'] })]
+    }));
+    const { objects } = await run(layouts);
+    expect(objects[0].recordTypePicklists).toEqual({
+      [RT1]: { Status: ['New', 'Closed'] },
+      [RT2]: { Status: ['Working'] }
+    });
+    expect(objects[0].recordTypeIds).toEqual([RT1, RT2]);
+    expect(objects[0].fields.find(f => f.name === 'Origin')!.picklistValues).toEqual(['Web', 'Phone']);
+  });
+
+  it('matches 15-char and 18-char ids', async () => {
+    const layouts = jest.fn(async () => ({ recordTypeMappings: [mapping(RT1.slice(0, 15), { Origin: ['Phone'] })] }));
+    const { objects } = await run(layouts);
+    expect(objects[0].recordTypePicklists).toEqual({ [RT1]: { Origin: ['Phone'] } });
+  });
+
+  it('drops a record type whose required picklist ends up empty', async () => {
+    const layouts = jest.fn(async () => ({
+      recordTypeMappings: [mapping(RT1, { Status: [] }), mapping(RT2, { Status: ['New'] })]
+    }));
+    const { objects, warn } = await run(layouts);
+    expect(objects[0].recordTypeIds).toEqual([RT2]);
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining(RT1));
+  });
+
+  it('skips the object when every record type is dropped, and its required children with it', async () => {
+    const child: DescribeSObjectLike = {
+      name: 'Child__c',
+      label: 'Child',
+      createable: true,
+      fields: [
+        field('Name', { nillable: false }),
+        field('Case__c', { type: 'reference', nillable: false, referenceTo: ['Case'] })
+      ]
+    };
+    const layouts = jest.fn(async () => ({
+      recordTypeMappings: [mapping(RT1, { Status: [] }), mapping(RT2, { Status: [] })]
+    }));
+    const { objects, warn, skipped } = await run(layouts, [caseDescribe(), child]);
+    expect(objects.map(o => o.name)).toEqual(['child__c']);
+    expect(skipped).toEqual(['case']);
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('Skipping case'));
+    expect(planSeedOrder(objects).dropped).toEqual(['child__c']);
+  });
+
+  it('warns and keeps the object unchanged when layouts() fails, without retrying', async () => {
+    const layouts = jest.fn(async () => {
+      throw new Error('layout boom');
+    });
+    const { objects, warn } = await run(layouts);
+    expect(layouts).toHaveBeenCalledTimes(1);
+    expect(objects[0].recordTypeIds).toEqual([RT1, RT2]);
+    expect(objects[0].recordTypePicklists).toBeUndefined();
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('layout boom'));
+  });
+
+  it('makes no layouts() call without custom record types', async () => {
+    const layouts = jest.fn();
+    await run(layouts, [caseDescribe([])]);
+    expect(layouts).not.toHaveBeenCalled();
+  });
+
+  it('makes no layouts() call once aborted', async () => {
+    const layouts = jest.fn();
+    const controller = new AbortController();
+    const describe = jest.fn(async () => {
+      controller.abort();
+      return caseDescribe();
+    });
+    await buildSeedObjects(
+      { describe, sobject: jest.fn(() => ({ layouts })) } as unknown as Connection,
+      usage(),
+      200,
+      createStubLogger(),
+      controller.signal
+    );
+    expect(layouts).not.toHaveBeenCalled();
+  });
+});
+
+describe('required parent that cannot be seeded', () => {
+  it('drops OpportunityLineItem when PricebookEntry is not in the seed set', () => {
+    const oli: DescribeSObjectLike = {
+      name: 'OpportunityLineItem',
+      label: 'Opportunity Product',
+      createable: true,
+      fields: [
+        {
+          name: 'PricebookEntryId',
+          label: 'Price Book Entry',
+          type: 'reference',
+          createable: true,
+          nillable: false,
+          defaultedOnCreate: false,
+          referenceTo: ['PricebookEntry']
+        }
+      ]
+    };
+    const object = toSeedObject(oli, new Set(['opportunitylineitem']));
+    expect(object.references).toEqual([{ field: 'PricebookEntryId', target: 'pricebookentry', required: true }]);
+    expect(planSeedOrder([object]).dropped).toEqual(['opportunitylineitem']);
+  });
+});

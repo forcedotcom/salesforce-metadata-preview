@@ -105,8 +105,15 @@ export class SeedDataStep extends BaseSetupStep {
     const { fsPaths } = await context.projectFiles.getSourcePaths();
     const usage = await scanProjectUsage(fsPaths, context.projectFiles, log, abort);
     if (abort.aborted) return this.stopped(log, 0, 0);
+    const skips = (usage.unseedable ?? []).map(({ name, reason }) => `${name}: ${reason}`);
+    for (const skip of skips) log.info(`Not seeding ${skip}`);
     if (usage.customObjects.length + usage.standardObjects.length === 0) {
-      return this.createBestEffortResult('skipped', 'No objects to seed', { inserted: 0, succeeded: 0, failed: 0 });
+      return this.createBestEffortResult(
+        'skipped',
+        'No objects to seed',
+        { inserted: 0, succeeded: 0, failed: 0 },
+        caveatsOf(skips)
+      );
     }
 
     // Counts describe calls so a run where every describe failed is reported as failed, not skipped.
@@ -126,7 +133,10 @@ export class SeedDataStep extends BaseSetupStep {
             }
           : Reflect.get(target, key, receiver)
     });
-    const objects = await buildSeedObjects(counting, usage, config.maxObjects, log, abort);
+    const skippedTypes: string[] = [];
+    const objects = await buildSeedObjects(counting, usage, config.maxObjects, log, abort, skippedTypes);
+    skips.push(...skippedTypes.map(name => `${name}: every record type was dropped`));
+    for (const name of skippedTypes) log.info(`Not seeding ${name}: every record type was dropped`);
     if (abort.aborted) return this.stopped(log, 0, 0);
     if (objects.length === 0) {
       const allFailed = describes > 0 && describeFailures === describes;
@@ -143,7 +153,9 @@ export class SeedDataStep extends BaseSetupStep {
 
     const plan = planSeedOrder(objects);
     if (plan.dropped.length > 0)
-      log.warn(`Not seeding ${plan.dropped.length} object(s) with a required lookup cycle: ${plan.dropped.join(', ')}`);
+      log.warn(
+        `Not seeding ${plan.dropped.length} object(s) with a required lookup cycle or unseedable parent: ${plan.dropped.join(', ')}`
+      );
     // Only planned objects get records; dropped ones are counted once, below.
     const counts = new Map(plan.order.map(name => [name, RECORDS_PER_OBJECT]));
     log.info(`Seeding ${plan.order.length} object(s), ${RECORDS_PER_OBJECT} record(s) each: ${plan.order.join(', ')}`);
@@ -219,7 +231,8 @@ export class SeedDataStep extends BaseSetupStep {
         succeeded: inserted,
         failed,
         ...(linkNote && { linked, linkFailed })
-      }
+      },
+      caveatsOf(skips)
     );
   }
 
@@ -240,6 +253,10 @@ export class SeedDataStep extends BaseSetupStep {
     return this.createBestEffortResult('failed', `Data seeding failed: ${reason}`, { succeeded: 0, failed: 0 });
   }
 }
+
+/** One caveat per object that was left out on purpose; none when nothing was. */
+const caveatsOf = (skips: string[]): string[] | undefined =>
+  skips.length > 0 ? skips.map(skip => `Not seeding ${skip}`) : undefined;
 
 /** Zero inserted and zero failed (objects planned, nothing written) counts as skipped. */
 const statusOf = (inserted: number, failed: number): BestEffortOutcome => {

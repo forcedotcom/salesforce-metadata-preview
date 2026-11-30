@@ -16,7 +16,8 @@ import {
   MAX_FILE_BYTES,
   MAX_SCAN_FILES,
   scanProjectUsage,
-  seedObjectKind
+  seedObjectKind,
+  UNSEEDABLE_STANDARD_OBJECTS
 } from '../../../../../src/runtime/orchestrator/steps/seedData/seedUsage';
 
 describe('seedObjectKind', () => {
@@ -263,6 +264,28 @@ describe('scanProjectUsage loading', () => {
     expect(usage.standardObjects).not.toContain('user');
     expect(usage.standardObjects).not.toContain('group');
     expect(usage.customObjects).not.toContain('user');
+  });
+
+  it.each(['pricebookentry', 'opportunitylineitem', 'orderitem', 'quotelineitem', 'campaignmember'])(
+    '%s is excluded with a reason',
+    name => {
+      expect(UNSEEDABLE_STANDARD_OBJECTS.get(name)).toEqual(expect.any(String));
+      expect(seedObjectKind(name)).toBe('excluded');
+      expect(seedObjectKind(name.toUpperCase())).toBe('excluded');
+    }
+  );
+
+  it('reports the unseedable objects the project uses, with reasons, and does not list them as standard', async () => {
+    write(
+      'force-app/classes/Q.cls',
+      'public class Q { void f(){ List<SObject> a = [SELECT Id FROM PricebookEntry]; List<SObject> b = [SELECT Id FROM Account]; } }'
+    );
+    write('force-app/classes/Q.cls-meta.xml', `<ApexClass ${NS}><apiVersion>62.0</apiVersion></ApexClass>`);
+    const usage = await scanProjectUsage([join(root, 'force-app')], createNodeProjectFiles());
+    expect(usage.standardObjects).toEqual(['account']);
+    expect(usage.unseedable).toEqual([
+      { name: 'pricebookentry', reason: UNSEEDABLE_STANDARD_OBJECTS.get('pricebookentry') }
+    ]);
   });
 
   it('never reads a StaticResource (no extractor)', async () => {
