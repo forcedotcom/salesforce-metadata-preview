@@ -216,3 +216,31 @@ describe('sanitizeRecords with reference-only objects', () => {
     expect(sanitizeRecords(object, [{}], seen)).toHaveLength(1);
   });
 });
+
+describe('prototype-named keys', () => {
+  const picks = field({
+    name: 'Pick__c',
+    kind: 'picklist',
+    picklistValues: ['constructor', '__proto__', 'toString', 'A'],
+    controller: 'Ctl__c',
+    validFor: { A: ['x'] }
+  });
+  const ctl = field({ name: 'Ctl__c', kind: 'picklist', picklistValues: ['x'] });
+
+  it.each(['constructor', '__proto__', 'toString'])(
+    'treats picklist value %s as having no validFor rule, without throwing',
+    value => {
+      const out = sanitizeRecords(obj('T__c', [], [ctl, picks]), [{ Ctl__c: 'x', Pick__c: value }]);
+      expect(out).toHaveLength(1);
+      expect(out[0].Pick__c).toBe('A');
+    }
+  );
+
+  it.each(['toString', 'constructor', 'hasOwnProperty'])(
+    'does not treat a required field named %s as already set',
+    name => {
+      const required = field({ name, kind: 'boolean', required: true });
+      expect(sanitizeRecords(obj('T__c', [], [required]), [{}])).toEqual([{ [name]: false }]);
+    }
+  );
+});

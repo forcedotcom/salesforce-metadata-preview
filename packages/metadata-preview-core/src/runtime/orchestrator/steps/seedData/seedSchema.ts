@@ -157,8 +157,13 @@ const isRequiredUserRef = (f: DescribeFieldLike, required: boolean): boolean =>
  *
  * `fieldsInUse` (lowercased API names) narrows the fields to what the project
  * uses: a field is kept if it's in the set, required, an identity field
- * (Name, Subject, ...), or the controller of a kept dependent picklist. Used for standard objects, which have
+ * (Name, Subject, ...), or the controller of a kept dependent picklist. The caller passes it for every
+ * object except a custom object the project defines (those keep all fields); standard objects have
  * dozens of fields the user never touches. Omit it to keep every field.
+ *
+ * `forcedControllers` (internal): a dependent picklist is only valid against its controller's value, so
+ * the controller of every kept dependent picklist is kept too, even when the project does not use it.
+ * Only a createable controller is forced; otherwise the dependency is dropped and the value is unconstrained.
  *
  * A required field of a kind the seeder cannot fill (id, base64, long, ...) is skipped with a
  * warning to `logger`; the object stays seedable, but its inserts will likely fail.
@@ -494,10 +499,6 @@ async function withoutPersonTypes(connection: Connection, ids: string[], logger:
   }
 }
 
-const fieldsFor = (map: ReadonlyMap<string, ReadonlySet<string>>, name: string): ReadonlySet<string> => {
-  const out = new Set<string>();
-  for (const [key, fields] of map) {
-    if (key.toLowerCase() === name) fields.forEach(f => out.add(f.toLowerCase()));
-  }
-  return out;
-};
+// `fieldsInUse` keys and field names are already lowercase (see scanProjectUsage), so a plain lookup is enough.
+const fieldsFor = (map: ReadonlyMap<string, ReadonlySet<string>>, name: string): ReadonlySet<string> =>
+  map.get(name) ?? new Set();

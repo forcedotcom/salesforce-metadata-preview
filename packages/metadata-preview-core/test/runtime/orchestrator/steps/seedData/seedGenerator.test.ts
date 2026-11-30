@@ -799,4 +799,14 @@ describe('regeneratePicklists', () => {
     const faker = createFaker(7);
     expect(regeneratePicklists(faker, object, { Name: 'x' }, ['Name'])).toEqual({});
   });
+
+  it('never returns inherited Object members for prototype-named picklists', () => {
+    const faker = createFaker(7);
+    const proto = {
+      ...object,
+      fields: [{ name: 'toString', label: 'T', kind: 'picklist', picklistValues: ['A', 'B'] }]
+    };
+    const next = regeneratePicklists(faker, proto, { toString: 'A' }, ['toString']);
+    for (const v of Object.values(next)) expect(typeof v).not.toBe('function');
+  });
 });

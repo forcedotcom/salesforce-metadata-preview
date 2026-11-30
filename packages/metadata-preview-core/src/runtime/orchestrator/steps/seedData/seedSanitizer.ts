@@ -29,6 +29,9 @@ function coerceNumber(value: unknown, field: SeedField): Coerced {
   return rounded;
 }
 
+/** Own-property check: keys such as `constructor` or `__proto__` must not hit the prototype. */
+export const hasOwn = (obj: object, key: string): boolean => Object.prototype.hasOwnProperty.call(obj, key);
+
 const matchPicklist = (value: string, allowed: string[]): string | undefined => allowed.find(a => a === value);
 
 /** Coerce one generated value to what the REST API accepts for the field. */
@@ -115,7 +118,8 @@ function fixDependents(clean: SeedRecord, fields: SeedField[], random: () => num
       if (clean[field.name] === undefined) continue;
       const control = clean[field.controller!];
       const allowed = (value: string): boolean =>
-        control !== undefined && (field.validFor![value] ?? []).includes(String(control));
+        control !== undefined &&
+        (hasOwn(field.validFor!, value) ? field.validFor![value] : []).includes(String(control));
       const current = String(clean[field.name]);
       const picked = current.split(';').filter(allowed);
       if (picked.length > 0) {
@@ -170,12 +174,12 @@ export function sanitizeRecords(
     }
 
     for (const field of object.fields) {
-      if (!field.required || field.name in clean) continue;
+      if (!field.required || hasOwn(clean, field.name)) continue;
       const fallback = requiredFallback(field);
       if (fallback !== INVALID) clean[field.name] = fallback;
     }
     fixDependents(clean, object.fields, random);
-    const complete = object.fields.every(f => !f.required || f.name in clean);
+    const complete = object.fields.every(f => !f.required || hasOwn(clean, f.name));
     if (!complete || (Object.keys(clean).length === 0 && !hasReferences)) continue;
 
     const keys = dedupeFields.filter(f => clean[f] !== undefined).map(f => `${f}=${String(clean[f]).toLowerCase()}`);

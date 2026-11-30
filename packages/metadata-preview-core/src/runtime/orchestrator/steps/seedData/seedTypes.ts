@@ -79,13 +79,3 @@ export const RECORDS_PER_OBJECT = 6;
  * objects) are exempt from it; they count toward the describe budget.
  */
 export const DEFAULT_MAX_OBJECTS = 200;
-
-/**
- * Outcome of a seed run, reported on the step result as `data.status`. The step
- * always succeeds (it never blocks a preview); this carries what really happened.
- *   seeded  - at least one record inserted, none failed
- *   partial - some inserted, some failed
- *   failed  - nothing inserted and something failed, or the step threw
- *   skipped - nothing to seed (or nothing was written)
- */
-export type SeedStatus = 'seeded' | 'partial' | 'failed' | 'skipped';

@@ -2,11 +2,7 @@ import { IUIService } from '../../../src/sdk/uiService';
 import { IPreviewStorage } from '../../../src/sdk/previewStorage';
 import { IProjectFiles } from '../../../src/sdk/projectFiles';
 import { BaseSetupStep } from '../../../src/runtime/orchestrator/base/baseSetupStep';
-import {
-  SetupContext,
-  SetupStepResult,
-  SetupStepTelemetry
-} from '../../../src/runtime/orchestrator/contracts/setupContext';
+import { SetupContext, SetupStepResult } from '../../../src/runtime/orchestrator/contracts/setupContext';
 import { BaseStepConfig } from '../../../src/runtime/orchestrator/contracts/setupStepConfig';
 import { createStubLogger } from '../../helpers/loggerTestUtils';
 
@@ -45,10 +41,6 @@ class TestStep extends BaseSetupStep {
 
   protected async afterExecute(context: SetupContext, result: SetupStepResult): Promise<void> {
     await this.afterExecuteMock(context, result);
-  }
-
-  callCreateSuccessResult(message: string, data?: unknown, telemetry?: SetupStepTelemetry): SetupStepResult {
-    return this.createSuccessResult(message, data, telemetry);
   }
 
   callRequireConnection(context: SetupContext): SetupStepResult | null {
@@ -311,19 +303,6 @@ describe('BaseSetupStep', () => {
       await jest.advanceTimersByTimeAsync(1001);
       await execution;
       expect(step.afterExecuteMock).not.toHaveBeenCalled();
-    });
-  });
-
-  describe('createSuccessResult telemetry', () => {
-    it('passes telemetry through and omits it when absent', () => {
-      const step = new TestStep();
-      expect(step.callCreateSuccessResult('ok', { a: 1 }, { outcome: 'partial' })).toEqual({
-        success: true,
-        message: 'ok',
-        data: { a: 1 },
-        telemetry: { outcome: 'partial' }
-      });
-      expect(step.callCreateSuccessResult('ok')).not.toHaveProperty('telemetry');
     });
   });
 

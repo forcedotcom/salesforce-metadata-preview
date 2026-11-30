@@ -1,6 +1,6 @@
 import { Faker, base, en } from '@faker-js/faker';
 import { ILogger } from '../../../../sdk/logger';
-import { sanitizeRecords } from './seedSanitizer';
+import { hasOwn, sanitizeRecords } from './seedSanitizer';
 import { SeedField, SeedObject, SeedRecord } from './seedTypes';
 
 /** Reference "now" for seeded runs, so a seed gives the same dates whenever it runs. */
@@ -703,7 +703,8 @@ export function regeneratePicklists(faker: Faker, object: SeedObject, row: SeedR
     }
     const [clean] = sanitizeRecords(object, [draft], new Set(), () => faker.number.float());
     next = {};
-    for (const f of picklists) if (clean?.[f.name] !== undefined) next[f.name] = clean[f.name];
+    for (const f of picklists)
+      if (clean && hasOwn(clean, f.name) && clean[f.name] !== undefined) next[f.name] = clean[f.name];
     if (picklists.some(f => next[f.name] !== row[f.name])) break;
   }
   return next;

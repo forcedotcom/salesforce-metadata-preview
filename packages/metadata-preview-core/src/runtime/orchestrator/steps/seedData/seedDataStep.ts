@@ -1,5 +1,5 @@
-import { BaseSetupStep } from '../../base/baseSetupStep';
-import { SetupContext, SetupStepResult, StepOutcome } from '../../contracts/setupContext';
+import { BaseSetupStep, BestEffortOutcome } from '../../base/baseSetupStep';
+import { SetupContext, SetupStepResult } from '../../contracts/setupContext';
 import { BaseStepConfig, SeedDataConfig } from '../../contracts/setupStepConfig';
 import { StepName } from '../stepNameEnum';
 import { messageOf } from '../../../utils/utils';
@@ -7,7 +7,7 @@ import { createFaker, generateSeedRecords, regeneratePicklists } from './seedGen
 import { planSeedOrder } from './seedPlanner';
 import { writeSeedPlanFile } from './seedPlanWriter';
 import { buildSeedObjects } from './seedSchema';
-import { DEFAULT_MAX_OBJECTS, RECORDS_PER_OBJECT, SeedStatus } from './seedTypes';
+import { DEFAULT_MAX_OBJECTS, RECORDS_PER_OBJECT } from './seedTypes';
 import { scanProjectUsage } from './seedUsage';
 import { writeSeedRecords } from './seedWriter';
 
@@ -99,24 +99,45 @@ export class SeedDataStep extends BaseSetupStep {
     const connection = context.connection!;
     const record = context.record!;
 
+    // The step's own timeout signal, plus the run-wide cancel signal when the host gives one.
+    const abort = context.signal ? AbortSignal.any([signal, context.signal]) : signal;
+
     const { fsPaths } = await context.projectFiles.getSourcePaths();
-    const usage = await scanProjectUsage(fsPaths, context.projectFiles, log);
-    if (signal.aborted) return this.stopped(log, 0, 0);
+    const usage = await scanProjectUsage(fsPaths, context.projectFiles, log, abort);
+    if (abort.aborted) return this.stopped(log, 0, 0);
     if (usage.customObjects.length + usage.standardObjects.length === 0) {
-      return this.createSuccessResult(
-        'No objects to seed',
-        { status: 'skipped', inserted: 0 },
-        { outcome: outcomeOf('skipped') }
-      );
+      return this.createBestEffortResult('skipped', 'No objects to seed', { inserted: 0, succeeded: 0, failed: 0 });
     }
 
-    const objects = await buildSeedObjects(connection, usage, config.maxObjects, log);
-    if (signal.aborted) return this.stopped(log, 0, 0);
+    // Counts describe calls so a run where every describe failed is reported as failed, not skipped.
+    let describes = 0;
+    let describeFailures = 0;
+    const counting = new Proxy(connection, {
+      get: (target, key, receiver) =>
+        key === 'describe'
+          ? async (name: string) => {
+              describes++;
+              try {
+                return await target.describe(name);
+              } catch (error) {
+                describeFailures++;
+                throw error;
+              }
+            }
+          : Reflect.get(target, key, receiver)
+    });
+    const objects = await buildSeedObjects(counting, usage, config.maxObjects, log, abort);
+    if (abort.aborted) return this.stopped(log, 0, 0);
     if (objects.length === 0) {
-      return this.createSuccessResult(
-        'No seedable objects',
-        { status: 'skipped', inserted: 0 },
-        { outcome: outcomeOf('skipped') }
+      const allFailed = describes > 0 && describeFailures === describes;
+      return this.createBestEffortResult(
+        allFailed ? 'failed' : 'skipped',
+        allFailed ? 'Every describe failed' : 'No seedable objects',
+        {
+          inserted: 0,
+          succeeded: 0,
+          failed: 0
+        }
       );
     }
 
@@ -134,10 +155,10 @@ export class SeedDataStep extends BaseSetupStep {
       projectRoot = undefined;
     }
     if (!projectRoot) log.warn('The host gave no project root; not writing seed plan files');
-    if (signal.aborted) return this.stopped(log, 0, 0);
+    if (abort.aborted) return this.stopped(log, 0, 0);
 
     const locale = await this.localeProvider(context);
-    if (signal.aborted) return this.stopped(log, 0, 0);
+    if (abort.aborted) return this.stopped(log, 0, 0);
     const retryFaker = createFaker(undefined, locale);
     let shortfall = 0;
     const results = await context.uiService.withProgress('Adding sample data...', async () => {
@@ -159,7 +180,7 @@ export class SeedDataStep extends BaseSetupStep {
         generated,
         {
           userId: record.userId,
-          signal,
+          signal: abort,
           regenerate: (object, row, fields) => regeneratePicklists(retryFaker, object, row, fields),
           onObjectWritten: async written => {
             if (projectRoot)
@@ -185,43 +206,40 @@ export class SeedDataStep extends BaseSetupStep {
     const linkFailed = results.reduce((n, r) => n + (r.linkFailed ?? 0), 0);
     if (linked > 0 || linkFailed > 0)
       log.info(`Deferred lookups: ${linked} row update(s) succeeded, ${linkFailed} failed`);
-    if (signal.aborted) return this.stopped(log, inserted, failed);
-    const status = statusOf(inserted, failed);
+    if (abort.aborted) return this.stopped(log, inserted, failed);
     const linkNote = linked > 0 || linkFailed > 0 ? `, ${linked} link update(s) applied, ${linkFailed} failed` : '';
-    return this.createSuccessResult(
+    return this.createBestEffortResult(
+      statusOf(inserted, failed),
       `Seeded ${inserted} record(s), ${failed} failed${linkNote}`,
-      { status, inserted, failed, ...(linkNote && { linked, linkFailed }) },
-      { outcome: outcomeOf(status) }
+      {
+        inserted,
+        succeeded: inserted,
+        failed,
+        ...(linkNote && { linked, linkFailed })
+      }
     );
   }
 
   /** Half done on purpose: reported as failed. */
   private stopped(log: ReturnType<SeedDataStep['log']>, inserted: number, failed: number): SetupStepResult {
     log.warn(`Data seeding was stopped early; left half done (${inserted} inserted)`);
-    return this.createSuccessResult(
-      `Seeding stopped early: ${inserted} record(s) inserted`,
-      { status: 'failed' satisfies SeedStatus, inserted, failed },
-      { outcome: outcomeOf('failed') }
-    );
+    return this.createBestEffortResult('failed', `Seeding stopped early: ${inserted} record(s) inserted`, {
+      inserted,
+      succeeded: inserted,
+      failed
+    });
   }
 
   /** Never fails the run: the reason goes to the log and the step reports success. */
   protected handleError(error: unknown, context: SetupContext, duration: number): SetupStepResult {
     const reason = messageOf(error);
     this.log(context).warn(`Data seeding failed; continuing without sample data: ${reason} (${duration}ms)`);
-    return this.createSuccessResult(
-      `Data seeding failed: ${reason}`,
-      { status: 'failed' satisfies SeedStatus },
-      { outcome: outcomeOf('failed') }
-    );
+    return this.createBestEffortResult('failed', `Data seeding failed: ${reason}`, { succeeded: 0, failed: 0 });
   }
 }
 
 /** Zero inserted and zero failed (objects planned, nothing written) counts as skipped. */
-const statusOf = (inserted: number, failed: number): SeedStatus => {
-  if (inserted > 0) return failed > 0 ? 'partial' : 'seeded';
+const statusOf = (inserted: number, failed: number): BestEffortOutcome => {
+  if (inserted > 0) return failed > 0 ? 'partial' : 'succeeded';
   return failed > 0 ? 'failed' : 'skipped';
 };
-
-/** Maps the seed status to the shared step outcome. Only `seeded` is renamed. */
-const outcomeOf = (status: SeedStatus): StepOutcome => (status === 'seeded' ? 'success' : status);

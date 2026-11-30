@@ -6,7 +6,7 @@ import { PreviewOrchestrator } from '../../../src/runtime/orchestrator/previewOr
 import { StepName } from '../../../src/runtime/orchestrator/steps/stepNameEnum';
 import { OrgManager } from '../../../src/runtime/orgManager/orgManager';
 import { SetupStepStrategy } from '../../../src/runtime/orchestrator/contracts/setupStep';
-import { SetupContext, SetupStepResult, StepOutcome } from '../../../src/runtime/orchestrator/contracts/setupContext';
+import { SetupContext, SetupStepResult } from '../../../src/runtime/orchestrator/contracts/setupContext';
 import { ILogger } from '../../../src/sdk/logger';
 import { ITelemetry } from '../../../src/sdk/telemetry';
 import { CoreTelemetryEvent } from '../../../src/sdk/telemetryEvents';
@@ -373,16 +373,8 @@ describe('PreviewOrchestrator', () => {
       expect(stepEvents).toHaveLength(2);
       // `orgId: 'x'` rides on both events: the org step populates `context.record`
       // (which persists across the shared context), so every step after it stamps it.
-      expect(stepEvents[0].properties).toEqual({
-        step: StepName.GetOrCreateOrg,
-        status: 'success',
-        orgId: 'x'
-      });
-      expect(stepEvents[1].properties).toEqual({
-        step: StepName.AssignPermissions,
-        status: 'success',
-        orgId: 'x'
-      });
+      expect(stepEvents[0].properties).toEqual({ step: StepName.GetOrCreateOrg, status: 'success', orgId: 'x' });
+      expect(stepEvents[1].properties).toEqual({ step: StepName.AssignPermissions, status: 'success', orgId: 'x' });
       for (const event of stepEvents) {
         expect(typeof event.measurements?.durationMs).toBe('number');
         expect(event.measurements?.durationMs).toBeGreaterThanOrEqual(0);
@@ -468,11 +460,7 @@ describe('PreviewOrchestrator', () => {
         reused: expected,
         orgId: 'x'
       });
-      expect(stepEvents[1].properties).toEqual({
-        step: StepName.DeployMetadata,
-        status: 'success',
-        orgId: 'x'
-      });
+      expect(stepEvents[1].properties).toEqual({ step: StepName.DeployMetadata, status: 'success', orgId: 'x' });
     });
 
     it('stamps attempt on the getOrCreateOrg step so retried runs can be excluded from latency', async () => {
@@ -530,11 +518,7 @@ describe('PreviewOrchestrator', () => {
       await orchestrator.setupPreviewOrg();
 
       const stepEvents = events.filter(e => e.name === CoreTelemetryEvent.SetupStep);
-      expect(stepEvents[0].properties).toEqual({
-        step: StepName.GetOrCreateOrg,
-        status: 'success',
-        orgId: 'x'
-      });
+      expect(stepEvents[0].properties).toEqual({ step: StepName.GetOrCreateOrg, status: 'success', orgId: 'x' });
     });
 
     it('marks a failed step status:"failed" (derived from result.success, not a throw) and emits none past it', async () => {
@@ -595,49 +579,6 @@ describe('PreviewOrchestrator', () => {
         step: StepName.GetOrCreateOrg,
         status: 'failed',
         sourceOrgId: 'sandbox18'
-      });
-    });
-
-    const runSingle = async (name: StepName, result: SetupStepResult) => {
-      const { telemetry, events } = createRecordingTelemetry();
-      const orchestrator = new PreviewOrchestrator(
-        { storage: createStorage() } as unknown as OrgManager,
-        createProjectFiles(),
-        createUiService(),
-        logger,
-        telemetry
-      );
-      const registry = orchestrator.getStepRegistry();
-      registry.clear();
-      const step = createStep(name);
-      step.executeMock.mockResolvedValue(result);
-      registry.register(step);
-      await orchestrator.setupPreviewOrg();
-      return events.filter(e => e.name === CoreTelemetryEvent.SetupStep)[0].properties;
-    };
-
-    // `outcome` is resolved by the orchestrator but intentionally not emitted yet.
-    it.each(['success', 'partial', 'failed', 'skipped', 'bogus'])(
-      'tolerates telemetry.outcome %s without emitting it',
-      async outcome => {
-        const props = await runSingle(StepName.SeedData, {
-          success: true,
-          telemetry: { outcome: outcome as StepOutcome }
-        });
-        expect(props).toEqual({ step: StepName.SeedData, status: 'success' });
-      }
-    );
-
-    it('emits the same properties for any step regardless of name or outcome', async () => {
-      expect(await runSingle(StepName.AssignPermissions, { success: true, telemetry: { outcome: 'partial' } })).toEqual(
-        {
-          step: StepName.AssignPermissions,
-          status: 'success'
-        }
-      );
-      expect(await runSingle(StepName.GetOrCreateOrg, { success: false })).toEqual({
-        step: StepName.GetOrCreateOrg,
-        status: 'failed'
       });
     });
 

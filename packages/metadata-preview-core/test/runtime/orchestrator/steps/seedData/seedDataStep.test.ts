@@ -48,7 +48,8 @@ describe('SeedDataStep', () => {
     customObjects,
     standardObjects,
     definedObjects: customObjects,
-    fieldsInUse: new Map()
+    fieldsInUse: new Map(),
+    objectUseCounts: new Map()
   });
 
   const seedObject = (name: string): SeedObject => ({
@@ -145,11 +146,23 @@ describe('SeedDataStep', () => {
 
     it('uses the default cap of 200 objects, or the configured one', async () => {
       await new SeedDataStep().execute(createContext());
-      expect(mockBuild).toHaveBeenLastCalledWith(expect.anything(), expect.anything(), 200, expect.anything());
+      expect(mockBuild).toHaveBeenLastCalledWith(
+        expect.anything(),
+        expect.anything(),
+        200,
+        expect.anything(),
+        expect.anything()
+      );
       await new SeedDataStep().execute(
         createContext({ stepConfigs: { seedData: { maxObjects: 7 } } } as Partial<SetupContext>)
       );
-      expect(mockBuild).toHaveBeenLastCalledWith(expect.anything(), expect.anything(), 7, expect.anything());
+      expect(mockBuild).toHaveBeenLastCalledWith(
+        expect.anything(),
+        expect.anything(),
+        7,
+        expect.anything(),
+        expect.anything()
+      );
     });
 
     it('generates a fixed 6 records per object in en_US by default', async () => {
@@ -157,8 +170,8 @@ describe('SeedDataStep', () => {
       await new SeedDataStep().execute(createContext());
       const counts = mockGenerate.mock.calls[0][1];
       expect([...counts.entries()]).toEqual([
-        ['Car__c', 6],
-        ['Account', 6]
+        ['Account', 6],
+        ['Car__c', 6]
       ]);
       expect(mockGenerate.mock.calls[0][3]).toMatchObject({ locale: 'en_US' });
     });
@@ -200,7 +213,7 @@ describe('SeedDataStep', () => {
       });
       const result = await new SeedDataStep().execute(createContext());
       expect(result.message).toBe('Seeded 1 record(s), 0 failed, 1 link update(s) applied, 2 failed');
-      expect(result.data).toMatchObject({ status: 'seeded', linked: 1, linkFailed: 2 });
+      expect(result.data).toMatchObject({ outcome: 'succeeded', linked: 1, linkFailed: 2 });
       const file = path.join(fs.realpathSync(root), '.seed-plan', 'Car__c.json');
       expect(JSON.parse(fs.readFileSync(file, 'utf8')).deferredReferences).toEqual([
         { field: 'Self__c', target: 'Car__c' }
@@ -260,54 +273,48 @@ describe('SeedDataStep', () => {
     it('seeded: inserted with zero failed', async () => {
       const { result } = await run();
       expect(result.success).toBe(true);
-      expect(result.data).toMatchObject({ status: 'seeded', inserted: 1, failed: 0 });
-      expect(result.telemetry).toEqual({ outcome: 'success' });
+      expect(result.data).toMatchObject({ outcome: 'succeeded', inserted: 1, failed: 0 });
     });
 
     it('partial: some inserted and some failed', async () => {
       mockWrite.mockResolvedValue([{ object: 'Car__c', inserted: 4, failed: 2, ids: [], records: [] }]);
       const { result } = await run();
       expect(result.success).toBe(true);
-      expect(result.data).toMatchObject({ status: 'partial', inserted: 4, failed: 2 });
-      expect(result.telemetry).toEqual({ outcome: 'partial' });
+      expect(result.data).toMatchObject({ outcome: 'partial', inserted: 4, failed: 2 });
     });
 
     it('failed: nothing inserted with failures', async () => {
       mockWrite.mockResolvedValue([{ object: 'Car__c', inserted: 0, failed: 6, ids: [], records: [] }]);
       const { result } = await run();
       expect(result.success).toBe(true);
-      expect(result.data).toMatchObject({ status: 'failed', inserted: 0, failed: 6 });
-      expect(result.telemetry).toEqual({ outcome: 'failed' });
+      expect(result.data).toMatchObject({ outcome: 'failed', inserted: 0, failed: 6 });
     });
 
     it('failed: an exception is swallowed, reported as success with status failed', async () => {
       mockBuild.mockRejectedValue(new Error('describe exploded'));
       const { result } = await run();
       expect(result.success).toBe(true);
-      expect(result.data).toEqual({ status: 'failed' });
-      expect(result.telemetry).toEqual({ outcome: 'failed' });
+      expect(result.data).toEqual({ outcome: 'failed', succeeded: 0, failed: 0 });
     });
 
     it('skipped: no referenced objects', async () => {
       mockScan.mockResolvedValue(usage([], []));
       const { result } = await run();
       expect(result.success).toBe(true);
-      expect(result.data).toMatchObject({ status: 'skipped', inserted: 0 });
-      expect(result.telemetry).toEqual({ outcome: 'skipped' });
+      expect(result.data).toMatchObject({ outcome: 'skipped', inserted: 0 });
     });
 
     it('skipped: no seedable objects', async () => {
       mockBuild.mockResolvedValue([]);
       const { result } = await run();
-      expect(result.data).toMatchObject({ status: 'skipped', inserted: 0 });
+      expect(result.data).toMatchObject({ outcome: 'skipped', inserted: 0 });
     });
 
     it('skipped: objects planned but nothing written', async () => {
       mockWrite.mockResolvedValue([{ object: 'Car__c', inserted: 0, failed: 0, ids: [], records: [] }]);
       const { result } = await run();
       expect(result.success).toBe(true);
-      expect(result.data).toMatchObject({ status: 'skipped', inserted: 0, failed: 0 });
-      expect(result.telemetry).toEqual({ outcome: 'skipped' });
+      expect(result.data).toMatchObject({ outcome: 'skipped', inserted: 0, failed: 0 });
     });
   });
 
@@ -318,8 +325,7 @@ describe('SeedDataStep', () => {
         return new Map();
       });
       const result = await new SeedDataStep().execute(createContext());
-      expect(result.data).toMatchObject({ status: 'partial', inserted: 1, failed: 2 });
-      expect(result.telemetry).toEqual({ outcome: 'partial' });
+      expect(result.data).toMatchObject({ outcome: 'partial', inserted: 1, failed: 2 });
     });
 
     it('reports failed when everything was dropped or short and nothing inserted', async () => {
@@ -329,8 +335,7 @@ describe('SeedDataStep', () => {
       });
       mockWrite.mockResolvedValue([]);
       const result = await new SeedDataStep().execute(createContext());
-      expect(result.data).toMatchObject({ status: 'failed', inserted: 0, failed: 6 });
-      expect(result.telemetry).toEqual({ outcome: 'failed' });
+      expect(result.data).toMatchObject({ outcome: 'failed', inserted: 0, failed: 6 });
     });
 
     const cyclePair = () => [
@@ -338,13 +343,13 @@ describe('SeedDataStep', () => {
       { ...seedObject('B'), references: [{ field: 'A__c', target: 'A', required: true }] }
     ];
 
-    // In a required 2-cycle the planner keeps A and drops B.
+    // Every object on a required cycle is dropped.
     it('counts an object dropped for a lookup cycle as failed, once', async () => {
       mockGenerate.mockImplementation(() => new Map());
       mockBuild.mockResolvedValue(cyclePair());
       mockWrite.mockResolvedValue([]);
       const result = await new SeedDataStep().execute(createContext());
-      expect(result.data).toMatchObject({ status: 'failed', inserted: 0, failed: 6 });
+      expect(result.data).toMatchObject({ outcome: 'failed', inserted: 0, failed: 12 });
     });
 
     it('does not generate records for dropped objects, so their shortfall is never added', async () => {
@@ -355,10 +360,10 @@ describe('SeedDataStep', () => {
         return new Map();
       });
       const result = await new SeedDataStep().execute(createContext());
-      expect(mockGenerate.mock.calls[0][0].map(o => o.name).sort()).toEqual(['A', 'Car__c']);
-      expect([...mockGenerate.mock.calls[0][1].keys()].sort()).toEqual(['A', 'Car__c']);
-      // Shortfall 2 for A and 2 for Car__c, plus dropped B once (6); B's would-be shortfall is not added.
-      expect(result.data).toMatchObject({ status: 'partial', inserted: 1, failed: 10 });
+      expect(mockGenerate.mock.calls[0][0].map(o => o.name)).toEqual(['Car__c']);
+      expect([...mockGenerate.mock.calls[0][1].keys()]).toEqual(['Car__c']);
+      // Shortfall 2 for Car__c, plus dropped A and B once each (12); their would-be shortfall is not added.
+      expect(result.data).toMatchObject({ outcome: 'partial', inserted: 1, failed: 14 });
     });
   });
 
@@ -381,8 +386,7 @@ describe('SeedDataStep', () => {
         const result = await pending;
         expect(signal?.aborted).toBe(true);
         expect(result.success).toBe(true);
-        expect(result.data).toMatchObject({ status: 'failed' });
-        expect(result.telemetry).toEqual({ outcome: 'failed' });
+        expect(result.data).toMatchObject({ outcome: 'failed' });
         // Nothing was written after the abort: no plan files, no further writer calls.
         expect(fs.existsSync(path.join(root, '.seed-plan'))).toBe(false);
         expect(mockWrite).toHaveBeenCalledTimes(1);
@@ -417,8 +421,7 @@ describe('SeedDataStep', () => {
         await jest.advanceTimersByTimeAsync(5 * 60 * 1000 + 50);
         const result = await pending;
         expect(result.success).toBe(true);
-        expect(result.data).toMatchObject({ status: 'failed' });
-        expect(result.telemetry).toEqual({ outcome: 'failed' });
+        expect(result.data).toMatchObject({ outcome: 'failed' });
         expect(mockWrite).not.toHaveBeenCalled();
       } finally {
         jest.useRealTimers();
@@ -437,8 +440,7 @@ describe('SeedDataStep', () => {
         await jest.advanceTimersByTimeAsync(5 * 60 * 1000 + 50);
         const result = await pending;
         expect(result.success).toBe(true);
-        expect(result.data).toMatchObject({ status: 'failed' });
-        expect(result.telemetry).toEqual({ outcome: 'failed' });
+        expect(result.data).toMatchObject({ outcome: 'failed' });
         expect(mockGenerate).not.toHaveBeenCalled();
         expect(mockWrite).not.toHaveBeenCalled();
         expect(fs.existsSync(path.join(root, '.seed-plan'))).toBe(false);
@@ -482,9 +484,34 @@ describe('SeedDataStep', () => {
     expect(step.shouldExecute(on)).toBe(true);
   });
 
-  it('reports outcome skipped with zero counters from the stub', async () => {
+  it('reports outcome skipped with zero counters when nothing is in use', async () => {
+    mockBuild.mockResolvedValue([]);
     const result = await new SeedDataStep().execute(createContext());
     expect(result.data).toMatchObject({ outcome: 'skipped', succeeded: 0, failed: 0 });
+  });
+
+  it('reports outcome failed when every describe fails', async () => {
+    mockBuild.mockImplementation(async conn => {
+      await (conn as unknown as Connection).describe('Car__c').catch(() => undefined);
+      return [];
+    });
+    const describe = jest.fn().mockRejectedValue(new Error('down'));
+    const result = await new SeedDataStep().execute(
+      createContext({ connection: { query, describe } as unknown as Connection })
+    );
+    expect(result.data).toMatchObject({ outcome: 'failed' });
+  });
+
+  it('passes a run-wide context.signal to the scan and the build', async () => {
+    mockBuild.mockResolvedValue([]);
+    const ctrl = new AbortController();
+    await new SeedDataStep().execute(createContext({ signal: ctrl.signal }));
+    const scanSignal = mockScan.mock.calls.at(-1)?.[3] as AbortSignal;
+    const buildSignal = mockBuild.mock.calls.at(-1)?.[4] as AbortSignal;
+    expect(scanSignal.aborted).toBe(false);
+    ctrl.abort();
+    expect(scanSignal.aborted).toBe(true);
+    expect(buildSignal.aborted).toBe(true);
   });
 
   it('keeps the pipeline successful and reports outcome failed when doExecute throws', async () => {

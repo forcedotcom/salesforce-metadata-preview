@@ -7,7 +7,7 @@ import { PreviewOrgRecord } from '../../sdk/previewStorage';
 import { IProjectFiles } from '../../sdk/projectFiles';
 import { OrgManager } from '../orgManager/orgManager';
 import { SetupStepRegistry } from './setupStepRegistry';
-import { SetupContext, SetupStepResult, isStepOutcome } from './contracts/setupContext';
+import { SetupContext, SetupStepResult } from './contracts/setupContext';
 import { StepConfigMap } from './contracts/setupStepConfig';
 import { StepName } from './steps/stepNameEnum';
 import { GetOrCreateOrgStep } from './steps/getOrCreateOrg';
@@ -225,16 +225,9 @@ export class PreviewOrchestrator {
       // look successful. Org IDs are computed once and reused for the deploy-scale
       // event and the failure return below.
       const orgIds = this.orgIds(context);
-      const status = result.success ? 'success' : 'failed';
-      // `outcome` (the step's own finer result, success/partial/failed/skipped) is
-      // resolved here so the orchestrator stays step-agnostic, but it is
-      // intentionally NOT emitted yet. Telemetry wiring (e.g. adding `outcome` to
-      // preview.setupStep) lands in a follow-up.
-      const outcome = isStepOutcome(result.telemetry?.outcome) ? result.telemetry.outcome : status;
-      this.logger.debug(`Step ${step.name} finished: status=${status} outcome=${outcome}`);
       const stepProperties: TelemetryProperties = {
         step: step.name,
-        status,
+        status: result.success ? 'success' : 'failed',
         ...orgIds
       };
       // Create-vs-reuse: the org step reports whether an existing warm org was

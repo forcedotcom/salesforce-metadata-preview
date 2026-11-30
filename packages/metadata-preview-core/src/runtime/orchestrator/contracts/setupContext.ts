@@ -7,30 +7,6 @@ import { StepConfigMap } from './setupStepConfig';
 import { StagePlanner } from '../stagePlanner';
 
 /**
- * Coarse, per-step result category. A step reports it via `result.telemetry`
- * so the orchestrator can learn what really happened without knowing step
- * internals. Currently NOT emitted to telemetry; wired in a follow-up.
- */
-export type StepOutcome = 'success' | 'partial' | 'failed' | 'skipped';
-
-export const isStepOutcome = (value: unknown): value is StepOutcome =>
-  value === 'success' || value === 'partial' || value === 'failed' || value === 'skipped';
-
-/**
- * Telemetry hints a step can attach to its result. The orchestrator resolves
- * them but does not emit them yet (wired in a follow-up). Never put file names,
- * paths, usernames, emails, or content here.
- */
-export interface SetupStepTelemetry {
-  /**
-   * Finer-grained outcome than `success`. Use it when a step always returns
-   * `success: true` (best-effort steps) but wants to report what really
-   * happened. Defaults to the success/failed status when absent.
-   */
-  outcome?: StepOutcome;
-}
-
-/**
  * Result of a setup step execution
  */
 export interface SetupStepResult {
@@ -38,8 +14,6 @@ export interface SetupStepResult {
   message?: string;
   error?: unknown;
   data?: any;
-  /** Optional telemetry hints for the orchestrator's per-step event. */
-  telemetry?: SetupStepTelemetry;
   /**
    * Optional human-readable diagnostic chain a step can surface alongside its
    * `message`, ONE entry per line. Unlike `error` (the raw capture, kept for
@@ -113,4 +87,10 @@ export interface SetupContext {
    * resolved. Optional so non-orchestrated callers don't need one.
    */
   stagePlanner?: StagePlanner;
+
+  /**
+   * Run-wide cancel signal (user cancel, dispose, panel close). Optional. A step that does
+   * long work combines it with its own per-attempt timeout signal.
+   */
+  signal?: AbortSignal;
 }

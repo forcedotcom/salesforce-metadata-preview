@@ -34,7 +34,7 @@ The runtime classes (`OrgManager`, `PreviewOrchestrator`, the steps, `OrgUtilsIm
 
 Salesforce object and field API names are case-insensitive. The seed-data step lowercases all names internally, so `FROM account` in Apex and `referenceTo: ['Account']` in a describe resolve to the same object.
 
-There is no local fallback: seeding runs after a successful deploy, so describe is the source of truth. `fieldsInUse` narrows the fields of standard objects and of custom objects the project does not define (required and identity fields are always kept). Objects the project defines keep every described field.
+There is no local fallback: seeding runs after a successful deploy, so describe is the source of truth. `fieldsInUse` narrows the fields of standard objects and of custom objects the project does not define (required and identity fields are always kept). Objects the project defines keep every described field. A kept dependent picklist also keeps its controller field, so its values stay valid.
 
 Lowercased structures:
 
@@ -51,7 +51,7 @@ Describe, insert and SOQL accept any case. Field names of described objects keep
 - Polymorphic lookups use one rule (`lookupTarget`): first target already in the set, else first seedable target, else `referenceTo[0]`.
 - Seeding can be turned off by a host with `preview({ seedData: { enabled: false } })`.
 - The object cap keeps the most-used objects (use counts from the scan, name breaks ties). Required parents are exempt from the cap, up to a ceiling of 50.
-- Step telemetry carries an `outcome` plus `succeeded` and `failed` counters.
+- The seed step result data carries an `outcome` plus `succeeded` and `failed` counters.
 - Describes are budgeted at `DESCRIBE_BUDGET_FACTOR` (3) x `maxObjects`. Every attempted describe counts, including failed and non-createable ones. At the limit describing stops with one warning. Pulled required parents count toward the budget, not the `maxObjects` cap (they are exempt from it).
 - After the describe loop, a required polymorphic lookup whose chosen target was never described is retried once against its other `referenceTo` candidates, so the child is not dropped needlessly.
 - `buildSeedObjects` and `scanProjectUsage` take an optional `AbortSignal`. The scan stops before reading, and describing stops between waves; what is done so far is returned. A scan looks at most `MAX_SCAN_FILES` (50,000) files and components, with a logged warning.

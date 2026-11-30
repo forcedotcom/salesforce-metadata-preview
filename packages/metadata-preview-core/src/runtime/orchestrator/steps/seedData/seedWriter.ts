@@ -1,5 +1,6 @@
 import { Connection } from '@salesforce/core';
 import { ILogger } from '../../../../sdk/logger';
+import { messageOf } from '../../../utils/utils';
 import { SeedPlan } from './seedPlanner';
 import { SeedObject, SeedRecord } from './seedTypes';
 
@@ -89,8 +90,6 @@ async function update(
   const res = (await connection.sobject(name).update(rows, { allOrNone: false })) as unknown;
   return Array.isArray(res) ? (res as SaveResultLike[]) : [res as SaveResultLike];
 }
-
-const messageOf = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
 async function create(connection: Connection, name: string, rows: SeedRecord[]): Promise<SaveResultLike[]> {
   const res = (await connection.sobject(name).create(rows, { allOrNone: false })) as unknown;

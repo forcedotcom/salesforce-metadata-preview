@@ -211,9 +211,10 @@ describe('planSeedOrder', () => {
       obj('B', [{ field: 'A__c', target: 'A', required: true }]),
       obj('C', [{ field: 'A__c', target: 'A', required: false }])
     ]);
+    // Edges are processed in sorted (object, target, field) order.
     expect(plan.deferred).toEqual([
-      { object: 'A', field: 'B__c', target: 'B' },
-      { object: 'A', field: 'Self__c', target: 'A' }
+      { object: 'A', field: 'Self__c', target: 'A' },
+      { object: 'A', field: 'B__c', target: 'B' }
     ]);
     expect(planSeedOrder([obj('A'), obj('B', [{ field: 'A__c', target: 'A', required: false }])]).deferred).toEqual([]);
   });

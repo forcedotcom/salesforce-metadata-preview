@@ -1,4 +1,5 @@
 import { ILogger } from '../../../../sdk/logger';
+import { messageOf } from '../../../utils/utils';
 import { IProjectFiles, ProjectFileStat } from '../../../../sdk/projectFiles';
 import { InsertedRecord } from './seedWriter';
 
@@ -48,8 +49,6 @@ async function writeGitignore(projectFiles: IProjectFiles, dir: string): Promise
   return true;
 }
 
-const messageOf = (error: unknown): string => (error instanceof Error ? error.message : String(error));
-
 /** True when the file parses as JSON and carries the previewer's tag. */
 async function isOurFile(projectFiles: IProjectFiles, file: string, size: number): Promise<boolean> {
   if (size > MAX_EXISTING_BYTES || !projectFiles.readFile) return false;
@@ -79,11 +78,12 @@ async function isOurFile(projectFiles: IProjectFiles, file: string, size: number
  * - `.seed-plan/.gitignore` (content `*`) is written only when `.seed-plan/` did
  *   not exist yet (we created it). An existing file is never overwritten and a
  *   later write never rewrites it; if ours cannot be written the plan is not written;
+ * - writes for one project run one at a time (an in-process queue), never overlapping;
  * - the host creates missing folders and should write atomically (temp + rename).
  *
  * Never throws; a refusal or failure is logged and returns false.
  */
-export async function writeSeedPlanFile(
+export function writeSeedPlanFile(
   projectFiles: IProjectFiles,
   projectRoot: string,
   orgId: string,
@@ -91,6 +91,32 @@ export async function writeSeedPlanFile(
   records: readonly InsertedRecord[],
   logger: ILogger,
   deferred: ReadonlyArray<{ field: string; target: string }> = []
+): Promise<boolean> {
+  // One write at a time per project: the checks and the host write of one plan never overlap another's.
+  const previous = writeQueues.get(projectRoot) ?? Promise.resolve();
+  const run = previous.then(() => writeOne(projectFiles, projectRoot, orgId, object, records, logger, deferred));
+  const tail = run.then(
+    () => undefined,
+    () => undefined
+  );
+  writeQueues.set(projectRoot, tail);
+  void tail.then(() => {
+    if (writeQueues.get(projectRoot) === tail) writeQueues.delete(projectRoot);
+  });
+  return run;
+}
+
+/** Tail of the write chain per project root. */
+const writeQueues = new Map<string, Promise<void>>();
+
+async function writeOne(
+  projectFiles: IProjectFiles,
+  projectRoot: string,
+  orgId: string,
+  object: string,
+  records: readonly InsertedRecord[],
+  logger: ILogger,
+  deferred: ReadonlyArray<{ field: string; target: string }>
 ): Promise<boolean> {
   try {
     const { writeFile, statPath, realPath } = projectFiles;

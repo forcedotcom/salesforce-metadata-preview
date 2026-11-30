@@ -1,6 +1,6 @@
 import { ILogger } from '../../../sdk/logger';
 import { SetupStepStrategy } from '../contracts/setupStep';
-import { SetupContext, SetupStepResult, SetupStepTelemetry } from '../contracts/setupContext';
+import { SetupContext, SetupStepResult } from '../contracts/setupContext';
 import { BaseStepConfig, DEFAULT_STEP_TIMEOUT } from '../contracts/setupStepConfig';
 import { formatTimeout, messageOf } from '../../utils/utils';
 
@@ -218,12 +218,11 @@ export abstract class BaseSetupStep implements SetupStepStrategy {
   /**
    * Helper to create success result
    */
-  protected createSuccessResult(message: string, data?: any, telemetry?: SetupStepTelemetry): SetupStepResult {
+  protected createSuccessResult(message: string, data?: any): SetupStepResult {
     return {
       success: true,
       message,
-      data,
-      ...(telemetry ? { telemetry } : {})
+      data
     };
   }
 

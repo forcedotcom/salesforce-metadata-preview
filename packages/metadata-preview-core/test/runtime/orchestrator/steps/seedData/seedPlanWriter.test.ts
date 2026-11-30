@@ -56,6 +56,26 @@ describe('writeSeedPlanFile', () => {
     expect(fs.readdirSync(planDir()).sort()).toEqual(['.gitignore', 'Account.json']); // no temp files left
   });
 
+  it('runs writes for one project one at a time', async () => {
+    let active = 0;
+    let maxActive = 0;
+    const pf = createNodeProjectFiles();
+    const realWrite = pf.writeFile!;
+    pf.writeFile = async (p, c) => {
+      active++;
+      maxActive = Math.max(maxActive, active);
+      await new Promise(r => setTimeout(r, 5));
+      await realWrite(p, c);
+      active--;
+    };
+    const results = await Promise.all(
+      ['Account', 'Contact', 'Lead'].map(o => writeSeedPlanFile(pf, root, '00Dxx', o, records, logger))
+    );
+    expect(results).toEqual([true, true, true]);
+    expect(maxActive).toBe(1);
+    expect(fs.readdirSync(planDir()).sort()).toEqual(['.gitignore', 'Account.json', 'Contact.json', 'Lead.json']);
+  });
+
   it('records deferred references as names only', async () => {
     await writeSeedPlanFile(projectFiles, root, '00Dxx', 'Account', records, logger, [
       { field: 'Other__c', target: 'Other' }
