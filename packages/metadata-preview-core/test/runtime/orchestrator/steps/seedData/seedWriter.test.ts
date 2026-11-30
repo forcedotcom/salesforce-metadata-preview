@@ -383,12 +383,18 @@ describe('duplicate value retries', () => {
     expect(r).toMatchObject({ inserted: 1, failed: 0 });
   });
 
-  it('retries a repeated duplicate only once', async () => {
+  it('does not resend a duplicate row when regenerate returns the same value', async () => {
     const regenerate = jest.fn(() => ({ Code__c: 'dup' }));
     const { r, calls } = await run(['Code__c'], regenerate);
-    expect(calls).toHaveLength(2);
+    expect(calls).toHaveLength(1);
     expect(regenerate).toHaveBeenCalledTimes(1);
-    expect(r).toMatchObject({ inserted: 0, failed: 1 });
+    expect(r).toMatchObject({ inserted: 0, failed: 1, firstError: 'DUPLICATE_VALUE: dup [Code__c]' });
+  });
+
+  it('does not resend a duplicate row when regenerate returns nothing', async () => {
+    const { r, calls } = await run(['Code__c'], () => ({}));
+    expect(calls).toHaveLength(1);
+    expect(r).toMatchObject({ inserted: 0, failed: 1, firstError: 'DUPLICATE_VALUE: dup [Code__c]' });
   });
 
   it('keeps the current behavior when the field is unknown', async () => {
@@ -463,11 +469,21 @@ describe('restricted picklist retries', () => {
 
   it('gives up after 2 retries and counts the row failed with the error text', async () => {
     const calls: Array<Array<Record<string, unknown>>> = [];
-    const regenerate = jest.fn(() => ({ Status: 'Bad2' }));
+    let n = 1;
+    const regenerate = jest.fn(() => ({ Status: `Bad${++n}` }));
     const r = await go([{ Name: 'b', Status: 'Bad1' }], regenerate, {}, calls);
     expect(calls).toHaveLength(3);
     expect(regenerate).toHaveBeenCalledTimes(2);
     expect(r).toMatchObject({ inserted: 0, failed: 1, firstError: `${PL}: bad [Status]` });
+  });
+
+  it('does not resend a picklist row when regenerate returns nothing or the same value', async () => {
+    for (const regenerate of [() => ({}), () => ({ Status: 'Bad1' })]) {
+      const calls: Array<Array<Record<string, unknown>>> = [];
+      const r = await go([{ Name: 'b', Status: 'Bad1' }], regenerate, {}, calls);
+      expect(calls).toHaveLength(1);
+      expect(r).toMatchObject({ inserted: 0, failed: 1, firstError: `${PL}: bad [Status]` });
+    }
   });
 
   it('does not retry without a regenerate callback', async () => {
@@ -856,6 +872,14 @@ describe('error-code retries', () => {
     expect(r.failed).toBe(1);
   });
 
+  it('REQUIRED_FIELD_MISSING does not resend when regenerate changes nothing', async () => {
+    for (const regenerate of [() => ({}), () => ({ Subject: 's' })]) {
+      const { r, calls } = await go(caseObj, 'REQUIRED_FIELD_MISSING', ['Subject'], regenerate);
+      expect(calls).toHaveLength(1);
+      expect(r).toMatchObject({ inserted: 0, failed: 1 });
+    }
+  });
+
   it('REQUIRED_FIELD_MISSING on a field regenerates it once', async () => {
     const regenerate = jest.fn(fresh);
     const { r, calls } = await go(caseObj, 'REQUIRED_FIELD_MISSING', ['Subject'], regenerate);
@@ -894,7 +918,8 @@ describe('error-code retries', () => {
   });
 
   it('resends a row at most MAX_PICKLIST_RETRIES times and never inserts it twice', async () => {
-    const { r, calls } = await go(caseObj, 'REQUIRED_FIELD_MISSING', ['Subject'], () => ({ Subject: 'x' }));
+    let n = 0;
+    const { r, calls } = await go(caseObj, 'REQUIRED_FIELD_MISSING', ['Subject'], () => ({ Subject: `x${++n}` }));
     expect(calls).toHaveLength(1 + MAX_PICKLIST_RETRIES);
     expect(r).toMatchObject({ inserted: 0, failed: 1 });
     expect(r.firstError).toContain('REQUIRED_FIELD_MISSING');

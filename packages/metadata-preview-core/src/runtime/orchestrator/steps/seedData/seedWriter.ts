@@ -123,6 +123,9 @@ const degradeErrors = (result: SaveResultLike): SaveError[] =>
       typeof e !== 'string' && DEGRADE_CODES.includes(e.statusCode ?? e.errorCode ?? '') && !!e.fields?.length
   );
 
+/** True when `patch` sets at least one field to a value the row does not already have. */
+const changesRow = (row: SeedRecord, patch: SeedRecord): boolean => Object.keys(patch).some(k => patch[k] !== row[k]);
+
 /**
  * A new row for a rejected row, or undefined when nothing can change (no retry).
  * - REQUIRED_FIELD_MISSING: a planned ref gets a parent id; a known field is regenerated.
@@ -145,7 +148,9 @@ function degrade(
       const field = object.fields.find(f => f.name === name);
       const regenerate = (): void => {
         if (!field || !options.regenerate) return;
-        Object.assign(next, options.regenerate(object, next, [name]));
+        const patch = options.regenerate(object, next, [name]);
+        if (!changesRow(next, patch)) return;
+        Object.assign(next, patch);
         changed = true;
       };
       if (code === REQUIRED_MISSING) {
@@ -313,10 +318,11 @@ export async function writeSeedRecords(
         if (options.signal?.aborted) break;
         const before: typeof pending = [];
         for (const { row, error } of pending) {
-          const next =
-            isPicklistError(error) || duplicateFields(error, object).length > 0
-              ? options.regenerate && { ...row, ...options.regenerate(object, row, retryFields(error, object)) }
-              : degrade(row, error, object, refs, ids, options);
+          let next: SeedRecord | undefined;
+          if (isPicklistError(error) || duplicateFields(error, object).length > 0) {
+            const patch = options.regenerate?.(object, row, retryFields(error, object));
+            if (patch && changesRow(row, patch)) next = { ...row, ...patch };
+          } else next = degrade(row, error, object, refs, ids, options);
           if (next) before.push({ row: next, error });
           else fail(errorText(error));
         }
