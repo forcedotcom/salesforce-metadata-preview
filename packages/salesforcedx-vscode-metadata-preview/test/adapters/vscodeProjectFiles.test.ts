@@ -438,7 +438,8 @@ describe('VSCodeProjectFiles', () => {
     it.each(['win32', 'darwin'] as const)('is case-insensitive on %s', platform => {
       expect(isPathInside('/Work/Proj', '/work/proj/force-app', platform)).toBe(true);
     });
-    it('is case-sensitive on linux', () => {
+    // Host path.relative is win32 on Windows and folds case on its own, so linux can't be simulated there.
+    (process.platform === 'win32' ? it.skip : it)('is case-sensitive on linux', () => {
       expect(isPathInside('/Work/Proj', '/work/proj/force-app', 'linux')).toBe(false);
     });
     it('getPackageDirectories keeps a differently cased real path on darwin and drops it on linux', () => {
@@ -450,8 +451,10 @@ describe('VSCodeProjectFiles', () => {
       try {
         Object.defineProperty(process, 'platform', { value: 'darwin' });
         expect(getPackageDirectories(WORKSPACE)).toEqual(['force-app']);
-        Object.defineProperty(process, 'platform', { value: 'linux' });
-        expect(getPackageDirectories(WORKSPACE, undefined)).toEqual([]);
+        if (original !== 'win32') {
+          Object.defineProperty(process, 'platform', { value: 'linux' });
+          expect(getPackageDirectories(WORKSPACE, undefined)).toEqual([]);
+        }
       } finally {
         Object.defineProperty(process, 'platform', { value: original });
       }
