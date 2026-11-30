@@ -45,9 +45,9 @@ describe('VSCodeProjectFiles.writeFile on a real temp dir', () => {
     const link = path.join(os.tmpdir(), `vscode-pf-link-${process.pid}-${Date.now()}`);
     fs.symlinkSync(root, link);
     try {
-      // The folder is opened by its symlink path; the target is built from the real path, as the SDK does.
+      // The folder is opened by its symlink path; the target is built from the real path, as the SDK does. Native realpath, like the adapter (fs.promises.realpath), expands Windows 8.3 names.
       (vscode.workspace as any).workspaceFolders = [{ uri: { fsPath: link } }];
-      const target = path.join(fs.realpathSync(link), '.seed-plan', 'Account.json');
+      const target = path.join(fs.realpathSync.native(link), '.seed-plan', 'Account.json');
       await new VSCodeProjectFiles().writeFile(target, '{"a":1}');
       expect(fs.readFileSync(path.join(root, '.seed-plan', 'Account.json'), 'utf8')).toBe('{"a":1}');
     } finally {
@@ -62,7 +62,7 @@ describe('VSCodeProjectFiles.writeFile on a real temp dir', () => {
     try {
       fs.symlinkSync(outside, path.join(root, '.seed-plan'));
       (vscode.workspace as any).workspaceFolders = [{ uri: { fsPath: link } }];
-      const target = path.join(fs.realpathSync(link), '.seed-plan', 'Account.json');
+      const target = path.join(fs.realpathSync.native(link), '.seed-plan', 'Account.json');
       await expect(new VSCodeProjectFiles().writeFile(target, 'x')).rejects.toThrow();
       expect(fs.readdirSync(outside)).toEqual([]);
     } finally {
