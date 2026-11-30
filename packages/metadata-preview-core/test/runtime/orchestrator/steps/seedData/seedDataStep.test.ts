@@ -4,7 +4,10 @@ import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import { Connection } from '@salesforce/core';
 import { SetupContext } from '../../../../../src/runtime/orchestrator/contracts/setupContext';
-import { generateSeedRecords } from '../../../../../src/runtime/orchestrator/steps/seedData/seedGenerator';
+import {
+  generateSeedRecords,
+  regeneratePicklists
+} from '../../../../../src/runtime/orchestrator/steps/seedData/seedGenerator';
 import { SeedDataStep } from '../../../../../src/runtime/orchestrator/steps/seedData/seedDataStep';
 import { buildSeedObjects } from '../../../../../src/runtime/orchestrator/steps/seedData/seedSchema';
 import { RECORDS_PER_OBJECT, SeedObject } from '../../../../../src/runtime/orchestrator/steps/seedData/seedTypes';
@@ -39,6 +42,7 @@ describe('SeedDataStep', () => {
   const mockScan = scanProjectUsage as jest.MockedFunction<typeof scanProjectUsage>;
   const mockBuild = buildSeedObjects as jest.MockedFunction<typeof buildSeedObjects>;
   const mockWrite = writeSeedRecords as jest.MockedFunction<typeof writeSeedRecords>;
+  const mockRegenerate = regeneratePicklists as jest.MockedFunction<typeof regeneratePicklists>;
   const mockGenerate = generateSeedRecords as jest.MockedFunction<typeof generateSeedRecords>;
 
   let root: string;
@@ -235,7 +239,7 @@ describe('SeedDataStep', () => {
       expect(fs.readFileSync(path.join(root, '.seed-plan', 'Car__c.json'), 'utf8')).toBe('{"mine":true}');
     });
 
-    it('skips plan files when there is the host gives no project root', async () => {
+    it('skips plan files when the host gives no project root', async () => {
       const lonely = fs.mkdtempSync(path.join(tmpdir(), 'seed-step-lonely-'));
       try {
         const context = createContext({
@@ -258,9 +262,53 @@ describe('SeedDataStep', () => {
       expect(context.logger.child('x').warn).toHaveBeenCalledWith(expect.stringContaining('B'));
     });
 
-    it('runs only scan, schema, generate and write calls (no query calls)', async () => {
+    // The schema step is mocked here, so this covers only the step's own code: it never queries.
+    it('makes no connection queries of its own (schema reads are mocked)', async () => {
       await new SeedDataStep().execute(createContext());
       expect(query).not.toHaveBeenCalled();
+    });
+
+    it('passes each object its run-level dedupe keys when regenerating picklists', async () => {
+      const keys = new Set(['Name=a']);
+      mockGenerate.mockImplementation((_o, _c, _l, options) => {
+        options?.seenKeysByObject?.set('Car__c', keys);
+        return new Map();
+      });
+      mockWrite.mockImplementation(async (_c, _p, _o, _r, options: WriteOptions) => {
+        options.regenerate?.(seedObject('Car__c'), { Name: 'a' }, ['Status']);
+        return [written('Car__c', 'a01')];
+      });
+      await new SeedDataStep().execute(createContext());
+      expect(mockRegenerate.mock.calls[0][4]).toBe(keys);
+    });
+
+    it('a second run starts from fresh state and seeds again', async () => {
+      const step = new SeedDataStep();
+      const first = await step.execute(createContext());
+      const second = await step.execute(createContext());
+      expect(mockWrite).toHaveBeenCalledTimes(2);
+      expect(mockGenerate).toHaveBeenCalledTimes(2);
+      expect(second.data).toEqual(first.data);
+      expect(mockGenerate.mock.calls[0][3]?.seenKeysByObject).not.toBe(mockGenerate.mock.calls[1][3]?.seenKeysByObject);
+    });
+
+    it('counts rows the writer reported as failed from short result arrays', async () => {
+      mockWrite.mockResolvedValue([
+        { object: 'Car__c', inserted: 2, failed: 4, ids: [], records: [], firstError: 'no result returned' }
+      ]);
+      const result = await new SeedDataStep().execute(createContext());
+      expect(result.data).toMatchObject({ outcome: 'partial', inserted: 2, failed: 4 });
+    });
+
+    it('mixed results: inserted, failed and limit-skipped objects add up to a partial outcome', async () => {
+      mockBuild.mockResolvedValue([seedObject('A'), seedObject('B'), seedObject('C')]);
+      mockWrite.mockResolvedValue([
+        written('A', 'a01'),
+        { object: 'B', inserted: 0, failed: 6, ids: [], records: [] },
+        { object: 'C', inserted: 0, failed: 6, ids: [], records: [], skipped: 'Skipped: STORAGE_LIMIT_EXCEEDED' }
+      ]);
+      const result = await new SeedDataStep().execute(createContext());
+      expect(result.data).toMatchObject({ outcome: 'partial', inserted: 1, failed: 12 });
     });
   });
 
@@ -372,7 +420,7 @@ describe('SeedDataStep', () => {
       expect((new SeedDataStep() as unknown as { config: { timeout: number } }).config.timeout).toBe(5 * 60 * 1000);
     });
 
-    it('aborts the running writer when the timeout fires,', async () => {
+    it('aborts the running writer when the timeout fires', async () => {
       jest.useFakeTimers();
       try {
         let signal: AbortSignal | undefined;
@@ -402,11 +450,15 @@ describe('SeedDataStep', () => {
         return [written('Car__c', 'a01')];
       });
       const step = new SeedDataStep();
-      await step.execute(createContext());
-      await step.execute(createContext());
+      const first = new AbortController();
+      const second = new AbortController();
+      await step.execute(createContext({ signal: first.signal }));
+      await step.execute(createContext({ signal: second.signal }));
       expect(signals).toHaveLength(2);
       expect(signals[0]).not.toBe(signals[1]);
-      expect(signals[0].aborted).toBe(false);
+      // Cancelling the first run's signal reaches only the first writer's signal.
+      first.abort();
+      expect(signals[0].aborted).toBe(true);
       expect(signals[1].aborted).toBe(false);
     });
 

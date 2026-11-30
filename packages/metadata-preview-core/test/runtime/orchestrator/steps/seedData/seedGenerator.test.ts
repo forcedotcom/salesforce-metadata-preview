@@ -1,6 +1,7 @@
 import {
   createFaker,
   createPersona,
+  fakeRecord,
   fakeValue,
   generateSeedRecords,
   resolveFakerLocale,
@@ -337,6 +338,9 @@ describe('fakeValue branches', () => {
       if (kind === 'reference') expect(value).toMatch(/^Invoice \d{6}$/);
       if (kind === 'event') expect(value.endsWith(' Webinar')).toBe(true);
       if (kind === 'place') expect(value.endsWith(' Warehouse')).toBe(true);
+      if (kind === 'address') expect(value).toMatch(/^\d+ \S+/);
+      if (kind === 'vehicle') expect(value).toMatch(/^\S+( \S+)+$/);
+      if (kind === 'title') expect(value).toMatch(/^\S+( \S+){2,}$/);
       if (kind === 'generic') expect(value).toMatch(new RegExp(`^${label} \\w+ \\d{1,3}$`));
       if (kind === 'project') expect(value).toMatch(/^[A-Z]\w* \w+/);
     });
@@ -774,6 +778,26 @@ describe('third-party safety', () => {
   });
 });
 
+describe('fakeRecord coordinate pairs', () => {
+  it('blanks a latitude/longitude pair together or not at all', () => {
+    const faker = createFaker(5);
+    const geo = obj('Site__c', [
+      field({ name: 'Loc__Latitude__s', kind: 'double', precision: 18, scale: 6 }),
+      field({ name: 'Loc__Longitude__s', kind: 'double', precision: 18, scale: 6 })
+    ]);
+    let blank = 0;
+    for (let i = 0; i < 600; i++) {
+      const r = fakeRecord(faker, geo);
+      const lat = r.Loc__Latitude__s !== undefined;
+      expect(lat).toBe(r.Loc__Longitude__s !== undefined);
+      if (!lat) blank++;
+    }
+    // About 10% blank: the pair is still optional.
+    expect(blank).toBeGreaterThan(20);
+    expect(blank).toBeLessThan(120);
+  });
+});
+
 describe('regeneratePicklists', () => {
   const { regeneratePicklists, createFaker } = jest.requireActual(
     '../../../../../src/runtime/orchestrator/steps/seedData/seedGenerator'
@@ -795,9 +819,11 @@ describe('regeneratePicklists', () => {
     expect(['A', 'B', 'C', 'D']).toContain(next.Status);
   });
 
-  it('ignores non-picklist and unnamed fields', () => {
+  it('regenerates a named non-picklist field (duplicate value) and ignores unnamed fields', () => {
     const faker = createFaker(7);
-    expect(regeneratePicklists(faker, object, { Name: 'x' }, ['Name'])).toEqual({});
+    const next = regeneratePicklists(faker, object, { Name: 'x', Status: 'A' }, ['Name']);
+    expect(Object.keys(next)).toEqual(['Name']);
+    expect(next.Name).not.toBe('x');
   });
 
   it('never returns inherited Object members for prototype-named picklists', () => {
@@ -808,5 +834,40 @@ describe('regeneratePicklists', () => {
     };
     const next = regeneratePicklists(faker, proto, { toString: 'A' }, ['toString']);
     for (const v of Object.values(next)) expect(typeof v).not.toBe('function');
+  });
+});
+
+describe('regeneratePicklists dedupe against the run', () => {
+  const { regeneratePicklists, createFaker } = jest.requireActual(
+    '../../../../../src/runtime/orchestrator/steps/seedData/seedGenerator'
+  );
+  const uniquePick = (values: string[]) => ({
+    name: 'Case',
+    label: 'Case',
+    references: [],
+    fields: [{ name: 'Status', label: 'Status', kind: 'picklist', unique: true, picklistValues: values }]
+  });
+
+  it('never returns a value another accepted row already holds', () => {
+    for (let seed = 1; seed <= 20; seed++) {
+      const seen = new Set(['Status=a', 'Status=b', 'Status=c', 'Status=d']);
+      const next = regeneratePicklists(
+        createFaker(seed),
+        uniquePick(['A', 'B', 'C', 'D']),
+        { Status: 'A' },
+        ['Status'],
+        seen
+      );
+      // Own key 'a' is the only free one.
+      expect(next.Status ?? 'A').toBe('A');
+      expect(seen.has('Status=a')).toBe(true);
+      expect(seen.size).toBe(4);
+    }
+  });
+
+  it('still accepts a row whose key did not change', () => {
+    const seen = new Set(['Status=a']);
+    const next = regeneratePicklists(createFaker(3), uniquePick(['A']), { Status: 'A' }, ['Status'], seen);
+    expect(next).toEqual({ Status: 'A' });
   });
 });

@@ -337,6 +337,65 @@ describe('writeSeedRecords', () => {
   });
 });
 
+describe('duplicate value retries', () => {
+  const accountObj = obj('Account', [], {
+    fields: [
+      { name: 'Name', label: 'Name', kind: 'string', required: true },
+      { name: 'Code__c', label: 'Code', kind: 'string', required: false }
+    ]
+  });
+  /** Rows with Code__c 'dup' fail as DUPLICATE_VALUE naming `fields`; everything else succeeds. */
+  const run = async (fields: string[], regenerate: WriteOptions['regenerate']) => {
+    const calls: Array<Array<Record<string, unknown>>> = [];
+    let n = 0;
+    const connection = {
+      sobject: () => ({
+        create: jest.fn(async (recs: Array<Record<string, unknown>>) => {
+          calls.push(recs);
+          return recs.map(r =>
+            r.Code__c === 'dup'
+              ? { success: false, errors: [{ statusCode: 'DUPLICATE_VALUE', message: 'dup', fields }] }
+              : { success: true, id: `A-${++n}` }
+          );
+        })
+      })
+    } as unknown as Connection;
+    const [r] = await writeSeedRecords(
+      connection,
+      planSeedOrder([accountObj]),
+      new Map([['Account', accountObj]]),
+      new Map([['Account', [{ Name: 'a', Code__c: 'dup' }]]]),
+      { ...options, regenerate },
+      createStubLogger()
+    );
+    return { r, calls };
+  };
+
+  it('regenerates only the duplicated field and retries once', async () => {
+    const regenerate = jest.fn(() => ({ Code__c: 'fresh' }));
+    const { r, calls } = await run(['Code__c'], regenerate);
+    expect(regenerate).toHaveBeenCalledWith(accountObj, expect.objectContaining({ Name: 'a' }), ['Code__c']);
+    expect(calls[1]).toEqual([{ Name: 'a', Code__c: 'fresh' }]);
+    expect(r).toMatchObject({ inserted: 1, failed: 0 });
+  });
+
+  it('retries a repeated duplicate only once', async () => {
+    const regenerate = jest.fn(() => ({ Code__c: 'dup' }));
+    const { r, calls } = await run(['Code__c'], regenerate);
+    expect(calls).toHaveLength(2);
+    expect(regenerate).toHaveBeenCalledTimes(1);
+    expect(r).toMatchObject({ inserted: 0, failed: 1 });
+  });
+
+  it('keeps the current behavior when the field is unknown', async () => {
+    const regenerate = jest.fn();
+    const { r, calls } = await run(['Missing__c'], regenerate);
+    expect(calls).toHaveLength(1);
+    expect(regenerate).not.toHaveBeenCalled();
+    expect(r).toMatchObject({ inserted: 0, failed: 1, firstError: 'DUPLICATE_VALUE: dup [Missing__c]' });
+  });
+});
+
 describe('restricted picklist retries', () => {
   const picklistObj = obj('Case', [], {
     fields: [
@@ -564,5 +623,172 @@ describe('restricted picklist retries', () => {
       expect(updates).toHaveLength(0);
       expect(results.find(r => r.object === 'A')!.linked).toBeUndefined();
     });
+  });
+});
+
+describe('short result arrays, timeout and org limits', () => {
+  type Rec = Array<Record<string, unknown>>;
+  const PL = 'INVALID_OR_NULL_FOR_RESTRICTED_PICKLIST';
+  const connectionWith = (createImpl: (object: string, recs: Rec, call: number) => Promise<unknown[]>) => {
+    let call = 0;
+    const calls: Array<{ object: string; recs: Rec }> = [];
+    const connection = {
+      sobject: (object: string) => ({
+        create: jest.fn(async (recs: Rec) => {
+          calls.push({ object, recs });
+          return createImpl(object, recs, call++);
+        })
+      })
+    } as unknown as Connection;
+    return { connection, calls };
+  };
+  const write = async (
+    connection: Connection,
+    objects: SeedObject[],
+    recs: Record<string, SeedRecord[]>,
+    opts: WriteOptions = options
+  ) => {
+    const logger = createStubLogger();
+    const results = await writeSeedRecords(
+      connection,
+      planSeedOrder(objects),
+      new Map(objects.map(o => [o.name, o])),
+      new Map(Object.entries(recs)),
+      opts,
+      logger
+    );
+    return { results, logger };
+  };
+  const ok = (id: string) => ({ success: true, id });
+  const limit = (code: string) => ({ success: false, errors: [{ statusCode: code, message: 'limit hit' }] });
+
+  it('counts rows missing from a short saved array as failed, and warns', async () => {
+    const { connection } = connectionWith(async (_o, recs) => recs.slice(0, 2).map((_, i) => ok(`A-${i}`)));
+    const { results, logger } = await write(connection, [obj('A')], { A: rows('a', 'b', 'c', 'd', 'e') });
+    expect(results[0]).toMatchObject({ inserted: 2, failed: 3, firstError: 'no result returned' });
+    expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('3 row(s) got no result'));
+  });
+
+  it('wraps a non-array create result as one result and fails the other rows', async () => {
+    const { connection } = connectionWith(async () => ok('A-0') as unknown as unknown[]);
+    const { results } = await write(connection, [obj('A')], { A: rows('a', 'b', 'c') });
+    expect(results[0]).toMatchObject({ inserted: 1, failed: 2, firstError: 'no result returned' });
+  });
+
+  it('reads a string error in a save result', async () => {
+    const { connection } = connectionWith(async (_o, recs) =>
+      recs.map(() => ({ success: false, errors: ['plain text failure'] }))
+    );
+    const { results } = await write(connection, [obj('A')], { A: rows('a') });
+    expect(results[0]).toMatchObject({ inserted: 0, failed: 1, firstError: 'plain text failure' });
+  });
+
+  it('counts rows missing from a short array on the picklist retry as failed', async () => {
+    const pl = obj('Case', [], {
+      fields: [
+        { name: 'Name', label: 'Name', kind: 'string', required: true },
+        { name: 'Status', label: 'Status', kind: 'picklist', required: false, picklistValues: ['New'] }
+      ]
+    });
+    const { connection } = connectionWith(async (_o, recs, call) =>
+      call === 0
+        ? recs.map(() => ({ success: false, errors: [{ statusCode: PL, message: 'bad', fields: ['Status'] }] }))
+        : [ok('Case-1')]
+    );
+    const { results, logger } = await write(
+      connection,
+      [pl],
+      {
+        Case: [
+          { Name: 'a', Status: 'x' },
+          { Name: 'b', Status: 'x' },
+          { Name: 'c', Status: 'x' }
+        ]
+      },
+      { ...options, regenerate: () => ({ Status: 'New' }) }
+    );
+    expect(results[0]).toMatchObject({ inserted: 1, failed: 2, firstError: 'no result returned' });
+    expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('2 retried row(s) got no result'));
+  });
+
+  it('timeout writes no plan: onObjectWritten is not called once aborted', async () => {
+    const ctl = new AbortController();
+    const { connection } = connectionWith(async (_o, recs) => {
+      ctl.abort();
+      return recs.map((_, i) => ok(`A-${i}`));
+    });
+    const onObjectWritten = jest.fn();
+    const { results } = await write(
+      connection,
+      [obj('A')],
+      { A: rows('a') },
+      {
+        ...options,
+        signal: ctl.signal,
+        onObjectWritten
+      }
+    );
+    expect(results[0].inserted).toBe(1);
+    expect(onObjectWritten).not.toHaveBeenCalled();
+  });
+
+  it.each(['STORAGE_LIMIT_EXCEEDED', 'REQUEST_LIMIT_EXCEEDED'])(
+    '%s on the first object: failed outcome shape, later objects skipped with the reason',
+    async code => {
+      const { connection, calls } = connectionWith(async (_o, recs) => recs.map(() => limit(code)));
+      const { results } = await write(connection, [obj('A'), obj('B')], { A: rows('a', 'b'), B: rows('c', 'd', 'e') });
+      expect(calls.map(c => c.object)).toEqual(['A']);
+      expect(results[0]).toMatchObject({ object: 'A', inserted: 0, failed: 2 });
+      expect(results[1]).toMatchObject({ object: 'B', inserted: 0, failed: 3, skipped: `Skipped: ${code}` });
+    }
+  );
+
+  it('stops after a limit hit mid-run: earlier rows stay inserted (partial), the rest is skipped', async () => {
+    const { connection, calls } = connectionWith(async (object, recs) =>
+      object === 'A' ? recs.map((_, i) => ok(`A-${i}`)) : recs.map(() => limit('STORAGE_LIMIT_EXCEEDED'))
+    );
+    const { results } = await write(connection, [obj('A'), obj('B'), obj('C')], {
+      A: rows('a'),
+      B: rows('b'),
+      C: rows('c', 'd')
+    });
+    expect(calls.map(c => c.object)).toEqual(['A', 'B']);
+    expect(results.map(r => [r.object, r.inserted, r.failed])).toEqual([
+      ['A', 1, 0],
+      ['B', 0, 1],
+      ['C', 0, 2]
+    ]);
+    expect(results[2].skipped).toContain('STORAGE_LIMIT_EXCEEDED');
+  });
+
+  it('stops later chunks of the same object on a limit', async () => {
+    const { connection, calls } = connectionWith(async (_o, recs) => recs.map(() => limit('STORAGE_LIMIT_EXCEEDED')));
+    const many = Array.from({ length: 450 }, (_, i) => ({ Name: `n${i}` }));
+    const { results } = await write(connection, [obj('A')], { A: many });
+    expect(calls).toHaveLength(1);
+    expect(results[0].inserted).toBe(0);
+  });
+
+  it('treats a thrown limit error as a limit and does not retry picklist rows', async () => {
+    const { connection, calls } = connectionWith(async (object, _recs, call) => {
+      if (call === 0) throw Object.assign(new Error('Request limit'), { errorCode: 'REQUEST_LIMIT_EXCEEDED' });
+      return [ok(`${object}-1`)];
+    });
+    const { results } = await write(connection, [obj('A'), obj('B')], { A: rows('a'), B: rows('b') });
+    expect(calls).toHaveLength(1);
+    expect(results[1]).toMatchObject({ object: 'B', failed: 1, skipped: 'Skipped: REQUEST_LIMIT_EXCEEDED' });
+  });
+
+  it('does not retry picklist rows after a limit error in the same chunk', async () => {
+    const pl = obj('Case', [], {
+      fields: [{ name: 'Name', label: 'Name', kind: 'string', required: true }]
+    });
+    const { connection, calls } = connectionWith(async () => [
+      { success: false, errors: [{ statusCode: PL, message: 'bad' }] },
+      limit('REQUEST_LIMIT_EXCEEDED')
+    ]);
+    const { results } = await write(connection, [pl], { Case: rows('a', 'b') }, { ...options, regenerate: () => ({}) });
+    expect(calls).toHaveLength(1);
+    expect(results[0]).toMatchObject({ inserted: 0, failed: 2 });
   });
 });

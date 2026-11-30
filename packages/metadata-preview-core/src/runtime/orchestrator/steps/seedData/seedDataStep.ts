@@ -161,6 +161,7 @@ export class SeedDataStep extends BaseSetupStep {
     if (abort.aborted) return this.stopped(log, 0, 0);
     const retryFaker = createFaker(undefined, locale);
     let shortfall = 0;
+    const seenKeysByObject = new Map<string, Set<string>>();
     const results = await context.uiService.withProgress('Adding sample data...', async () => {
       const generated = generateSeedRecords(
         objects.filter(o => counts.has(o.name)),
@@ -168,6 +169,7 @@ export class SeedDataStep extends BaseSetupStep {
         log,
         {
           locale,
+          seenKeysByObject,
           onShortfall: (_name, requested, produced) => {
             shortfall += requested - produced;
           }
@@ -181,7 +183,8 @@ export class SeedDataStep extends BaseSetupStep {
         {
           userId: record.userId,
           signal: abort,
-          regenerate: (object, row, fields) => regeneratePicklists(retryFaker, object, row, fields),
+          regenerate: (object, row, fields) =>
+            regeneratePicklists(retryFaker, object, row, fields, seenKeysByObject.get(object.name)),
           onObjectWritten: async written => {
             if (projectRoot)
               await writeSeedPlanFile(

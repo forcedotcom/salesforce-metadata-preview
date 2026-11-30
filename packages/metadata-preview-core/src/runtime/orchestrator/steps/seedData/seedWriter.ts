@@ -30,6 +30,8 @@ export interface SeedWriteResult {
   records: InsertedRecord[];
   /** First failure text, for the log. */
   firstError?: string;
+  /** Why the object was not written at all (an org-wide limit stopped the run). Its rows count as failed. */
+  skipped?: string;
   /**
    * Successful row UPDATES in the second pass: one per record per deferred field, so an object
    * with two deferred fields and 10 records counts up to 20. Not distinct lookups or rows.
@@ -50,8 +52,9 @@ export interface WriteOptions {
   /** Checked before each object and each chunk; on abort the writer stops and returns the partial results. */
   signal?: AbortSignal;
   /**
-   * Fresh values for the named picklist fields of one row, used to retry rows the org rejected with
-   * INVALID_OR_NULL_FOR_RESTRICTED_PICKLIST. Without it, those rows are not retried.
+   * Fresh values for the named fields of one row, used to retry rows the org rejected with
+   * INVALID_OR_NULL_FOR_RESTRICTED_PICKLIST (picklist fields) or DUPLICATE_VALUE (the duplicated
+   * fields). Without it, those rows are not retried.
    */
   regenerate?: (object: SeedObject, row: SeedRecord, fields: string[]) => SeedRecord;
   /** Injectable for tests. */
@@ -61,6 +64,26 @@ export interface WriteOptions {
 /** Retries per row for a rejected restricted picklist value. */
 export const MAX_PICKLIST_RETRIES = 2;
 const PICKLIST_ERROR = 'INVALID_OR_NULL_FOR_RESTRICTED_PICKLIST';
+const DUPLICATE_ERROR = 'DUPLICATE_VALUE';
+/** Org-wide limits: more writes would fail the same way (or, for the daily request limit, can't succeed). */
+const LIMIT_CODES = ['STORAGE_LIMIT_EXCEEDED', 'REQUEST_LIMIT_EXCEEDED', 'TOTAL_REQUESTS_LIMIT_EXCEEDED'];
+const NO_RESULT = 'no result returned';
+
+const limitCodeOf = (result: SaveResultLike): string | undefined => {
+  for (const e of result.errors ?? []) {
+    const code = typeof e === 'string' ? e : (e.statusCode ?? e.errorCode);
+    const hit = LIMIT_CODES.find(c => code === c || (typeof e === 'string' && e.includes(c)));
+    if (hit) return hit;
+  }
+  return undefined;
+};
+
+/** A thrown error (e.g. a jsforce REQUEST_LIMIT_EXCEEDED response) that names a limit code. */
+const limitCodeOfThrown = (error: unknown): string | undefined => {
+  const code = (error as { errorCode?: string; name?: string } | undefined)?.errorCode;
+  const text = `${code ?? ''} ${(error as { name?: string })?.name ?? ''} ${messageOf(error)}`;
+  return LIMIT_CODES.find(c => text.includes(c));
+};
 
 function errorText(result: SaveResultLike): string {
   const first = result.errors?.[0];
@@ -81,6 +104,18 @@ function picklistFields(result: SaveResultLike, object: SeedObject): string[] {
   const hit = picklists.filter(n => named.includes(n));
   return hit.length > 0 ? hit : picklists;
 }
+
+/** The object's fields the org named in a DUPLICATE_VALUE error; empty when it named none we know. */
+function duplicateFields(result: SaveResultLike, object: SeedObject): string[] {
+  const named = (result.errors ?? []).flatMap(e =>
+    typeof e !== 'string' && (e.statusCode ?? e.errorCode) === DUPLICATE_ERROR ? (e.fields ?? []) : []
+  );
+  return object.fields.map(f => f.name).filter(n => named.includes(n));
+}
+
+/** Fields to regenerate for a rejected row. */
+const retryFields = (result: SaveResultLike, object: SeedObject): string[] =>
+  isPicklistError(result) ? picklistFields(result, object) : duplicateFields(result, object);
 
 async function update(
   connection: Connection,
@@ -108,11 +143,15 @@ async function create(connection: Connection, name: string, rows: SeedRecord[]):
  * - Rows are saved with `allOrNone: false`, so one bad row doesn't sink the rest.
  * - A row rejected for a restricted picklist value is retried up to {@link MAX_PICKLIST_RETRIES}
  *   times with fresh values from `options.regenerate`; only that row is resent.
+ *   A row rejected as DUPLICATE_VALUE on known fields gets fresh values for just those fields, once.
  *
  * After the inserts, the optional lookups the planner deferred are set by updating the created rows.
  *
  * Returns, per object, the inserted ids and the records with the values sent.
  * Logs one line per object, and its first error as text.
+ *
+ * An org-wide limit (storage or request limit) stops all remaining writes: the objects not yet
+ * written come back with `skipped` set and their rows counted as failed. Retries stop too.
  *
  * `options.signal` stops the run between objects, chunks and retries; the partial
  * results so far are returned (an in-flight insert call is not interrupted).
@@ -129,6 +168,8 @@ export async function writeSeedRecords(
   const fillRatio = options.optionalLookupFillRatio ?? OPTIONAL_LOOKUP_FILL_RATIO;
   const ids = new Map<string, string[]>();
   const results: SeedWriteResult[] = [];
+  // Set when the org reports an org-wide limit: every remaining object is skipped.
+  let limitHit: string | undefined;
 
   for (const name of plan.order) {
     if (options.signal?.aborted) break;
@@ -141,6 +182,13 @@ export async function writeSeedRecords(
       result.failed++;
       result.firstError ??= message;
     };
+    if (limitHit) {
+      result.failed = generated.length;
+      result.skipped = `Skipped: ${limitHit}`;
+      results.push(result);
+      logger.warn(`Seed ${name} skipped: ${limitHit}`);
+      continue;
+    }
     const recordTypes = object.recordTypeIds ?? [];
     const rows: SeedRecord[] = [];
 
@@ -169,44 +217,58 @@ export async function writeSeedRecords(
     }
 
     for (let start = 0; start < rows.length; start += CHUNK_SIZE) {
-      if (options.signal?.aborted) break;
+      if (options.signal?.aborted || limitHit) break;
       const chunk = rows.slice(start, start + CHUNK_SIZE);
       const accept = (id: string, values: SeedRecord): void => {
         result.inserted++;
         result.ids.push(id);
         result.records.push({ id, values });
       };
-      // Rows rejected for a restricted picklist value, with the result that said so.
+      // Rows rejected for a restricted picklist value or a duplicate, with the result that said so.
       let pending: Array<{ row: SeedRecord; error: SaveResultLike }> = [];
       try {
         const saved = await create(connection, name, chunk);
         saved.forEach((r, i) => {
+          if (i >= chunk.length) return;
+          limitHit ??= limitCodeOf(r);
           if (r.success && r.id) accept(r.id, chunk[i]);
-          else if (options.regenerate && isPicklistError(r)) pending.push({ row: chunk[i], error: r });
+          else if (options.regenerate && (isPicklistError(r) || duplicateFields(r, object).length > 0))
+            pending.push({ row: chunk[i], error: r });
           else fail(errorText(r));
         });
+        // The org returned fewer results than rows sent: the rest are not known to be saved.
+        for (let i = saved.length; i < chunk.length; i++) fail(NO_RESULT);
+        if (saved.length < chunk.length)
+          logger.warn(`Seed ${name}: ${chunk.length - saved.length} row(s) got no result`);
       } catch (error) {
+        limitHit ??= limitCodeOfThrown(error);
         for (let i = 0; i < chunk.length; i++) fail(messageOf(error));
       }
 
       // Retry only the rejected rows, each time with newly generated picklist values.
       // Rows the org accepted are never resent, so nothing is created twice.
-      for (let attempt = 0; attempt < MAX_PICKLIST_RETRIES && pending.length > 0; attempt++) {
+      for (let attempt = 0; attempt < MAX_PICKLIST_RETRIES && pending.length > 0 && !limitHit; attempt++) {
         if (options.signal?.aborted) break;
         const retry = pending.map(({ row, error }) => ({
           ...row,
-          ...options.regenerate!(object, row, picklistFields(error, object))
+          ...options.regenerate!(object, row, retryFields(error, object))
         }));
         const before = pending;
         pending = [];
         try {
           const saved = await create(connection, name, retry);
           saved.forEach((r, i) => {
+            if (i >= retry.length) return;
+            limitHit ??= limitCodeOf(r);
             if (r.success && r.id) accept(r.id, retry[i]);
             else if (isPicklistError(r)) pending.push({ row: retry[i], error: r });
             else fail(errorText(r));
           });
+          for (let i = saved.length; i < before.length; i++) fail(NO_RESULT);
+          if (saved.length < before.length)
+            logger.warn(`Seed ${name}: ${before.length - saved.length} retried row(s) got no result`);
         } catch (error) {
+          limitHit ??= limitCodeOfThrown(error);
           for (let i = 0; i < before.length; i++) fail(messageOf(error));
         }
       }
@@ -215,7 +277,7 @@ export async function writeSeedRecords(
 
     ids.set(name, result.ids);
     results.push(result);
-    if (result.inserted > 0) {
+    if (result.inserted > 0 && !options.signal?.aborted) {
       try {
         await options.onObjectWritten?.(result);
       } catch (error) {
@@ -226,7 +288,8 @@ export async function writeSeedRecords(
     if (result.firstError) logger.warn(`Seed ${name} first error: ${result.firstError}`);
   }
 
-  await linkDeferred(connection, plan, ids, results, options, logger);
+  if (limitHit) logger.warn(`Seeding stopped: ${limitHit}`);
+  else await linkDeferred(connection, plan, ids, results, options, logger);
   return results;
 }
 

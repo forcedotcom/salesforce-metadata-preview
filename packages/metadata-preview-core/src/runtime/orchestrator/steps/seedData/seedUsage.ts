@@ -135,6 +135,11 @@ export interface ProjectUsage {
 /** How the seeder treats an sObject API name. */
 export type SeedObjectKind = 'custom' | 'standard' | 'excluded';
 
+/** True for a custom API name (`__c` suffix), whatever the casing. Salesforce names are case-insensitive. */
+export function isCustomName(name: string): boolean {
+  return name.toLowerCase().endsWith('__c');
+}
+
 /**
  * Classify an sObject API name by name alone.
  * - `custom`: ends with `__c`, namespaced or not (`Car__c`, `ns__Car__c`).
@@ -145,7 +150,7 @@ export type SeedObjectKind = 'custom' | 'standard' | 'excluded';
  */
 export function seedObjectKind(name: string): SeedObjectKind {
   const lower = name.toLowerCase();
-  if (lower.endsWith('__c')) return 'custom';
+  if (isCustomName(lower)) return 'custom';
   if (!lower.includes('__') && !BLOCKED_STANDARD_OBJECTS.has(lower)) return 'standard';
   return 'excluded';
 }

@@ -210,6 +210,32 @@ describe('extension', () => {
     expect(markDirtyMock).toHaveBeenCalledTimes(3);
   });
 
+  it('ignores create and delete events under .seed-plan/ (no markDirty, no deleteAll)', async () => {
+    const channel = { appendLine: jest.fn(), show: jest.fn(), dispose: jest.fn() };
+    const watcher = { onDidChange: jest.fn(), onDidCreate: jest.fn(), onDidDelete: jest.fn(), dispose: jest.fn() };
+    (vscode.window.createOutputChannel as jest.Mock).mockReturnValue(channel);
+    (vscode.workspace.createFileSystemWatcher as jest.Mock).mockReturnValue(watcher);
+    (vscode.workspace as any).workspaceFolders = [{ uri: { fsPath: '/workspace' } }];
+
+    activate(createContext());
+    markDirtyMock.mockClear();
+    deleteAllMock.mockClear();
+    const onCreate = watcher.onDidCreate.mock.calls[0][0];
+    const onDelete = watcher.onDidDelete.mock.calls[0][0];
+
+    onCreate({ fsPath: '/workspace/.seed-plan/Account.json' });
+    onDelete({ fsPath: '/workspace/.seed-plan/Account.json' });
+    await new Promise(r => setImmediate(r));
+    expect(markDirtyMock).not.toHaveBeenCalled();
+    expect(deleteAllMock).not.toHaveBeenCalled();
+
+    onCreate({ fsPath: '/workspace/force-app/main/default/classes/A.cls' });
+    expect(markDirtyMock).toHaveBeenCalledTimes(1);
+    onDelete({ fsPath: '/workspace/force-app/main/default/classes/A.cls' });
+    await new Promise(r => setImmediate(r));
+    expect(deleteAllMock).toHaveBeenCalledTimes(1);
+  });
+
   it('registers a workspace file watcher when a workspace folder is open', () => {
     const channel = { appendLine: jest.fn(), show: jest.fn(), dispose: jest.fn() };
     const watcher = { onDidChange: jest.fn(), onDidCreate: jest.fn(), onDidDelete: jest.fn(), dispose: jest.fn() };

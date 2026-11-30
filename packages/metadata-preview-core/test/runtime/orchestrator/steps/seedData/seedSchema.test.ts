@@ -489,6 +489,18 @@ describe('buildSeedObjects', () => {
       expect(budgetWarns[0][0]).toContain('6');
     });
 
+    it('logs no cap or budget warning after abort', async () => {
+      const logger = createStubLogger();
+      const ac = new AbortController();
+      const describe = jest.fn(async (name: string) => {
+        ac.abort();
+        return { name, label: name, createable: true, fields: [] } as DescribeSObjectLike;
+      });
+      await buildSeedObjects({ describe } as unknown as Connection, usage(many), 2, logger, ac.signal);
+      const warns = (logger.warn as jest.Mock).mock.calls.map(c => String(c[0]));
+      expect(warns.filter(w => w.includes('cap') || w.includes('budget'))).toHaveLength(0);
+    });
+
     it('does not change behavior below the budget', async () => {
       const logger = createStubLogger();
       const describe = jest.fn(async (n: string) => lookup(n));
@@ -827,6 +839,13 @@ describe('buildSeedObjects person account record types', () => {
     const { obj } = await run(account(true), query);
     expect(query).toHaveBeenCalledWith(expect.stringContaining('IsPersonType = true'));
     expect(obj.recordTypeIds).toEqual(['012000000000001AAA']);
+  });
+
+  it('detects PersonEmail case-insensitively', async () => {
+    const query = jest.fn(async () => ({ records: [] }));
+    const d = { ...account(false), fields: [field('Name'), field('personemail')] };
+    await run(d, query);
+    expect(query).toHaveBeenCalled();
   });
 
   it('does not query without PersonEmail', async () => {

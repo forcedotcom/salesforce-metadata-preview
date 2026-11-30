@@ -146,6 +146,14 @@ function requiredFallback(field: SeedField): Coerced {
   return INVALID;
 }
 
+/** The dedupe keys of one record: its unique fields plus Name, lower-cased. */
+export function dedupeKeys(object: SeedObject, record: SeedRecord): string[] {
+  return object.fields
+    .filter(f => f.unique || f.name === 'Name')
+    .filter(f => record[f.name] !== undefined)
+    .map(f => `${f.name}=${String(record[f.name]).toLowerCase()}`);
+}
+
 /**
  * Turn raw generated records into insertable ones: drop unknown keys (incl. any
  * lookup or Id), coerce each value, keep dependent picklists valid under
@@ -159,7 +167,6 @@ export function sanitizeRecords(
   random: () => number = defaultRandom()
 ): SeedRecord[] {
   const byName = new Map(object.fields.map(f => [f.name.toLowerCase(), f]));
-  const dedupeFields = object.fields.filter(f => f.unique || f.name === 'Name').map(f => f.name);
   // Junction and lookup-only objects have no scalars to generate; the writer fills their references.
   const hasReferences = object.references.length > 0 || (object.userReferences?.length ?? 0) > 0;
   const out: SeedRecord[] = [];
@@ -182,7 +189,9 @@ export function sanitizeRecords(
     const complete = object.fields.every(f => !f.required || hasOwn(clean, f.name));
     if (!complete || (Object.keys(clean).length === 0 && !hasReferences)) continue;
 
-    const keys = dedupeFields.filter(f => clean[f] !== undefined).map(f => `${f}=${String(clean[f]).toLowerCase()}`);
+    // Dedupe is per run only, on purpose: the data is generated dummy data, so the org is not
+    // read for existing unique or external-id values.
+    const keys = dedupeKeys(object, clean);
     if (keys.some(k => seenKeys.has(k))) continue;
     keys.forEach(k => seenKeys.add(k));
     out.push(clean);

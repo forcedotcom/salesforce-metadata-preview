@@ -36,6 +36,16 @@ describe('isSeedPlanPath', () => {
     expect(isSeedPlanPath('D:\\ws\\proj\\.seed-plan\\x', wroot, 'win32')).toBe(false);
   });
 
+  it('win32 root with a trailing separator and mixed separators in the path', () => {
+    expect(isSeedPlanPath('C:\\ws\\proj/.seed-plan/x', 'C:\\ws\\proj', 'win32')).toBe(true);
+    expect(isSeedPlanPath('C:\\ws\\proj\\.seed-plan\\..\\x', 'C:\\ws\\proj', 'win32')).toBe(false);
+  });
+
+  it('does not match a .seed-plan file with a similar name or a path above the root', () => {
+    expect(isSeedPlanPath('/ws/proj/.seed-plan.json', root, 'linux')).toBe(false);
+    expect(isSeedPlanPath('/ws', root, 'linux')).toBe(false);
+  });
+
   it('returns false for missing inputs', () => {
     expect(isSeedPlanPath(undefined, root, 'linux')).toBe(false);
     expect(isSeedPlanPath('/ws/proj/.seed-plan/x', undefined, 'linux')).toBe(false);

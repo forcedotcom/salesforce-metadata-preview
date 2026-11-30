@@ -1,6 +1,7 @@
 import { SourceComponent } from '@salesforce/source-deploy-retrieve';
 import { XMLParser, XMLValidator } from 'fast-xml-parser';
 import { ILogger } from '../../../../sdk/logger';
+import { isCustomName } from './seedUsage';
 
 /** Sink for what an extractor finds. */
 export interface Use {
@@ -228,7 +229,11 @@ function applyRefUnsafe(use: Use, value: string, primary: string | undefined, mo
   }
   const [object, second] = parts;
   const field = parts.length === 2 ? second : second.endsWith('__r') ? second.replace(/__r$/, '__c') : undefined;
-  if (mode === 'loose' && !(object.endsWith('__c') || (field?.endsWith('__c') && !isAllUpper(object)))) return;
+  if (
+    mode === 'loose' &&
+    !(isCustomName(object) || (field !== undefined && isCustomName(field) && !isAllUpper(object)))
+  )
+    return;
   use.object(object);
   if (field) use.field(object, field);
 }
@@ -297,7 +302,7 @@ function xmlExtractor(spec: XmlSpec): Extractor {
       const customOnly = spec.customMergeTags?.includes(tag) ?? false;
       for (const text of tagValues(xml, tag)) {
         for (const [, object, field] of text.matchAll(MERGE_FIELD_RE)) {
-          if (customOnly ? object.endsWith('__c') : primary && object.toLowerCase() === primary.toLowerCase()) {
+          if (customOnly ? isCustomName(object) : primary && object.toLowerCase() === primary.toLowerCase()) {
             metadata.field(object, field);
           }
         }
@@ -309,8 +314,9 @@ function xmlExtractor(spec: XmlSpec): Extractor {
 
 /** `X` or `Xs` for a `ns__Obj__ChangeEvent` selected entity -> the object. */
 const fromChangeEvent = (entity: string): string | undefined => {
-  if (entity.endsWith('__ChangeEvent')) return `${entity.slice(0, -'__ChangeEvent'.length)}__c`;
-  if (entity.endsWith('ChangeEvent')) return entity.slice(0, -'ChangeEvent'.length);
+  const lower = entity.toLowerCase();
+  if (lower.endsWith('__changeevent')) return `${entity.slice(0, -'__ChangeEvent'.length)}__c`;
+  if (lower.endsWith('changeevent')) return entity.slice(0, -'ChangeEvent'.length);
   return undefined;
 };
 
@@ -480,7 +486,7 @@ const XML_SPECS: Record<string, XmlSpec> = {
     custom: ctx => {
       for (const tab of tagValues(ctx.xml, 'tabs')) {
         // standard-* tabs (standard-home, standard-report, standard-File...) are not objects: drop them.
-        if (!tab.startsWith('standard-') && tab.endsWith('__c')) ctx.use.object(tab);
+        if (!tab.startsWith('standard-') && isCustomName(tab)) ctx.use.object(tab);
       }
     }
   },
@@ -1053,7 +1059,7 @@ const emailTemplateXml = xmlExtractor({ customMergeTags: ['subject', 'descriptio
 const emailTemplate: Extractor = needing(['xml', 'content'], ctx => {
   emailTemplateXml(ctx);
   for (const [, object, field] of ctx.read(ctx.component.content).matchAll(MERGE_FIELD_RE)) {
-    if (object.endsWith('__c')) ctx.metadata.field(object, field);
+    if (isCustomName(object)) ctx.metadata.field(object, field);
   }
 });
 

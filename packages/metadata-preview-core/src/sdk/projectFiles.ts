@@ -47,8 +47,12 @@ export interface IProjectFiles {
    * files. Optional: when absent, the SDK skips the write. Rejects on failure.
    * Hosts must confine writes to the workspace and refuse symlinks; the SDK's
    * own path guards are not a substitute for the host's.
+   *
+   * `options.exclusive`: create the file only if it does not exist (like open flag
+   * `wx`) and reject with `code: 'EEXIST'` otherwise. Optional: a host that ignores
+   * it just writes the file.
    */
-  writeFile?(path: string, content: string): Promise<void>;
+  writeFile?(path: string, content: string, options?: { exclusive?: boolean }): Promise<void>;
   /**
    * Stat one path WITHOUT following a final symlink (lstat semantics). Resolves
    * `undefined` when the path does not exist; rejects on any other failure.

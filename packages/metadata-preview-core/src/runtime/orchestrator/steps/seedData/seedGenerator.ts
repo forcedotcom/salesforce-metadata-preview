@@ -1,6 +1,6 @@
 import { Faker, base, en } from '@faker-js/faker';
 import { ILogger } from '../../../../sdk/logger';
-import { hasOwn, sanitizeRecords } from './seedSanitizer';
+import { dedupeKeys, hasOwn, sanitizeRecords } from './seedSanitizer';
 import { SeedField, SeedObject, SeedRecord } from './seedTypes';
 
 /** Reference "now" for seeded runs, so a seed gives the same dates whenever it runs. */
@@ -539,6 +539,7 @@ interface NumberRange {
 // Also matches standard parts such as BillingLatitude and MailingLongitude.
 const LATITUDE_RE = /latitude(__s)?$/i;
 const LONGITUDE_RE = /longitude(__s)?$/i;
+const COORDINATE_RE = /(latitude|longitude)(__s)?$/i;
 
 /** A plausible range from the field's type and digits, then (as a fallback) its name, clamped to what the field allows. */
 function numberRange(field: SeedField, refYear: number): NumberRange {
@@ -678,22 +679,37 @@ export function fakeValue(
 export function fakeRecord(faker: Faker, object: SeedObject): SeedRecord {
   const persona = createPersona(faker);
   const record: SeedRecord = {};
+  // A coordinate pair (X__Latitude__s / X__Longitude__s) is blanked together or not at all.
+  const pairBlank = new Map<string, boolean>();
   for (const field of object.fields) {
-    if (!field.required && field.name !== 'Name' && faker.number.float() < BLANK_RATIO) continue;
+    if (!field.required && field.name !== 'Name') {
+      const pair = COORDINATE_RE.test(field.name) ? field.name.replace(COORDINATE_RE, '') : undefined;
+      if (pair !== undefined) {
+        if (!pairBlank.has(pair)) pairBlank.set(pair, faker.number.float() < BLANK_RATIO);
+        if (pairBlank.get(pair)) continue;
+      } else if (faker.number.float() < BLANK_RATIO) continue;
+    }
     record[field.name] = fakeValue(faker, field, object, persona);
   }
   return record;
 }
 
 /**
- * New values for some picklist fields of a row the org rejected. Draws again
+ * New values for some fields (picklists, or fields the org reported as duplicated) of a row the org rejected. Draws again
  * (a few times) if a value comes out the same; dependent picklists stay valid
- * under their controller. Only picklist fields are returned.
+ * under their controller. Only the named fields are returned. `seenKeys` is the run's set for
+ * this object (from {@link GenerateOptions.seenKeysByObject}): the row's own old key is lifted
+ * out while it is re-checked, so an unchanged key passes but a clash with another row does not.
  */
-export function regeneratePicklists(faker: Faker, object: SeedObject, row: SeedRecord, fields: string[]): SeedRecord {
-  const picklists = object.fields.filter(
-    f => fields.includes(f.name) && (f.kind === 'picklist' || f.kind === 'multipicklist')
-  );
+export function regeneratePicklists(
+  faker: Faker,
+  object: SeedObject,
+  row: SeedRecord,
+  fields: string[],
+  seenKeys: Set<string> = new Set()
+): SeedRecord {
+  const ownKeys = dedupeKeys(object, row);
+  const picklists = object.fields.filter(f => fields.includes(f.name));
   let next: SeedRecord = {};
   for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
     const draft: SeedRecord = { ...row };
@@ -701,7 +717,10 @@ export function regeneratePicklists(faker: Faker, object: SeedObject, row: SeedR
       const value = fakeValue(faker, f, object);
       if (value !== undefined) draft[f.name] = value as SeedRecord[string];
     }
-    const [clean] = sanitizeRecords(object, [draft], new Set(), () => faker.number.float());
+    ownKeys.forEach(k => seenKeys.delete(k));
+    const [clean] = sanitizeRecords(object, [draft], seenKeys, () => faker.number.float());
+    // Rejected: the row keeps its old key.
+    if (!clean) ownKeys.forEach(k => seenKeys.add(k));
     next = {};
     for (const f of picklists)
       if (clean && hasOwn(clean, f.name) && clean[f.name] !== undefined) next[f.name] = clean[f.name];
@@ -717,6 +736,8 @@ export interface GenerateOptions {
   locale?: string;
   /** Called for each object that ends with fewer records than requested. */
   onShortfall?: (objectName: string, requested: number, produced: number) => void;
+  /** Filled with each object's run-level dedupe keys, for {@link regeneratePicklists}. */
+  seenKeysByObject?: Map<string, Set<string>>;
 }
 
 /**
@@ -738,6 +759,7 @@ export function generateSeedRecords(
   for (const object of objects) {
     const count = counts.get(object.name) ?? 0;
     const seenKeys = new Set<string>();
+    options.seenKeysByObject?.set(object.name, seenKeys);
     const out: SeedRecord[] = [];
     for (let i = 0; i < count; i++) {
       for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {

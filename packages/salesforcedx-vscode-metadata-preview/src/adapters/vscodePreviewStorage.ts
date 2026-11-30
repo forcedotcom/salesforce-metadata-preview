@@ -94,6 +94,8 @@ export class VSCodePreviewStorage implements IPreviewStorage {
     if (!username || !instanceUrl) return undefined;
 
     // The stored orgId is read from disk; a tampered value must not reach the plan files.
+    // Not compared to the file name: a copied or renamed file would return another org's record.
+    // Unrealistic, it needs a manual file copy or rename.
     const storedOrgId = config.get('orgId') ?? orgId;
     if (!this.validOrgId(storedOrgId, 'load')) return undefined;
 

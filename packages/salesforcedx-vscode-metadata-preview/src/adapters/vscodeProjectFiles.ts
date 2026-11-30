@@ -5,13 +5,17 @@ import * as vscode from 'vscode';
 import type { IProjectFiles, ILogger, ProjectFileStat } from '@salesforce/metadata-preview-core';
 import { DEFAULT_PROJECT_SOURCE } from '../constants/constants';
 
+/** One fold rule for every path compare: case-insensitive on win32 and darwin, exact elsewhere. */
+const foldCase = (p: string, platform: NodeJS.Platform = process.platform): string =>
+  platform === 'win32' || platform === 'darwin' ? p.toLowerCase() : p;
+
 /**
  * True when `file` is `root` or lies under it. Uses `path.relative`, so it is correct for
  * trailing or mixed separators, a filesystem root, and prefix-sharing siblings
- * (`/proj` vs `/proj-other`). Case is folded by `path.win32` itself, never on POSIX.
+ * (`/proj` vs `/proj-other`). Case is folded on win32 and darwin, never elsewhere.
  */
-const isPathInside = (root: string, file: string): boolean => {
-  const rel = path.relative(root, file);
+export const isPathInside = (root: string, file: string, platform: NodeJS.Platform = process.platform): boolean => {
+  const rel = path.relative(foldCase(root, platform), foldCase(file, platform));
   return rel === '' || (rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
 };
 
@@ -207,10 +211,14 @@ const LIST_FILES_CONCURRENCY = 8;
 const DIR_MODE = 0o700;
 const FILE_MODE = 0o600;
 const RENAME_RETRY_DELAY_MS = 50;
+/** Rename errors worth one retry (Windows locks; AV scanners and indexers often show as EACCES). */
+const RENAME_RETRY_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
 
 /** Test seams: platform drives case folding; sleep is the rename-retry delay. */
 export type VSCodeProjectFilesOptions = {
   platform?: NodeJS.Platform;
+  /** Force dir 0o700 / file 0o600 on writes. Default true; false leaves the modes to the umask. */
+  forceModes?: boolean;
   sleep?: (ms: number) => Promise<void>;
 };
 
@@ -248,10 +256,12 @@ export class VSCodeProjectFiles implements IProjectFiles {
     options: VSCodeProjectFilesOptions = {}
   ) {
     this.platform = options.platform ?? process.platform;
+    this.forceModes = options.forceModes ?? true;
     this.sleep = options.sleep ?? (ms => new Promise<void>(resolve => setTimeout(resolve, ms)));
   }
 
   private readonly platform: NodeJS.Platform;
+  private readonly forceModes: boolean;
   private readonly sleep: (ms: number) => Promise<void>;
 
   async getSourcePaths(): Promise<{ fsPaths: string[] }> {
@@ -409,26 +419,37 @@ export class VSCodeProjectFiles implements IProjectFiles {
   /**
    * Atomic write (temp file + rename) that creates missing parent folders.
    *
-   * Least privilege: the target must lie inside an opened workspace folder (lexically
-   * AND after symlink resolution); the parent dir is never a symlink; a symlink or
-   * non-regular file at the final path is never overwritten; dirs are created 0o700 and
-   * files 0o600. The parent is re-verified right before the rename to narrow the TOCTOU
-   * window. Refusals throw and log a warning (no file contents).
+   * Least privilege: the target must lie inside the project root (the first workspace
+   * folder, see {@link getProjectRoot}; lexically AND after symlink resolution); the
+   * parent dir is never a symlink; a symlink or non-regular file at the final path is
+   * never overwritten; missing folders are created one level at a time below the root
+   * (never recursive, so nothing outside the root is created), 0o700, and files 0o600
+   * (unless `forceModes` is false). The parent is re-verified right before the rename
+   * to narrow the TOCTOU window. With `exclusive` the file is created with `wx` (no
+   * temp, no rename) and an existing file rejects with EEXIST. Refusals throw and log a
+   * warning (no file contents).
    */
-  async writeFile(filePath: string, content: string): Promise<void> {
+  async writeFile(filePath: string, content: string, options?: { exclusive?: boolean }): Promise<void> {
     const target = path.resolve(filePath);
     const dir = path.dirname(target);
     const root = await this.findWorkspaceRoot(target);
     if (!root) this.refuse('lexical-containment', target, 'is outside the workspace');
     const realRoot = await this.realRootOf(root, target);
+    const dirMode = this.forceModes ? DIR_MODE : undefined;
+    const fileMode = this.forceModes ? FILE_MODE : undefined;
 
     await this.assertAncestorInside(dir, realRoot, target);
-    await fs.promises.mkdir(dir, { recursive: true, mode: DIR_MODE });
+    await this.mkdirBelow(root, dir, dirMode);
     await this.verifyDir(dir, root, realRoot, target, 'parent-dir');
 
+    if (options?.exclusive) {
+      // `wx` fails with EEXIST on any existing entry, symlinks included.
+      await fs.promises.writeFile(target, content, { encoding: 'utf-8', flag: 'wx', mode: fileMode });
+      return;
+    }
     const temp = path.join(dir, `.${path.basename(target)}.${randomBytes(6).toString('hex')}.tmp`);
     try {
-      await fs.promises.writeFile(temp, content, { encoding: 'utf-8', flag: 'wx', mode: FILE_MODE });
+      await fs.promises.writeFile(temp, content, { encoding: 'utf-8', flag: 'wx', mode: fileMode });
       // Never follow or replace a symlink (or directory) at the final path.
       const existing = await this.lstatOrUndefined(target);
       if (existing && (existing.isSymbolicLink() || !existing.isFile())) {
@@ -442,6 +463,20 @@ export class VSCodeProjectFiles implements IProjectFiles {
     }
   }
 
+  /** Create the folders between `root` (exclusive) and `dir`, one level at a time, never recursive. */
+  private async mkdirBelow(root: string, dir: string, mode: number | undefined): Promise<void> {
+    const segments = dir.slice(root.length).split(/[\\/]/).filter(Boolean);
+    let current = root;
+    for (const segment of segments) {
+      current = path.join(current, segment);
+      try {
+        await fs.promises.mkdir(current, mode === undefined ? undefined : { mode });
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException)?.code !== 'EEXIST') throw error;
+      }
+    }
+  }
+
   private refuse(check: string, target: string, why: string): never {
     const message = `Refused to write ${target}: path ${why}.`;
     this.logger?.warn(`${message} (check: ${check})`);
@@ -449,7 +484,7 @@ export class VSCodeProjectFiles implements IProjectFiles {
   }
 
   private fold(p: string): string {
-    return this.platform === 'win32' || this.platform === 'darwin' ? p.toLowerCase() : p;
+    return foldCase(p, this.platform);
   }
 
   private isInside(child: string, root: string): boolean {
@@ -460,20 +495,18 @@ export class VSCodeProjectFiles implements IProjectFiles {
   }
 
   /**
-   * The opened workspace folder that contains `target`: lexically, or (for a folder opened
-   * through a symlink) by the folder's real path, since callers resolve the root before
-   * building the target. Only the root itself may be a symlink; everything below it is
-   * still checked by the containment and symlink guards in {@link writeFile}.
+   * The project root ({@link getProjectRoot}) when it contains `target`: lexically, or (for
+   * a folder opened through a symlink) by its real path, since callers resolve the root
+   * before building the target. Other workspace folders never qualify. Only the root itself
+   * may be a symlink; everything below it is still checked by the guards in {@link writeFile}.
    */
   private async findWorkspaceRoot(target: string): Promise<string | undefined> {
-    const folders = (vscode.workspace.workspaceFolders ?? []).map(f => path.resolve(f.uri.fsPath));
-    const lexical = folders.find(r => this.isInside(target, r));
-    if (lexical) return lexical;
-    for (const folder of folders) {
-      const real = await fs.promises.realpath(folder).catch(() => undefined);
-      if (real !== undefined && this.isInside(target, real)) return real;
-    }
-    return undefined;
+    const projectRoot = getProjectRoot();
+    if (!projectRoot) return undefined;
+    const folder = path.resolve(projectRoot);
+    if (this.isInside(target, folder)) return folder;
+    const real = await fs.promises.realpath(folder).catch(() => undefined);
+    return real !== undefined && this.isInside(target, real) ? real : undefined;
   }
 
   private async realRootOf(root: string, target: string): Promise<string> {
@@ -527,7 +560,7 @@ export class VSCodeProjectFiles implements IProjectFiles {
       await fs.promises.rename(temp, target);
     } catch (error) {
       const code = (error as NodeJS.ErrnoException)?.code;
-      if (code !== 'EPERM' && code !== 'EBUSY') throw error;
+      if (!code || !RENAME_RETRY_CODES.has(code)) throw error;
       this.logger?.warn(`rename onto ${target} failed (${code}); retrying once.`);
       await this.sleep(RENAME_RETRY_DELAY_MS);
       await fs.promises.rename(temp, target);

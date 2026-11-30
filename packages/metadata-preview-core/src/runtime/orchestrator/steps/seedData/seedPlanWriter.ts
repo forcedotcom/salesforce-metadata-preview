@@ -35,17 +35,26 @@ const joinPath = (dir: string, name: string): string => {
   return dir.endsWith(sep) ? dir + name : dir + sep + name;
 };
 
+/** Case-insensitive file systems (win32, darwin) may report a path in a different case. */
+const foldCase = (p: string): string =>
+  process.platform === 'win32' || process.platform === 'darwin' ? p.toLowerCase() : p;
+
 /**
- * Write `<dir>/.gitignore` (`*`) so seed files are never committed. Called only
- * when we are about to create `.seed-plan/`. Never overwrites an existing file.
+ * Make sure `<dir>/.gitignore` (`*`) exists so seed files are never committed. Runs on
+ * every write, so a folder that already exists without one gets it too. Created
+ * exclusively: an existing file is never overwritten, and losing a race (EEXIST) is fine.
  * Returns false when it cannot be written.
  */
-async function writeGitignore(projectFiles: IProjectFiles, dir: string): Promise<boolean> {
+async function ensureGitignore(projectFiles: IProjectFiles, dir: string): Promise<boolean> {
   const { writeFile, statPath } = projectFiles;
   if (!writeFile || !statPath) return false;
   const file = joinPath(dir, '.gitignore');
   if (await statPath(file)) return true;
-  await writeFile(file, GITIGNORE_CONTENT);
+  try {
+    await writeFile(file, GITIGNORE_CONTENT, { exclusive: true });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code !== 'EEXIST') throw error;
+  }
   return true;
 }
 
@@ -75,9 +84,9 @@ async function isOurFile(projectFiles: IProjectFiles, file: string, size: number
  *   real path of `.seed-plan` must stay under the real project root;
  * - an existing target is replaced only if it parses as JSON and has the tag;
  *   anything else is left alone with a warning;
- * - `.seed-plan/.gitignore` (content `*`) is written only when `.seed-plan/` did
- *   not exist yet (we created it). An existing file is never overwritten and a
- *   later write never rewrites it; if ours cannot be written the plan is not written;
+ * - `.seed-plan/.gitignore` (content `*`) is written on every write when it is missing
+ *   (exclusive create, so an existing file is never overwritten and a lost race is
+ *   fine); if ours cannot be written the plan is not written;
  * - writes for one project run one at a time (an in-process queue), never overlapping;
  * - the host creates missing folders and should write atomically (temp + rename).
  *
@@ -139,12 +148,12 @@ async function writeOne(
       logger.warn(`Not writing seed plan files: ${SEED_PLAN_DIR} is not a plain folder`);
       return false;
     }
-    if (dirStat && (await realPath(dir)) !== dir) {
+    if (dirStat && foldCase(await realPath(dir)) !== foldCase(dir)) {
       logger.warn(`Not writing seed plan files: ${SEED_PLAN_DIR} resolves outside the project`);
       return false;
     }
 
-    if (!dirStat && !(await writeGitignore(projectFiles, dir))) return false;
+    if (!(await ensureGitignore(projectFiles, dir))) return false;
 
     const target = joinPath(dir, `${object}.json`);
 

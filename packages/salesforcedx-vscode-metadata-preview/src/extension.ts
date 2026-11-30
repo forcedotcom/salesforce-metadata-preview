@@ -250,6 +250,9 @@ const handOffProperties = (outcome: HandOffOutcome): Record<string, string> => {
   };
 };
 
+/** True for the previewer's own `.seed-plan/` files, which must not mark the org dirty. */
+const isSeedPlan = (fsPath?: string): boolean => isSeedPlanPath(fsPath, getProjectRoot());
+
 export function activate(context: vscode.ExtensionContext): void {
   const activationStart = Date.now();
   outputChannel = vscode.window.createOutputChannel('Metadata Preview');
@@ -690,9 +693,6 @@ export function activate(context: vscode.ExtensionContext): void {
       const glob = dir === '.' ? '**/*' : `${dir}/**/*`;
       const pattern = new vscode.RelativePattern(folder, glob);
       const watcher = vscode.workspace.createFileSystemWatcher(pattern);
-      const isSeedPlan = (fsPath?: string): boolean => {
-        return isSeedPlanPath(fsPath, getProjectRoot());
-      };
       watcher.onDidChange(uri => {
         if (isSeedPlan(uri?.fsPath)) return;
         void engine.markDirty();

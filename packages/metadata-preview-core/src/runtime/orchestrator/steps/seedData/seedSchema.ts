@@ -412,7 +412,8 @@ export async function buildSeedObjects(
           if (tried.has(parent)) continue;
           if (!pulled.has(parent)) {
             if (pulled.size >= MAX_PULLED) {
-              logger.warn(`Seed required-parent limit (${MAX_PULLED}) reached; not pulling ${parent}`);
+              if (!signal?.aborted)
+                logger.warn(`Seed required-parent limit (${MAX_PULLED}) reached; not pulling ${parent}`);
               continue;
             }
             pulled.add(parent);
@@ -454,11 +455,11 @@ export async function buildSeedObjects(
       await drain();
     }
   }
-  if (budgetHit) {
+  if (budgetHit && !signal?.aborted) {
     logger.warn(
       `Seed describe budget (${budget} = ${DESCRIBE_BUDGET_FACTOR} x maxObjects ${maxObjects}) reached after ${tried.size} describes; not describing: ${queue.filter(n => !tried.has(n)).join(', ')}`
     );
-  } else if (!signal?.aborted) {
+  } else if (!budgetHit && !signal?.aborted) {
     const left = queue.filter(n => !tried.has(n));
     if (left.length > 0) logger.warn(`Seed object cap (${maxObjects}) reached; not seeding: ${left.join(', ')}`);
   }
@@ -469,7 +470,7 @@ export async function buildSeedObjects(
     // Objects the project defines keep every field; the rest only what the project uses.
     const all = seedObjectKind(d.name) === 'custom' && defined.has(key);
     const obj = toSeedObject(d, seedSet, all ? undefined : fieldsFor(usage.fieldsInUse, key), logger);
-    if (key === 'account' && d.fields.some(f => f.name === 'PersonEmail')) {
+    if (key === 'account' && d.fields.some(f => f.name.toLowerCase() === 'personemail')) {
       obj.recordTypeIds = await withoutPersonTypes(connection, obj.recordTypeIds ?? [], logger);
     }
     described.push(obj);

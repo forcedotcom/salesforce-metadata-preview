@@ -25,6 +25,8 @@ describe('seedObjectKind', () => {
     expect(seedObjectKind('GROUP')).toBe('excluded');
     expect(seedObjectKind('PermissionSet')).toBe('excluded');
     expect(seedObjectKind('CAR__C')).toBe('custom');
+    expect(seedObjectKind('Foo__C')).toBe('custom');
+    expect(seedObjectKind('ACCOUNT')).toBe('standard');
   });
 
   it.each(['Account', 'Contact', 'Opportunity'])('%s is standard', name => {

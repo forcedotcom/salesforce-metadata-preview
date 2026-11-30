@@ -215,10 +215,77 @@ describe('writeSeedPlanFile .gitignore', () => {
     expect(fs.readFileSync(gitignore(), 'utf8')).toBe('*\n');
   });
 
-  it('does not write .gitignore into an existing folder', async () => {
+  it('writes .gitignore when the folder already exists without one', async () => {
     fs.mkdirSync(path.join(root, '.seed-plan'));
-    await writeSeedPlanFile(projectFiles, root, '00Dxx', 'Account', records, logger);
-    expect(fs.existsSync(gitignore())).toBe(false);
+    expect(await writeSeedPlanFile(projectFiles, root, '00Dxx', 'Account', records, logger)).toBe(true);
+    expect(fs.readFileSync(gitignore(), 'utf8')).toBe('*\n');
+  });
+
+  // Honors `exclusive` like a real host (flag wx).
+  const exclusiveHost = () =>
+    createNodeProjectFiles({
+      writeFile: async (p, c, options) => {
+        fs.mkdirSync(path.dirname(p), { recursive: true });
+        fs.writeFileSync(p, c, { flag: options?.exclusive ? 'wx' : 'w' });
+      }
+    });
+
+  it('creates .gitignore exclusively', async () => {
+    const writeFile = jest.fn(exclusiveHost().writeFile!);
+    const pf = { ...exclusiveHost(), writeFile };
+    await writeSeedPlanFile(pf, root, '00Dxx', 'Account', records, logger);
+    expect(writeFile).toHaveBeenCalledWith(gitignore(), '*\n', { exclusive: true });
+  });
+
+  it('treats EEXIST from the exclusive create as fine (lost race, nothing clobbered)', async () => {
+    const real = exclusiveHost();
+    const pf = {
+      ...real,
+      writeFile: async (p: string, c: string, o?: { exclusive?: boolean }) => {
+        if (p.endsWith('.gitignore')) {
+          // Another writer wins between our stat and our create.
+          fs.mkdirSync(path.dirname(p), { recursive: true });
+          fs.writeFileSync(p, 'theirs\n');
+        }
+        return real.writeFile!(p, c, o);
+      }
+    };
+    expect(await writeSeedPlanFile(pf, root, '00Dxx', 'Account', records, logger)).toBe(true);
+    expect(fs.readFileSync(gitignore(), 'utf8')).toBe('theirs\n');
+    expect(fs.existsSync(path.join(path.dirname(gitignore()), 'Account.json'))).toBe(true);
+  });
+
+  it('concurrent writers all succeed and leave one intact .gitignore', async () => {
+    const pf = exclusiveHost();
+    const results = await Promise.all(
+      ['Account', 'Contact', 'Lead', 'Case'].map(o => writeSeedPlanFile(pf, root, '00Dxx', o, records, logger))
+    );
+    expect(results).toEqual([true, true, true, true]);
+    expect(fs.readFileSync(gitignore(), 'utf8')).toBe('*\n');
+  });
+
+  describe('realPath case folding', () => {
+    const original = process.platform;
+    afterEach(() => Object.defineProperty(process, 'platform', { value: original }));
+    const upperPlanDir = () =>
+      createNodeProjectFiles({
+        realPath: async p => {
+          const real = fs.realpathSync(p);
+          return real.endsWith('.seed-plan') ? real.replace(/\.seed-plan$/, '.SEED-PLAN') : real;
+        }
+      });
+
+    it.each(['win32', 'darwin'])('accepts a differently cased real path on %s', async platform => {
+      Object.defineProperty(process, 'platform', { value: platform });
+      fs.mkdirSync(path.join(root, '.seed-plan'));
+      expect(await writeSeedPlanFile(upperPlanDir(), root, '00Dxx', 'Account', records, logger)).toBe(true);
+    });
+
+    it('still refuses a differently cased real path on linux', async () => {
+      Object.defineProperty(process, 'platform', { value: 'linux' });
+      fs.mkdirSync(path.join(root, '.seed-plan'));
+      expect(await writeSeedPlanFile(upperPlanDir(), root, '00Dxx', 'Account', records, logger)).toBe(false);
+    });
   });
 
   it('does not rewrite .gitignore on later writes', async () => {

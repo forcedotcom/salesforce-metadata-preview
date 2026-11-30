@@ -4,6 +4,17 @@ import * as path from 'path';
 import * as vscode from 'vscode';
 import { VSCodeProjectFiles } from '../../src/adapters/vscodeProjectFiles';
 
+/** Directory symlink (junction on Windows, which needs no privilege). False when the OS refuses (EPERM): the test then skips. */
+const tryLink = (target: string, link: string): boolean => {
+  try {
+    fs.symlinkSync(target, link, 'junction');
+    return true;
+  } catch (error) {
+    if (process.platform === 'win32' && (error as NodeJS.ErrnoException).code === 'EPERM') return false;
+    throw error;
+  }
+};
+
 // Real filesystem, no fs mocking (the sibling vscodeProjectFiles.test.ts mocks `fs` file-wide).
 describe('VSCodeProjectFiles.writeFile on a real temp dir', () => {
   let root: string;
@@ -43,7 +54,7 @@ describe('VSCodeProjectFiles.writeFile on a real temp dir', () => {
 
   it('accepts a workspace folder opened through a symlink (root itself may be a symlink)', async () => {
     const link = path.join(os.tmpdir(), `vscode-pf-link-${process.pid}-${Date.now()}`);
-    fs.symlinkSync(root, link);
+    if (!tryLink(root, link)) return;
     try {
       // The folder is opened by its symlink path; the target is built from the real path, as the SDK does. Native realpath, like the adapter (fs.promises.realpath), expands Windows 8.3 names.
       (vscode.workspace as any).workspaceFolders = [{ uri: { fsPath: link } }];
@@ -58,9 +69,9 @@ describe('VSCodeProjectFiles.writeFile on a real temp dir', () => {
   it('still refuses a symlinked directory below a symlinked workspace root', async () => {
     const outside = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'vscode-pf-out-')));
     const link = path.join(os.tmpdir(), `vscode-pf-link2-${process.pid}-${Date.now()}`);
-    fs.symlinkSync(root, link);
+    if (!tryLink(root, link)) return;
     try {
-      fs.symlinkSync(outside, path.join(root, '.seed-plan'));
+      if (!tryLink(outside, path.join(root, '.seed-plan'))) return;
       (vscode.workspace as any).workspaceFolders = [{ uri: { fsPath: link } }];
       const target = path.join(fs.realpathSync.native(link), '.seed-plan', 'Account.json');
       await expect(new VSCodeProjectFiles().writeFile(target, 'x')).rejects.toThrow();
@@ -68,6 +79,49 @@ describe('VSCodeProjectFiles.writeFile on a real temp dir', () => {
     } finally {
       fs.rmSync(link, { force: true });
       fs.rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses when an ancestor directory is a symlink to outside the workspace', async () => {
+    const outside = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'vscode-pf-out2-')));
+    try {
+      if (!tryLink(outside, path.join(root, 'linked'))) return;
+      const target = path.join(root, 'linked', 'sub', 'Account.json');
+      await expect(new VSCodeProjectFiles().writeFile(target, 'x')).rejects.toThrow();
+      expect(fs.readdirSync(outside)).toEqual([]);
+    } finally {
+      fs.rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses an exclusive write through a symlinked ancestor too', async () => {
+    const outside = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'vscode-pf-out3-')));
+    try {
+      if (!tryLink(outside, path.join(root, 'linked'))) return;
+      const target = path.join(root, 'linked', '.gitignore');
+      await expect(new VSCodeProjectFiles().writeFile(target, '*\n', { exclusive: true })).rejects.toThrow();
+      expect(fs.readdirSync(outside)).toEqual([]);
+    } finally {
+      fs.rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  it('exclusive creates the file once and rejects EEXIST without clobbering', async () => {
+    const target = path.join(root, '.seed-plan', '.gitignore');
+    const files = new VSCodeProjectFiles();
+    await files.writeFile(target, '*\n', { exclusive: true });
+    await expect(files.writeFile(target, 'other', { exclusive: true })).rejects.toMatchObject({ code: 'EEXIST' });
+    expect(fs.readFileSync(target, 'utf8')).toBe('*\n');
+  });
+
+  it('refuses a path in a second workspace folder', async () => {
+    const other = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'vscode-pf-other-')));
+    try {
+      (vscode.workspace as any).workspaceFolders = [{ uri: { fsPath: root } }, { uri: { fsPath: other } }];
+      await expect(new VSCodeProjectFiles().writeFile(path.join(other, 'x.json'), 'x')).rejects.toThrow();
+      expect(fs.readdirSync(other)).toEqual([]);
+    } finally {
+      fs.rmSync(other, { recursive: true, force: true });
     }
   });
 });
