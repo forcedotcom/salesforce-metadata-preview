@@ -15,7 +15,7 @@ import { DeployMetadataStep } from './steps/deployMetadata';
 import { AssignPermissionsStep } from './steps/assignPermissions';
 import { SeedDataStep } from './steps/seedData';
 import { StagePlanner } from './stagePlanner';
-import { messageOf } from '../../utils/utils';
+import { messageOf } from '../utils/utils';
 
 /**
  * Handle returned by `setupPreviewOrg`: the connection to the prepared
