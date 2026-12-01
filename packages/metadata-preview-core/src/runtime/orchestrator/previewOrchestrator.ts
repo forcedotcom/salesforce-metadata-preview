@@ -230,14 +230,15 @@ export class PreviewOrchestrator {
         status: result.success ? 'success' : 'failed',
         ...orgIds
       };
-      // Create-vs-reuse: the org step reports whether an existing warm org was
-      // reused (near-instant) or a fresh one was created (the slow provisioning
-      // path). A boolean string only — never an org id, url, or username.
+      // Step outcome counts (e.g. the seed step). Numbers and a short outcome string only.
       if (typeof result.data?.outcome === 'string') {
         stepProperties.outcome = result.data.outcome;
         if (typeof result.data.succeeded === 'number') stepProperties.succeeded = String(result.data.succeeded);
         if (typeof result.data.failed === 'number') stepProperties.failed = String(result.data.failed);
       }
+      // Create-vs-reuse: the org step reports whether an existing warm org was
+      // reused (near-instant) or a fresh one was created (the slow provisioning
+      // path). A boolean string only — never an org id, url, or username.
       if (step.name === StepName.GetOrCreateOrg && typeof result.data?.isReuse === 'boolean') {
         stepProperties.reused = String(result.data.isReuse);
       }

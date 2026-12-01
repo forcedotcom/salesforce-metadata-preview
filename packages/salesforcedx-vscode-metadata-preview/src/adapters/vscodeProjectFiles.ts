@@ -8,10 +8,11 @@ import { DEFAULT_PROJECT_SOURCE } from '../constants/constants';
  * True when `file` is `root` or lies under it. Uses `path.relative`, so it is correct for
  * trailing or mixed separators, a filesystem root, and prefix-sharing siblings
  * (`/proj` vs `/proj-other`). Case is folded by `path.win32` itself, never on POSIX.
+ * `pathApi` defaults to the host's `path`; tests pass `path.win32` or `path.posix`.
  */
-const isPathInside = (root: string, file: string): boolean => {
-  const rel = path.relative(root, file);
-  return rel === '' || (rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
+export const isPathInside = (root: string, file: string, pathApi: path.PlatformPath = path): boolean => {
+  const rel = pathApi.relative(root, file);
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${pathApi.sep}`) && !pathApi.isAbsolute(rel));
 };
 
 /**
@@ -273,6 +274,10 @@ export class VSCodeProjectFiles implements IProjectFiles {
 
   async realPath(filePath: string): Promise<string> {
     return fs.promises.realpath(filePath);
+  }
+
+  isPathInside(root: string, file: string): boolean {
+    return isPathInside(root, file);
   }
 
   /**

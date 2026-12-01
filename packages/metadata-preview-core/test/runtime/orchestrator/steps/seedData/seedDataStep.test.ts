@@ -82,6 +82,19 @@ describe('SeedDataStep (skeleton)', () => {
     const result = await step.execute(createContext());
     expect(result.success).toBe(true);
     expect(result.data).toMatchObject({ outcome: 'failed', succeeded: 0, failed: 0 });
-    expect(result.message).toContain('boom');
+    expect(result.message).toBe('Data seeding failed');
+  });
+
+  it('logs the failure reason with session tokens scrubbed, not in the result message', async () => {
+    const step = new SeedDataStep();
+    jest
+      .spyOn(step as unknown as { doExecute: () => Promise<unknown> }, 'doExecute')
+      .mockRejectedValue(new Error('bad Bearer abc123secret'));
+    const context = createContext();
+    const result = await step.execute(context);
+    expect(result.message).not.toContain('abc123secret');
+    const logged = JSON.stringify((context.logger.warn as jest.Mock).mock.calls);
+    expect(logged).toContain('REDACTED');
+    expect(logged).not.toContain('abc123secret');
   });
 });
