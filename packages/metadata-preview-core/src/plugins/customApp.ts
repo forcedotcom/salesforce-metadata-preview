@@ -3,7 +3,6 @@
  */
 import * as path from 'path';
 import { PluginMetadata, PreviewPlugin, PluginOrgContext, PluginProjectFiles, SObjectRecord, escapeSoql } from '../sdk';
-import { messageOf } from '../runtime/utils/utils';
 
 interface AppDefinitionRecord extends SObjectRecord {
   DurableId: string;
@@ -99,7 +98,7 @@ export class CustomAppMetadata implements PreviewPlugin {
     } catch (err) {
       orgContext.logger.warn('Could not read app-meta.xml to detect UIBundle — treating as non-UIBundle', {
         filePath,
-        error: messageOf(err)
+        error: err instanceof Error ? err.message : String(err)
       });
       return false;
     }
@@ -123,7 +122,7 @@ export class CustomAppMetadata implements PreviewPlugin {
     } catch (err) {
       orgContext.logger.warn('AppMenuItem.StartUrl query failed — falling back', {
         appName,
-        error: messageOf(err)
+        error: err instanceof Error ? err.message : String(err)
       });
       return undefined;
     }

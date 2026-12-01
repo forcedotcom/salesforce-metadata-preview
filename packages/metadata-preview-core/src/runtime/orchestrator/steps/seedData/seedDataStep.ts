@@ -2,7 +2,7 @@ import { BaseSetupStep, BestEffortOutcome } from '../../base/baseSetupStep';
 import { SetupContext, SetupStepResult } from '../../contracts/setupContext';
 import { BaseStepConfig, SeedDataConfig } from '../../contracts/setupStepConfig';
 import { StepName } from '../stepNameEnum';
-import { messageOf } from '../../../utils/utils';
+import { messageOf, scrubSecrets } from '../../../utils/utils';
 import { createFaker, generateSeedRecords, regeneratePicklists } from './seedGenerator';
 import { planSeedOrder } from './seedPlanner';
 import { writeSeedPlanFile } from './seedPlanWriter';
@@ -246,11 +246,11 @@ export class SeedDataStep extends BaseSetupStep {
     });
   }
 
-  /** Never fails the run: the reason goes to the log and the step reports success. */
+  /** Never fails the run: the scrubbed reason goes to the log only and the step reports success. */
   protected handleError(error: unknown, context: SetupContext, duration: number): SetupStepResult {
-    const reason = messageOf(error);
+    const reason = scrubSecrets(messageOf(error));
     this.log(context).warn(`Data seeding failed; continuing without sample data: ${reason} (${duration}ms)`);
-    return this.createBestEffortResult('failed', `Data seeding failed: ${reason}`, { succeeded: 0, failed: 0 });
+    return this.createBestEffortResult('failed', 'Data seeding failed', { succeeded: 0, failed: 0 });
   }
 }
 

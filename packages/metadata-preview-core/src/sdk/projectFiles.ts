@@ -5,7 +5,7 @@
  * implement it without faking a full filesystem.
  *
  * Required: `getSourcePaths`, `listPermissionSets`.
- * Optional: `readFile`, `writeFile`, `statPath`, `realPath`, `listFiles`, `getProjectRoot`. The SDK
+ * Optional: `readFile`, `writeFile`, `statPath`, `realPath`, `listFiles`, `getProjectRoot`, `isPathInside`. The SDK
  * degrades when one is absent (skips the step or falls back) and never fails on it.
  */
 /** Result of {@link IProjectFiles.statPath}. Describes the entry itself (symlinks are not followed). */
@@ -17,6 +17,16 @@ export interface ProjectFileStat {
   size: number;
 }
 
+/**
+ * Host-implemented access to the project's files. Hosts tell the engine what to
+ * deploy and which permission sets to assign, and optionally how to read, write,
+ * stat and list files. Non-Node hosts (e.g. a server streaming from a blob store)
+ * implement it without faking a full filesystem.
+ *
+ * Required: `getSourcePaths`, `listPermissionSets`.
+ * Optional: `readFile`, `writeFile`, `statPath`, `realPath`, `listFiles`, `isPathInside`. The SDK
+ * degrades when one is absent (skips the step or falls back) and never fails on it.
+ */
 export interface IProjectFiles {
   /**
    * Source paths for `ComponentSet.fromSource()`. Always an `{ fsPaths: string[] }`
@@ -90,4 +100,13 @@ export interface IProjectFiles {
    * rejects), the SDK writes no seed-plan files and logs a warning.
    */
   getProjectRoot?(): Promise<string | undefined>;
+  /**
+   * True when `file` is `root` or lies under it. The host decides, because containment
+   * rules are file-system specific (separators, drive letters, case folding). Both
+   * arguments are host-native paths. Used by the seed scan to keep reads inside the
+   * source roots and to group listed files by root.
+   *
+   * Optional: when absent, the seed scan reads no files and uses SDR's default node-fs scan.
+   */
+  isPathInside?(root: string, file: string): boolean;
 }

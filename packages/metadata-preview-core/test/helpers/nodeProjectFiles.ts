@@ -1,7 +1,11 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { isPathInside } from '../../src/sdk/pathContainment';
 import { IProjectFiles } from '../../src/sdk/projectFiles';
+
+const isPathInside = (root: string, file: string): boolean => {
+  const rel = path.relative(root, file);
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
+};
 
 /** Test-only IProjectFiles backed by node:fs (stands in for a Node host). */
 export const createNodeProjectFiles = (overrides: Partial<IProjectFiles> = {}): IProjectFiles => ({
@@ -29,6 +33,7 @@ export const createNodeProjectFiles = (overrides: Partial<IProjectFiles> = {}): 
     }
   },
   realPath: async p => fs.realpathSync(p),
+  isPathInside,
   // Mirrors the IProjectFiles.listFiles contract: files only, skips node_modules and .git, stays inside
   // each root (a symlink whose real target leaves the root is refused), survives loops, honors `limit`.
   listFiles: async (roots, limit = Infinity) => {

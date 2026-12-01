@@ -13,10 +13,16 @@ const foldCase = (p: string, platform: NodeJS.Platform = process.platform): stri
  * True when `file` is `root` or lies under it. Uses `path.relative`, so it is correct for
  * trailing or mixed separators, a filesystem root, and prefix-sharing siblings
  * (`/proj` vs `/proj-other`). Case is folded on win32 and darwin, never elsewhere.
+ * `pathApi` defaults to the host's `path`; tests pass `path.win32` or `path.posix`.
  */
-export const isPathInside = (root: string, file: string, platform: NodeJS.Platform = process.platform): boolean => {
-  const rel = path.relative(foldCase(root, platform), foldCase(file, platform));
-  return rel === '' || (rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
+export const isPathInside = (
+  root: string,
+  file: string,
+  platform: NodeJS.Platform = process.platform,
+  pathApi: path.PlatformPath = path
+): boolean => {
+  const rel = pathApi.relative(foldCase(root, platform), foldCase(file, platform));
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${pathApi.sep}`) && !pathApi.isAbsolute(rel));
 };
 
 /**
@@ -312,6 +318,10 @@ export class VSCodeProjectFiles implements IProjectFiles {
 
   async realPath(filePath: string): Promise<string> {
     return fs.promises.realpath(filePath);
+  }
+
+  isPathInside(root: string, file: string): boolean {
+    return isPathInside(root, file);
   }
 
   /**

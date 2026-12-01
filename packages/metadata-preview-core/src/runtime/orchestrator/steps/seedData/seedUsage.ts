@@ -1,7 +1,6 @@
 import * as nodePath from 'node:path';
 import { ComponentSet, SourceComponent, VirtualTreeContainer } from '@salesforce/source-deploy-retrieve';
 import { ILogger } from '../../../../sdk/logger';
-import { isPathInside } from '../../../../sdk/pathContainment';
 import { IProjectFiles } from '../../../../sdk/projectFiles';
 import { isApiName } from './seedNames';
 import { EXTRACTORS, Need, ReadText, Use, XmlNode } from './seedUsageExtractors';
@@ -250,12 +249,15 @@ function createReader(
   const load = (path: string): Promise<string> =>
     limit(async () => {
       if (signal?.aborted) return '';
-      // Fail closed: the size and containment guards need both statPath and realPath. A host
+      // Fail closed: the size and containment guards need statPath, realPath and isPathInside. A host
       // without them gets no file reads (metadata-declared objects are still found).
-      if (!projectFiles.statPath || !projectFiles.realPath) {
+      const isInside = projectFiles.isPathInside?.bind(projectFiles);
+      if (!projectFiles.statPath || !projectFiles.realPath || !isInside) {
         if (!warnedNoGuards) {
           warnedNoGuards = true;
-          logger?.warn('Skipping file reads for seed usage: the host has no statPath/realPath to guard them');
+          logger?.warn(
+            'Skipping file reads for seed usage: the host has no statPath/realPath/isPathInside to guard them'
+          );
         }
         return '';
       }
@@ -263,8 +265,8 @@ function createReader(
         // Real path of the whole path, not just the last component: a linked parent directory counts too.
         const target = await projectFiles.realPath(path);
         if (!target) return '';
-        // Path-aware containment (win32-safe). A file that resolves outside every source root is not read.
-        if (!(await resolveRoots()).some(root => isPathInside(root, target))) {
+        // Host-decided containment. A file that resolves outside every source root is not read.
+        if (!(await resolveRoots()).some(root => isInside(root, target))) {
           logger?.debug(`Skipping ${path} for seed usage: it resolves to ${target}, outside the source roots`);
           return '';
         }
@@ -275,7 +277,7 @@ function createReader(
           logger?.warn(`Skipping ${path} for seed usage: ${stat.size} bytes exceeds ${MAX_FILE_BYTES}`);
           return '';
         }
-        return await projectFiles.readFile!(path);
+        return await projectFiles.readFile!(target);
       } catch {
         // missing, unreadable or a folder: treated as no text
         return '';
@@ -397,13 +399,17 @@ function resolveDir(dir: string, files: string[], logger?: ILogger, knownError?:
  * SharingRules, CustomLabels, ...). That is safe here: the extractors read the parent
  * file through `projectFiles.readFile`, not through the tree.
  */
-function enumerate(fsPaths: string[], allFiles: string[] | undefined, logger?: ILogger): SourceComponent[] {
+function enumerate(
+  fsPaths: string[],
+  allFiles: string[] | undefined,
+  isPathInside: (root: string, file: string) => boolean,
+  logger?: ILogger
+): SourceComponent[] {
   if (allFiles) {
     const files = dropOrphanMeta(allFiles, logger);
     // VirtualTreeContainer only creates directories that contain a listed file, and
     // fromSource throws on a root it does not know. An empty root (or one emptied by
     // MAX_SCAN_FILES) must not lose the whole scan, so pass only roots with files.
-    // Containment is path-aware (separators, drive-letter case on Windows), not a string prefix.
     const withFiles = fsPaths.filter(root => files.some(f => isPathInside(root, f)));
     const dropped = fsPaths.filter(root => !withFiles.includes(root));
     if (dropped.length > 0) logger?.debug(`Skipping source roots with no listed files: ${dropped.join(', ')}`);
@@ -509,7 +515,8 @@ export async function scanProjectUsage(
   if (signal?.aborted) return emptyUsage();
   try {
     let files: string[] | undefined;
-    if (projectFiles.listFiles) {
+    // Grouping listed files by root needs the host's containment rule; without it use SDR's node-fs scan.
+    if (projectFiles.listFiles && projectFiles.isPathInside) {
       try {
         // One past the cap, so a tree that exceeds it is still detected (and warned about) below.
         files = await projectFiles.listFiles(fsPaths, MAX_SCAN_FILES + 1);
@@ -529,7 +536,7 @@ export async function scanProjectUsage(
         .slice(0, MAX_SCAN_FILES)
         .map(x => x.f);
     }
-    components = enumerate(fsPaths, files, logger);
+    components = enumerate(fsPaths, files, projectFiles.isPathInside?.bind(projectFiles) ?? (() => false), logger);
     if (components.length > MAX_SCAN_FILES) {
       logger?.warn(
         `Project has ${components.length} components; scanning only the first ${MAX_SCAN_FILES} for seed usage`

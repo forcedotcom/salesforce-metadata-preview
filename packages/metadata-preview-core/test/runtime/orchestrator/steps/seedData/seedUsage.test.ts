@@ -1,5 +1,5 @@
 import { createNodeProjectFiles, createNodeProjectFilesNoList } from '../../../../helpers/nodeProjectFiles';
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { trySymlink } from '../../../../helpers/symlink';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -361,7 +361,7 @@ describe('scanProjectUsage loading', () => {
     expect(l.warn).toHaveBeenCalledWith(expect.stringContaining('exceeds'));
   });
 
-  it.each([['realPath'], ['statPath']] as const)(
+  it.each([['realPath'], ['statPath'], ['isPathInside']] as const)(
     'fails closed: reads no file when the host has readFile but no %s',
     async missing => {
       write(
@@ -380,7 +380,7 @@ describe('scanProjectUsage loading', () => {
       );
       expect(readFile).not.toHaveBeenCalled();
       expect(usage.standardObjects).toEqual([]);
-      expect(l.warn).toHaveBeenCalledWith(expect.stringContaining('statPath/realPath'));
+      expect(l.warn).toHaveBeenCalledWith(expect.stringContaining('statPath/realPath/isPathInside'));
     }
   );
 
@@ -435,6 +435,26 @@ describe('scanProjectUsage loading', () => {
       expect(usage.standardObjects).toContain('opportunity');
       expect(usage.standardObjects).not.toContain('contact');
     });
+  });
+
+  it('reads the real path it checked, not the path it was given', async () => {
+    const apexMeta = `<ApexClass ${NS}><apiVersion>62.0</apiVersion></ApexClass>`;
+    const body = 'public class C { void f(){ List<Account> a = [SELECT Name FROM Account]; } }';
+    write('force-app/classes/C.cls', body);
+    write('force-app/classes/C.cls-meta.xml', apexMeta);
+    const base = createNodeProjectFiles();
+    const real = join(root, 'force-app/classes/Real.cls');
+    write('force-app/classes/Real.cls', body);
+    const readFile = jest.fn(base.readFile!);
+    await scanProjectUsage(
+      [join(root, 'force-app')],
+      createNodeProjectFiles({
+        readFile,
+        realPath: async p => (p.endsWith('C.cls') ? real : base.realPath!(p))
+      })
+    );
+    expect(readFile).toHaveBeenCalledWith(real);
+    expect(readFile).not.toHaveBeenCalledWith(join(root, 'force-app/classes/C.cls'));
   });
 
   it('asks the host for one past the cap', async () => {
@@ -552,7 +572,7 @@ describe('scanProjectUsage loading', () => {
       const validate = jest.spyOn(XMLValidator, 'validate');
       await scan(readFile);
       expect(calls).toHaveLength(2);
-      expect(readFile.mock.calls.filter(([p]) => p === wfPath())).toHaveLength(1);
+      expect(readFile.mock.calls.filter(([p]) => p === realpathSync(wfPath()))).toHaveLength(1);
       expect(validate).toHaveBeenCalledTimes(1);
       // Released from the parsed-XML cache after the last user.
       expect(cache?.has(wfPath())).toBe(false);
@@ -585,7 +605,7 @@ describe('scanProjectUsage loading', () => {
       await scan(readFile);
       expect(calls).toHaveLength(1);
       expect(calls[0].after).toBe(false);
-      expect(readFile.mock.calls.filter(([p]) => p === wfPath())).toHaveLength(1);
+      expect(readFile.mock.calls.filter(([p]) => p === realpathSync(wfPath()))).toHaveLength(1);
       expect(cache?.has(wfPath())).toBe(false);
     });
 
