@@ -7,6 +7,15 @@ import { isCustomName } from './seedUsage';
 export interface Use {
   object(name: string): void;
   field(object: string, field: string): void;
+  /** A validation rule found in local source. Only the metadata sink collects these. */
+  validationRule?(object: string, rule: LocalValidationRule): void;
+}
+
+/** The parts of a local validation rule that can change which records insert. */
+export interface LocalValidationRule {
+  active: boolean;
+  errorConditionFormula: string;
+  errorDisplayField: string;
 }
 
 /** What an extractor gets for one source component. */
@@ -371,7 +380,18 @@ const XML_SPECS: Record<string, XmlSpec> = {
       if (target && targetField) ctx.use.field(target, targetField);
     }
   },
-  ValidationRule: { object: fromDot, fields: { plain: ['errorDisplayField'] } },
+  ValidationRule: {
+    object: fromDot,
+    fields: { plain: ['errorDisplayField'] },
+    custom: (ctx, primary) => {
+      if (!primary) return;
+      ctx.use.validationRule?.(primary, {
+        active: firstTag(ctx.xml, 'active') !== 'false',
+        errorConditionFormula: firstTag(ctx.xml, 'errorConditionFormula') ?? '',
+        errorDisplayField: firstTag(ctx.xml, 'errorDisplayField') ?? ''
+      });
+    }
+  },
   RecordType: { object: fromDot, fields: { plain: ['picklist'] } },
   BusinessProcess: { object: fromDot },
   SharingReason: { object: fromDot },

@@ -1,7 +1,8 @@
 import { ILogger } from '../../../../sdk/logger';
 import { messageOf } from '../../../utils/utils';
 import { IProjectFiles, ProjectFileStat } from '../../../../sdk/projectFiles';
-import { InsertedRecord } from './seedWriter';
+import { SEED_SCHEMA_VERSION } from './seedFingerprint';
+import { SeedRecord } from './seedTypes';
 
 /** Folder in the user's project root that holds the seed plan files. */
 export const SEED_PLAN_DIR = '.seed-plan';
@@ -17,14 +18,46 @@ const MAX_EXISTING_BYTES = 10 * 1024 * 1024;
 
 export const isValidObjectApiName = (name: string): boolean => OBJECT_NAME_RE.test(name);
 
+/** One inserted record: its id in the org and the field values that were sent (keys sorted on write). */
+export interface SeedPlanRecord {
+  id: string;
+  values: SeedRecord;
+}
+
+/** An optional lookup set in a second pass, by name only (no ids). */
+export interface SeedPlanDeferredReference {
+  field: string;
+  target: string;
+}
+
 export interface SeedPlanFile {
   [SEED_PLAN_TAG]: true;
-  orgId: string;
+  version: number;
   object: string;
-  /** One entry per inserted record: its id and the generated field values. */
-  records: Array<Record<string, unknown>>;
-  /** Optional lookups set in a second pass, by name only (no ids). Absent when there are none. */
-  deferredReferences?: Array<{ field: string; target: string }>;
+  orgId: string;
+  fingerprint: string;
+  /** Only successfully inserted rows. */
+  records: SeedPlanRecord[];
+  /** Absent when there are none. */
+  deferredReferences?: SeedPlanDeferredReference[];
+}
+
+/** What the caller supplies for one object's plan; the tag and version are added on write. */
+export type SeedPlanInput = Omit<SeedPlanFile, typeof SEED_PLAN_TAG | 'version' | 'deferredReferences'> & {
+  deferredReferences?: ReadonlyArray<SeedPlanDeferredReference>;
+};
+
+/** Copy with keys sorted at every level, so rewrites never show fake diffs. */
+function sortKeys(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(sortKeys);
+  if (value !== null && typeof value === 'object') {
+    return Object.fromEntries(
+      Object.entries(value as Record<string, unknown>)
+        .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+        .map(([k, v]) => [k, sortKeys(v)])
+    );
+  }
+  return value;
 }
 
 /** Separator used by a path: backslash only for a Windows-style path with no forward slash. */
@@ -58,20 +91,104 @@ async function ensureGitignore(projectFiles: IProjectFiles, dir: string): Promis
   return true;
 }
 
-/** True when the file parses as JSON and carries the previewer's tag. */
-async function isOurFile(projectFiles: IProjectFiles, file: string, size: number): Promise<boolean> {
-  if (size > MAX_EXISTING_BYTES || !projectFiles.readFile) return false;
+/** The parsed content when the file is JSON and carries the previewer's tag; otherwise undefined. */
+async function readOurFile(
+  projectFiles: IProjectFiles,
+  file: string,
+  size: number
+): Promise<Record<string, unknown> | undefined> {
+  if (size > MAX_EXISTING_BYTES || !projectFiles.readFile) return undefined;
   try {
     const parsed: unknown = JSON.parse(await projectFiles.readFile(file));
-    return typeof parsed === 'object' && parsed !== null && (parsed as Record<string, unknown>)[SEED_PLAN_TAG] === true;
+    return typeof parsed === 'object' &&
+      parsed !== null &&
+      !Array.isArray(parsed) &&
+      (parsed as Record<string, unknown>)[SEED_PLAN_TAG] === true
+      ? (parsed as Record<string, unknown>)
+      : undefined;
   } catch {
-    return false;
+    return undefined;
   }
 }
 
+interface PlanLocation {
+  dir: string;
+  target: string;
+  /** Stat of the target, when it exists. */
+  existing?: ProjectFileStat;
+  /** Parsed content of the existing tagged file (read once, here). */
+  content?: Record<string, unknown>;
+}
+
 /**
- * Write (or update) `<projectRoot>/.seed-plan/<ObjectApiName>.json` after an
+ * The guarded part shared by read and write: valid name, plain `.seed-plan`
+ * folder inside the real project root, target directly inside it and a regular,
+ * tagged file when it exists. Read-only checks through the host's
+ * `statPath`/`realPath`. Undefined (with a warning) on any refusal.
+ */
+async function locatePlan(
+  projectFiles: IProjectFiles,
+  projectRoot: string,
+  object: string,
+  logger: ILogger,
+  verb: string
+): Promise<PlanLocation | undefined> {
+  const { statPath, realPath } = projectFiles;
+  // A host without these cannot be guarded safely: skip rather than guess.
+  if (!statPath || !realPath) return undefined;
+  if (!isValidObjectApiName(object)) {
+    logger.warn(`Not ${verb} a seed plan file: "${object}" is not a valid object API name`);
+    return undefined;
+  }
+  const rootStat = await statPath(projectRoot);
+  if (!rootStat?.isDirectory && !rootStat?.isSymbolicLink) {
+    logger.warn(`Not ${verb} a seed plan file: the project root does not exist`);
+    return undefined;
+  }
+  const realRoot = await realPath(projectRoot);
+  const dir = joinPath(realRoot, SEED_PLAN_DIR);
+
+  const dirStat = await statPath(dir);
+  if (dirStat?.isSymbolicLink || (dirStat && !dirStat.isDirectory)) {
+    logger.warn(`Not ${verb} seed plan files: ${SEED_PLAN_DIR} is not a plain folder`);
+    return undefined;
+  }
+  if (dirStat && foldCase(await realPath(dir)) !== foldCase(dir)) {
+    logger.warn(`Not ${verb} seed plan files: ${SEED_PLAN_DIR} resolves outside the project`);
+    return undefined;
+  }
+
+  // The name check above keeps `<object>.json` a single plain segment directly inside `dir`.
+  const target = joinPath(dir, `${object}.json`);
+
+  const existing: ProjectFileStat | undefined = dirStat ? await statPath(target) : undefined;
+  let content: Record<string, unknown> | undefined;
+  if (existing) {
+    if (existing.isSymbolicLink || !existing.isFile) {
+      logger.warn(`Not ${verb} ${SEED_PLAN_DIR}/${object}.json: it is not a regular file`);
+      return undefined;
+    }
+    content = await readOurFile(projectFiles, target, existing.size);
+    if (!content) {
+      logger.warn(`Not ${verb} ${SEED_PLAN_DIR}/${object}.json: it was not generated by the previewer`);
+      return undefined;
+    }
+  }
+  return { dir, target, existing, content };
+}
+
+/**
+ * Write (or update in place) `<projectRoot>/.seed-plan/<ObjectApiName>.json` after an
  * object's records were inserted. Returns true when the file was written.
+ * Nothing is written for an object with zero records; the caller passes only
+ * successfully inserted rows. Field keys in each record are sorted.
+ *
+ * Update semantics: when a tagged file already exists, its parsed JSON is the
+ * base. Unknown top-level keys are kept (existing key order is preserved, new
+ * keys are appended). The known fields (`version`, `object`, `orgId`,
+ * `fingerprint`, `records`) take the current run's values, and
+ * `deferredReferences` is set when non-empty and removed when empty. `records`
+ * is replaced as given; the caller merges same-org records beforehand.
  *
  * This is the only filesystem write the seed step does, so it is strict. All
  * file IO goes through `IProjectFiles`: the write is `projectFiles.writeFile`
@@ -82,7 +199,7 @@ async function isOurFile(projectFiles: IProjectFiles, file: string, size: number
  * - the resolved target must sit directly inside `<projectRoot>/.seed-plan/`;
  * - `.seed-plan` and the target are never symlinks (checked with lstat), and the
  *   real path of `.seed-plan` must stay under the real project root;
- * - an existing target is replaced only if it parses as JSON and has the tag;
+ * - an existing target is updated only if it parses as JSON and has the tag;
  *   anything else is left alone with a warning;
  * - `.seed-plan/.gitignore` (content `*`) is written on every write when it is missing
  *   (exclusive create, so an existing file is never overwritten and a lost race is
@@ -95,15 +212,12 @@ async function isOurFile(projectFiles: IProjectFiles, file: string, size: number
 export function writeSeedPlanFile(
   projectFiles: IProjectFiles,
   projectRoot: string,
-  orgId: string,
-  object: string,
-  records: readonly InsertedRecord[],
-  logger: ILogger,
-  deferred: ReadonlyArray<{ field: string; target: string }> = []
+  plan: SeedPlanInput,
+  logger: ILogger
 ): Promise<boolean> {
   // One write at a time per project: the checks and the host write of one plan never overlap another's.
   const previous = writeQueues.get(projectRoot) ?? Promise.resolve();
-  const run = previous.then(() => writeOne(projectFiles, projectRoot, orgId, object, records, logger, deferred));
+  const run = previous.then(() => writeOne(projectFiles, projectRoot, plan, logger));
   const tail = run.then(
     () => undefined,
     () => undefined
@@ -121,65 +235,77 @@ const writeQueues = new Map<string, Promise<void>>();
 async function writeOne(
   projectFiles: IProjectFiles,
   projectRoot: string,
-  orgId: string,
-  object: string,
-  records: readonly InsertedRecord[],
-  logger: ILogger,
-  deferred: ReadonlyArray<{ field: string; target: string }>
+  plan: SeedPlanInput,
+  logger: ILogger
 ): Promise<boolean> {
   try {
-    const { writeFile, statPath, realPath } = projectFiles;
-    // A host without these cannot be guarded safely: skip rather than guess.
-    if (!writeFile || !statPath || !realPath) return false;
-    if (!isValidObjectApiName(object)) {
-      logger.warn(`Not writing a seed plan file: "${object}" is not a valid object API name`);
-      return false;
-    }
-    const rootStat = await statPath(projectRoot);
-    if (!rootStat?.isDirectory && !rootStat?.isSymbolicLink) {
-      logger.warn('Not writing a seed plan file: the project root does not exist');
-      return false;
-    }
-    const realRoot = await realPath(projectRoot);
-    const dir = joinPath(realRoot, SEED_PLAN_DIR);
+    const { writeFile } = projectFiles;
+    if (!writeFile || plan.records.length === 0) return false;
+    const location = await locatePlan(projectFiles, projectRoot, plan.object, logger, 'writing');
+    if (!location) return false;
+    if (!(await ensureGitignore(projectFiles, location.dir))) return false;
 
-    const dirStat = await statPath(dir);
-    if (dirStat?.isSymbolicLink || (dirStat && !dirStat.isDirectory)) {
-      logger.warn(`Not writing seed plan files: ${SEED_PLAN_DIR} is not a plain folder`);
-      return false;
-    }
-    if (dirStat && foldCase(await realPath(dir)) !== foldCase(dir)) {
-      logger.warn(`Not writing seed plan files: ${SEED_PLAN_DIR} resolves outside the project`);
-      return false;
-    }
-
-    if (!(await ensureGitignore(projectFiles, dir))) return false;
-
-    const target = joinPath(dir, `${object}.json`);
-
-    const existing: ProjectFileStat | undefined = await statPath(target);
-    if (existing) {
-      if (existing.isSymbolicLink || !existing.isFile) {
-        logger.warn(`Not overwriting ${SEED_PLAN_DIR}/${object}.json: it is not a regular file`);
-        return false;
-      }
-      if (!(await isOurFile(projectFiles, target, existing.size))) {
-        logger.warn(`Not overwriting ${SEED_PLAN_DIR}/${object}.json: it was not generated by the previewer`);
-        return false;
-      }
-    }
-
-    const body: SeedPlanFile = {
-      [SEED_PLAN_TAG]: true,
-      orgId,
-      object,
-      records: records.map(r => ({ id: r.id, ...r.values })),
-      ...(deferred.length > 0 && { deferredReferences: deferred.map(({ field, target }) => ({ field, target })) })
-    };
-    await writeFile(target, `${JSON.stringify(body, null, 2)}\n`);
+    const deferred = plan.deferredReferences ?? [];
+    const body: Record<string, unknown> = { ...location.content };
+    body[SEED_PLAN_TAG] = true;
+    body.version = SEED_SCHEMA_VERSION;
+    body.object = plan.object;
+    body.orgId = plan.orgId;
+    body.fingerprint = plan.fingerprint;
+    body.records = plan.records.map(r => ({ id: r.id, values: sortKeys(r.values) as SeedRecord }));
+    if (deferred.length > 0) body.deferredReferences = deferred.map(({ field, target }) => ({ field, target }));
+    else delete body.deferredReferences;
+    await writeFile(location.target, `${JSON.stringify(body, null, 2)}\n`);
     return true;
   } catch (error) {
-    logger.warn(`Could not write seed plan file for ${object}: ${messageOf(error)}`);
+    logger.warn(`Could not write seed plan file for ${plan.object}: ${messageOf(error)}`);
     return false;
+  }
+}
+
+/** A stored plan as read back. Fields written by older or hand-edited files may be missing. */
+export interface StoredSeedPlan {
+  version?: number;
+  object: string;
+  orgId?: string;
+  fingerprint?: string;
+  records: SeedPlanRecord[];
+}
+
+const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
+const str = (v: unknown): string | undefined => (typeof v === 'string' && v !== '' ? v : undefined);
+
+/**
+ * Read `<projectRoot>/.seed-plan/<Object>.json` with the same guards as the
+ * writer (name, containment, symlinks, size cap, tag). Undefined when there is no
+ * usable plan: missing, refused, unreadable or not JSON. Records without a string
+ * id and an object `values` are dropped. Never throws.
+ */
+export async function readSeedPlanFile(
+  projectFiles: IProjectFiles,
+  projectRoot: string,
+  object: string,
+  logger: ILogger
+): Promise<StoredSeedPlan | undefined> {
+  try {
+    if (!projectFiles.readFile) return undefined;
+    const location = await locatePlan(projectFiles, projectRoot, object, logger, 'reading');
+    if (!location?.existing) return undefined;
+    const parsed = location.content;
+    if (!parsed) return undefined;
+    const records: SeedPlanRecord[] = [];
+    for (const r of Array.isArray(parsed.records) ? (parsed.records as unknown[]) : []) {
+      if (isRecord(r) && str(r.id) && isRecord(r.values)) records.push({ id: r.id as string, values: r.values });
+    }
+    return {
+      version: typeof parsed.version === 'number' ? parsed.version : undefined,
+      object,
+      orgId: str(parsed.orgId),
+      fingerprint: str(parsed.fingerprint),
+      records
+    };
+  } catch (error) {
+    logger.warn(`Could not read seed plan file for ${object}: ${messageOf(error)}`);
+    return undefined;
   }
 }

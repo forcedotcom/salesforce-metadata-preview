@@ -3,7 +3,7 @@ import { ComponentSet, SourceComponent, VirtualTreeContainer } from '@salesforce
 import { ILogger } from '../../../../sdk/logger';
 import { IProjectFiles } from '../../../../sdk/projectFiles';
 import { isApiName } from './seedNames';
-import { EXTRACTORS, Need, ReadText, Use, XmlNode } from './seedUsageExtractors';
+import { EXTRACTORS, LocalValidationRule, Need, ReadText, Use, XmlNode } from './seedUsageExtractors';
 
 /**
  * Setup and system objects that are never worth seeding, even when the project
@@ -143,6 +143,8 @@ export interface ProjectUsage {
   objectUseCounts: ReadonlyMap<string, number>;
   /** Objects the project uses that cannot be seeded, with the reason. Lowercased names, sorted. */
   unseedable?: Array<{ name: string; reason: string }>;
+  /** Per object, the validation rules found in local `.validationRule-meta.xml` files. */
+  validationRules: Map<string, LocalValidationRule[]>;
 }
 
 /** How the seeder treats an sObject API name. */
@@ -449,7 +451,8 @@ const emptyUsage = (): ProjectUsage => ({
   standardObjects: [],
   definedObjects: [],
   fieldsInUse: new Map(),
-  objectUseCounts: new Map()
+  objectUseCounts: new Map(),
+  validationRules: new Map()
 });
 
 /**
@@ -509,7 +512,16 @@ export async function scanProjectUsage(
       securityFields.get(key)!.add(f.toLowerCase());
     }
   };
-  const use: Use = { object: n => void addObject(n), field: (o, f) => addField(o, f) };
+  const rules = new Map<string, LocalValidationRule[]>();
+  const use: Use = {
+    object: n => void addObject(n),
+    field: (o, f) => addField(o, f),
+    validationRule: (o, rule) => {
+      const key = addObject(o);
+      if (!key) return;
+      rules.set(key, [...(rules.get(key) ?? []), rule]);
+    }
+  };
 
   let components: SourceComponent[] = [];
   if (signal?.aborted) return emptyUsage();
@@ -574,7 +586,8 @@ export async function scanProjectUsage(
       const events = recorded[i];
       const record = (target: Use): Use => ({
         object: n => void events.push(() => target.object(n)),
-        field: (o, f) => void events.push(() => target.field(o, f))
+        field: (o, f) => void events.push(() => target.field(o, f)),
+        validationRule: (o, rule) => void events.push(() => target.validationRule?.(o, rule))
       });
       const read: ReadText = p => (p ? (texts.get(p) ?? '') : '');
       try {
@@ -639,6 +652,7 @@ export async function scanProjectUsage(
     unseedable: sorted.flatMap(name => {
       const reason = UNSEEDABLE_STANDARD_OBJECTS.get(name);
       return reason ? [{ name, reason }] : [];
-    })
+    }),
+    validationRules: rules
   };
 }

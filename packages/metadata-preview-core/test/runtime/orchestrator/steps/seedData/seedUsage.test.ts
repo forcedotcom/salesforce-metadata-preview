@@ -891,5 +891,16 @@ describe('scanProjectUsage memory, abort and caps', () => {
       const usage = await scanProjectUsage([join(root, 'force-app')], createNodeProjectFiles());
       expect(usage.customObjects).toEqual(['real__c']);
     });
+
+    it('collects local validation rules per object, from the path', async () => {
+      write(
+        'force-app/main/default/objects/Account/validationRules/Big.validationRule-meta.xml',
+        `<?xml version="1.0"?><ValidationRule ${NS}><fullName>Big</fullName><active>false</active><errorConditionFormula>AnnualRevenue &gt; 1</errorConditionFormula><errorDisplayField>Tier__c</errorDisplayField><errorMessage>x</errorMessage></ValidationRule>`
+      );
+      const usage = await scanProjectUsage([join(root, 'force-app')], createNodeProjectFiles());
+      expect(usage.validationRules.get('account')).toEqual([
+        { active: false, errorConditionFormula: 'AnnualRevenue > 1', errorDisplayField: 'Tier__c' }
+      ]);
+    });
   }
 });

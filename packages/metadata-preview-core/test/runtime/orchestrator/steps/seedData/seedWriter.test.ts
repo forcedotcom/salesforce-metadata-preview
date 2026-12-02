@@ -3,7 +3,9 @@ import { planSeedOrder } from '../../../../../src/runtime/orchestrator/steps/see
 import { SeedObject, SeedRecord } from '../../../../../src/runtime/orchestrator/steps/seedData/seedTypes';
 import {
   MAX_PICKLIST_RETRIES,
+  WRITE_RETRIES,
   WriteOptions,
+  isTransientError,
   writeSeedRecords
 } from '../../../../../src/runtime/orchestrator/steps/seedData/seedWriter';
 import { createStubLogger } from '../../../../helpers/loggerTestUtils';
@@ -119,9 +121,11 @@ describe('writeSeedRecords', () => {
       {
         object: 'Child',
         inserted: 0,
+        updated: 0,
         failed: 1,
         ids: [],
         records: [],
+        failures: [{ index: 0, op: 'insert', message: 'No Parent record to link Main__c to' }],
         firstError: 'No Parent record to link Main__c to'
       }
     ]);
@@ -151,9 +155,14 @@ describe('writeSeedRecords', () => {
       {
         object: 'Car__c',
         inserted: 1,
+        updated: 0,
         failed: 2,
         ids: ['Car__c-1'],
         records: [{ id: 'Car__c-1', values: { Name: 'ok' } }],
+        failures: [
+          { index: 1, op: 'insert', message: 'bad value' },
+          { index: 2, op: 'insert', message: 'bad value' }
+        ],
         firstError: 'bad value'
       }
     ]);
@@ -642,6 +651,191 @@ describe('restricted picklist retries', () => {
       );
       expect(updates).toHaveLength(0);
       expect(results.find(r => r.object === 'A')!.linked).toBeUndefined();
+    });
+  });
+
+  describe('transient retry and per-row errors', () => {
+    type Result = { success: boolean; id?: string; errors?: Array<{ message: string; statusCode?: string }> };
+    const conn = (script: (op: string, rows: Array<Record<string, unknown>>, n: number) => Result[] | Error) => {
+      const calls: Array<{ op: string; rows: Array<Record<string, unknown>> }> = [];
+      let n = 0;
+      const handle = (op: string) =>
+        jest.fn(async (rows: Array<Record<string, unknown>>) => {
+          calls.push({ op, rows });
+          const out = script(op, rows, ++n);
+          if (out instanceof Error) throw out;
+          return out;
+        });
+      const connection = {
+        sobject: () => ({ create: handle('create'), update: handle('update') })
+      } as unknown as Connection;
+      return { connection, calls };
+    };
+    const ok = (id: string): Result => ({ success: true, id });
+    const lock: Result = { success: false, errors: [{ message: 'locked', statusCode: 'UNABLE_TO_LOCK_ROW' }] };
+    const sleep = jest.fn(async (_ms: number): Promise<void> => undefined);
+    const go = async (connection: Connection, recs: SeedRecord[], extra: Partial<WriteOptions> = {}) => {
+      const logger = createStubLogger();
+      const results = await writeSeedRecords(
+        connection,
+        planSeedOrder([obj('Car__c')]),
+        new Map([['Car__c', obj('Car__c')]]),
+        new Map([['Car__c', recs]]),
+        { ...options, sleep, baseDelayMs: 10, ...extra },
+        logger
+      );
+      return { results, logger };
+    };
+
+    beforeEach(() => sleep.mockClear());
+
+    it('retries only the failed transient rows once, and the retry can succeed', async () => {
+      const { connection, calls } = conn((_op, _rows, n) => (n === 1 ? [ok('a'), lock, ok('c')] : [ok('b')]));
+      const { results } = await go(connection, rows('1', '2', '3'));
+      expect(calls.map(c => c.rows.length)).toEqual([3, 1]);
+      expect(calls[1].rows.map(r => r.Name)).toEqual(['2']);
+      expect(sleep.mock.calls.map(c => c[0])).toEqual([10]);
+      expect(results[0]).toMatchObject({ inserted: 3, failed: 0, ids: ['a', 'b', 'c'] });
+      expect(results[0].records.map(r => r.values.Name)).toEqual(['1', '2', '3']);
+    });
+
+    it('gives up after one retry (2 calls) and records the code and message', async () => {
+      const { connection, calls } = conn(() => [lock]);
+      const { results, logger } = await go(connection, rows('1'));
+      expect(WRITE_RETRIES).toBe(1);
+      expect(calls).toHaveLength(2);
+      expect(results[0].failures).toEqual([{ index: 0, op: 'insert', code: 'UNABLE_TO_LOCK_ROW', message: 'locked' }]);
+      expect(results[0].firstErrorCode).toBe('UNABLE_TO_LOCK_ROW');
+      expect(logger.warn).toHaveBeenCalledWith('Seed Car__c first error: UNABLE_TO_LOCK_ROW: locked');
+    });
+
+    it('does not retry a non-transient error', async () => {
+      const { connection, calls } = conn(() => [
+        { success: false, errors: [{ message: 'bad', statusCode: 'FIELD_CUSTOM_VALIDATION_EXCEPTION' }] }
+      ]);
+      const { results } = await go(connection, rows('1'));
+      expect(calls).toHaveLength(1);
+      expect(sleep).not.toHaveBeenCalled();
+      expect(results[0].failed).toBe(1);
+    });
+
+    it('retries a thrown network error, then records it without throwing', async () => {
+      const err = Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' });
+      const { connection, calls } = conn(() => err);
+      const { results } = await go(connection, rows('1', '2'));
+      expect(calls).toHaveLength(2);
+      expect(results[0]).toMatchObject({ inserted: 0, failed: 2, firstErrorCode: 'ECONNRESET' });
+    });
+
+    it('recovers when a thrown error clears', async () => {
+      const { connection } = conn((_o, _r, n) => (n === 1 ? new Error('socket hang up') : [ok('a')]));
+      const { results } = await go(connection, rows('1'));
+      expect(results[0]).toMatchObject({ inserted: 1, failed: 0 });
+    });
+
+    it('stops retrying when aborted', async () => {
+      const ac = new AbortController();
+      const { connection, calls } = conn(() => [lock]);
+      sleep.mockImplementationOnce(async () => {
+        ac.abort();
+      });
+      await go(connection, rows('1'), { signal: ac.signal });
+      expect(calls).toHaveLength(1);
+    });
+
+    it('classifies transient errors', () => {
+      for (const [code, msg] of [
+        ['UNABLE_TO_LOCK_ROW', 'x'],
+        ['REQUEST_LIMIT_EXCEEDED', 'x'],
+        ['ETIMEDOUT', 'x'],
+        ['ERROR_HTTP_503', 'x'],
+        [undefined, 'Request timed out'],
+        [undefined, 'socket hang up']
+      ] as const)
+        expect(isTransientError(code, msg)).toBe(true);
+      for (const [code, msg] of [
+        ['REQUIRED_FIELD_MISSING', 'missing'],
+        ['ERROR_HTTP_404', 'nf'],
+        [undefined, 'Apex trigger X caused an unexpected exception']
+      ] as const)
+        expect(isTransientError(code, msg)).toBe(false);
+    });
+  });
+
+  describe('update by stored id', () => {
+    it('updates rows that have a stored id and inserts the rest, never deleting', async () => {
+      const calls: Array<{ op: string; rows: Array<Record<string, unknown>> }> = [];
+      const connection = {
+        sobject: () => ({
+          update: jest.fn(async (rows: Array<Record<string, unknown>>) => {
+            calls.push({ op: 'update', rows });
+            return rows.map(r => ({ success: true, id: r.Id }));
+          }),
+          create: jest.fn(async (rows: Array<Record<string, unknown>>) => {
+            calls.push({ op: 'create', rows });
+            return rows.map((_r, i) => ({ success: true, id: `new${i}` }));
+          }),
+          destroy: jest.fn(),
+          delete: jest.fn()
+        })
+      } as unknown as Connection;
+      const results = await writeSeedRecords(
+        connection,
+        planSeedOrder([obj('Car__c')]),
+        new Map([['Car__c', obj('Car__c')]]),
+        new Map([['Car__c', rows('a', 'b', 'c')]]),
+        { ...options, updateIds: new Map([['Car__c', ['id1', 'id2']]]) },
+        createStubLogger()
+      );
+      expect(calls).toEqual([
+        {
+          op: 'update',
+          rows: [
+            { Id: 'id1', Name: 'a' },
+            { Id: 'id2', Name: 'b' }
+          ]
+        },
+        { op: 'create', rows: [{ Name: 'c' }] }
+      ]);
+      expect(results[0]).toMatchObject({ inserted: 1, updated: 2, failed: 0, ids: ['id1', 'id2', 'new0'] });
+      expect(results[0].records[0]).toEqual({ id: 'id1', values: { Name: 'a' } });
+    });
+
+    it('records an update failure with its id and keeps the other rows', async () => {
+      const connection = {
+        sobject: () => ({
+          update: jest.fn(async () => [
+            { success: false, errors: [{ message: 'gone', statusCode: 'ENTITY_IS_DELETED' }] },
+            { success: true, id: 'id2' }
+          ])
+        })
+      } as unknown as Connection;
+      const results = await writeSeedRecords(
+        connection,
+        planSeedOrder([obj('Car__c')]),
+        new Map([['Car__c', obj('Car__c')]]),
+        new Map([['Car__c', rows('a', 'b')]]),
+        { ...options, updateIds: new Map([['Car__c', ['id1', 'id2']]]), sleep: async () => undefined },
+        createStubLogger()
+      );
+      expect(results[0].failures).toEqual([
+        { index: 0, op: 'update', id: 'id1', code: 'ENTITY_IS_DELETED', message: 'gone' }
+      ]);
+      expect(results[0]).toMatchObject({ updated: 1, failed: 1 });
+    });
+
+    it('keeps known ids available as lookup targets and counts kept parents', async () => {
+      const Parent = obj('Parent');
+      const Child = obj('Child', [{ field: 'Main__c', target: 'Parent', required: true }]);
+      const { calls } = await run(
+        [Parent, Child],
+        { Child: rows('c1') },
+        {
+          ...options,
+          knownIds: new Map([['Parent', ['P-known']]])
+        }
+      );
+      expect(calls[0].records).toEqual([{ Name: 'c1', Main__c: 'P-known' }]);
     });
   });
 });

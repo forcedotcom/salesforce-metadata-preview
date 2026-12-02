@@ -58,7 +58,8 @@ describe('SeedDataStep', () => {
     standardObjects,
     definedObjects: customObjects,
     fieldsInUse: new Map(),
-    objectUseCounts: new Map()
+    objectUseCounts: new Map(),
+    validationRules: new Map()
   });
 
   const seedObject = (name: string): SeedObject => ({
@@ -71,9 +72,11 @@ describe('SeedDataStep', () => {
   const written = (object: string, id: string): SeedWriteResult => ({
     object,
     inserted: 1,
+    updated: 0,
     failed: 0,
     ids: [id],
-    records: [{ id, values: { Name: `${object} 1` } }]
+    records: [{ id, values: { Name: `${object} 1` } }],
+    failures: []
   });
 
   const record = (overrides: Partial<PreviewOrgRecord> = {}): PreviewOrgRecord => ({
@@ -207,9 +210,11 @@ describe('SeedDataStep', () => {
       const file = path.join(fs.realpathSync(root), '.seed-plan', 'Car__c.json');
       expect(JSON.parse(fs.readFileSync(file, 'utf8'))).toEqual({
         'preview-generated-seed-plan': true,
+        version: 1,
         orgId: '00Dxx0000000001AAA',
         object: 'Car__c',
-        records: [{ id: 'a01xx0000000001AAA', Name: 'Car__c 1' }]
+        fingerprint: expect.stringMatching(/^[0-9a-f]{64}$/),
+        records: [{ id: 'a01xx0000000001AAA', values: { Name: 'Car__c 1' } }]
       });
     });
 
@@ -232,7 +237,9 @@ describe('SeedDataStep', () => {
     });
 
     it('writes no plan file when nothing was inserted', async () => {
-      mockWrite.mockResolvedValue([{ object: 'Car__c', inserted: 0, failed: 6, ids: [], records: [] }]);
+      mockWrite.mockResolvedValue([
+        { object: 'Car__c', inserted: 0, updated: 0, failed: 6, ids: [], records: [], failures: [] }
+      ]);
       const result = await new SeedDataStep().execute(createContext());
       expect(result.success).toBe(true);
       expect(fs.existsSync(path.join(root, '.seed-plan'))).toBe(false);
@@ -324,7 +331,16 @@ describe('SeedDataStep', () => {
 
     it('counts rows the writer reported as failed from short result arrays', async () => {
       mockWrite.mockResolvedValue([
-        { object: 'Car__c', inserted: 2, failed: 4, ids: [], records: [], firstError: 'no result returned' }
+        {
+          object: 'Car__c',
+          inserted: 2,
+          updated: 0,
+          failed: 4,
+          ids: [],
+          records: [],
+          failures: [],
+          firstError: 'no result returned'
+        }
       ]);
       const result = await new SeedDataStep().execute(createContext());
       expect(result.data).toMatchObject({ outcome: 'partial', inserted: 2, failed: 4 });
@@ -334,8 +350,17 @@ describe('SeedDataStep', () => {
       mockBuild.mockResolvedValue([seedObject('A'), seedObject('B'), seedObject('C')]);
       mockWrite.mockResolvedValue([
         written('A', 'a01'),
-        { object: 'B', inserted: 0, failed: 6, ids: [], records: [] },
-        { object: 'C', inserted: 0, failed: 6, ids: [], records: [], skipped: 'Skipped: STORAGE_LIMIT_EXCEEDED' }
+        { object: 'B', inserted: 0, updated: 0, failed: 6, ids: [], records: [], failures: [] },
+        {
+          object: 'C',
+          inserted: 0,
+          updated: 0,
+          failed: 6,
+          ids: [],
+          records: [],
+          failures: [],
+          skipped: 'Skipped: STORAGE_LIMIT_EXCEEDED'
+        }
       ]);
       const result = await new SeedDataStep().execute(createContext());
       expect(result.data).toMatchObject({ outcome: 'partial', inserted: 1, failed: 12 });
@@ -355,14 +380,18 @@ describe('SeedDataStep', () => {
     });
 
     it('partial: some inserted and some failed', async () => {
-      mockWrite.mockResolvedValue([{ object: 'Car__c', inserted: 4, failed: 2, ids: [], records: [] }]);
+      mockWrite.mockResolvedValue([
+        { object: 'Car__c', inserted: 4, updated: 0, failed: 2, ids: [], records: [], failures: [] }
+      ]);
       const { result } = await run();
       expect(result.success).toBe(true);
       expect(result.data).toMatchObject({ outcome: 'partial', inserted: 4, failed: 2 });
     });
 
     it('failed: nothing inserted with failures', async () => {
-      mockWrite.mockResolvedValue([{ object: 'Car__c', inserted: 0, failed: 6, ids: [], records: [] }]);
+      mockWrite.mockResolvedValue([
+        { object: 'Car__c', inserted: 0, updated: 0, failed: 6, ids: [], records: [], failures: [] }
+      ]);
       const { result } = await run();
       expect(result.success).toBe(true);
       expect(result.data).toMatchObject({ outcome: 'failed', inserted: 0, failed: 6 });
@@ -389,7 +418,9 @@ describe('SeedDataStep', () => {
     });
 
     it('skipped: objects planned but nothing written', async () => {
-      mockWrite.mockResolvedValue([{ object: 'Car__c', inserted: 0, failed: 0, ids: [], records: [] }]);
+      mockWrite.mockResolvedValue([
+        { object: 'Car__c', inserted: 0, updated: 0, failed: 0, ids: [], records: [], failures: [] }
+      ]);
       const { result } = await run();
       expect(result.success).toBe(true);
       expect(result.data).toMatchObject({ outcome: 'skipped', inserted: 0, failed: 0 });
