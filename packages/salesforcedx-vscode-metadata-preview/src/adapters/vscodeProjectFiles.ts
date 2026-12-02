@@ -214,6 +214,8 @@ export function getPackageDirectories(
 /** Directories read in parallel per batch by {@link VSCodeProjectFiles.listFiles}. */
 const LIST_FILES_CONCURRENCY = 8;
 
+/** Folder of the seed plan files, the only one deleteFile accepts. Same value as core's SEED_PLAN_DIR (not imported: a value import of core breaks the suites that mock `fs`). */
+const SEED_PLAN_DIR = '.seed-plan';
 const DIR_MODE = 0o700;
 const FILE_MODE = 0o600;
 const RENAME_RETRY_DELAY_MS = 50;
@@ -500,6 +502,33 @@ export class VSCodeProjectFiles implements IProjectFiles {
     }
   }
 
+  /**
+   * Delete one seed plan file; the only delete the host offers. Refuses (throws and logs) unless the
+   * target is a `.json` file directly inside a folder named `.seed-plan`, lies inside the project root
+   * (lexically and after symlink resolution), the `.seed-plan` folder is a plain directory, and the
+   * file itself is a regular file (a symlink or directory is never removed). A missing file or
+   * folder is not an error. EPERM/EBUSY/EACCES (Windows locks, scanners) get one retry.
+   */
+  async deleteFile(filePath: string): Promise<void> {
+    const target = path.resolve(filePath);
+    const dir = path.dirname(target);
+    if (!target.endsWith('.json') || path.basename(dir) !== SEED_PLAN_DIR) {
+      this.refuse('not-a-plan-file', target, 'is not a .json file in a .seed-plan folder', 'delete');
+    }
+    const root = await this.findWorkspaceRoot(target);
+    if (!root) this.refuse('lexical-containment', target, 'is outside the workspace', 'delete');
+    const realRoot = await this.realRootOf(root, target, 'delete');
+    await this.assertAncestorInside(dir, realRoot, target, 'delete');
+    if (!(await this.lstatOrUndefined(dir))) return;
+    await this.verifyDir(dir, root, realRoot, target, 'parent-dir', 'delete');
+    const existing = await this.lstatOrUndefined(target);
+    if (!existing) return;
+    if (existing.isSymbolicLink() || !existing.isFile()) {
+      this.refuse('final-path-not-regular-file', target, 'is not a regular file', 'delete');
+    }
+    await this.unlinkWithRetry(target);
+  }
+
   /** Create the folders between `root` (exclusive) and `dir`, one level at a time, never recursive. */
   private async mkdirBelow(root: string, dir: string, mode: number | undefined): Promise<void> {
     const segments = dir.slice(root.length).split(/[\\/]/).filter(Boolean);
@@ -514,8 +543,8 @@ export class VSCodeProjectFiles implements IProjectFiles {
     }
   }
 
-  private refuse(check: string, target: string, why: string): never {
-    const message = `Refused to write ${target}: path ${why}.`;
+  private refuse(check: string, target: string, why: string, verb: 'write' | 'delete' = 'write'): never {
+    const message = `Refused to ${verb} ${target}: path ${why}.`;
     this.logger?.warn(`${message} (check: ${check})`);
     throw new Error(message);
   }
@@ -546,11 +575,11 @@ export class VSCodeProjectFiles implements IProjectFiles {
     return real !== undefined && this.isInside(target, real) ? real : undefined;
   }
 
-  private async realRootOf(root: string, target: string): Promise<string> {
+  private async realRootOf(root: string, target: string, verb: 'write' | 'delete' = 'write'): Promise<string> {
     try {
       return await fs.promises.realpath(root);
     } catch {
-      return this.refuse('workspace-root-realpath', target, 'has a workspace root that cannot be resolved');
+      return this.refuse('workspace-root-realpath', target, 'has a workspace root that cannot be resolved', verb);
     }
   }
 
@@ -564,7 +593,12 @@ export class VSCodeProjectFiles implements IProjectFiles {
   }
 
   /** Before mkdir: the deepest existing ancestor must resolve inside the real root. */
-  private async assertAncestorInside(dir: string, realRoot: string, target: string): Promise<void> {
+  private async assertAncestorInside(
+    dir: string,
+    realRoot: string,
+    target: string,
+    verb: 'write' | 'delete' = 'write'
+  ): Promise<void> {
     let current = dir;
     while (!(await this.lstatOrUndefined(current))) {
       const parent = path.dirname(current);
@@ -573,21 +607,46 @@ export class VSCodeProjectFiles implements IProjectFiles {
     }
     const real = await fs.promises.realpath(current).catch(() => undefined);
     if (real === undefined || !this.isInside(real, realRoot)) {
-      this.refuse('ancestor-realpath-containment', target, 'has a parent that resolves outside the workspace');
+      this.refuse('ancestor-realpath-containment', target, 'has a parent that resolves outside the workspace', verb);
     }
   }
 
   /** The parent dir must be a real directory (not a symlink) resolving inside the real root. */
-  private async verifyDir(dir: string, root: string, realRoot: string, target: string, check: string): Promise<void> {
+  private async verifyDir(
+    dir: string,
+    root: string,
+    realRoot: string,
+    target: string,
+    check: string,
+    verb: 'write' | 'delete' = 'write'
+  ): Promise<void> {
     if (this.fold(dir) !== this.fold(root)) {
       const st = await this.lstatOrUndefined(dir);
       if (!st || st.isSymbolicLink() || !st.isDirectory()) {
-        this.refuse(`${check}-not-plain-directory`, target, 'has a parent that is missing or a symlink');
+        this.refuse(`${check}-not-plain-directory`, target, 'has a parent that is missing or a symlink', verb);
       }
     }
     const real = await fs.promises.realpath(dir).catch(() => undefined);
     if (real === undefined || !this.isInside(real, realRoot)) {
-      this.refuse(`${check}-realpath-containment`, target, 'has a parent that resolves outside the workspace');
+      this.refuse(`${check}-realpath-containment`, target, 'has a parent that resolves outside the workspace', verb);
+    }
+  }
+
+  /** unlink can fail EPERM/EBUSY/EACCES on Windows (locks, scanners): retry once. A file already gone is fine. */
+  private async unlinkWithRetry(target: string): Promise<void> {
+    try {
+      await fs.promises.unlink(target);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException)?.code;
+      if (code === 'ENOENT') return;
+      if (!code || !RENAME_RETRY_CODES.has(code)) throw error;
+      this.logger?.warn(`delete of ${target} failed (${code}); retrying once.`);
+      await this.sleep(RENAME_RETRY_DELAY_MS);
+      try {
+        await fs.promises.unlink(target);
+      } catch (retryError) {
+        if ((retryError as NodeJS.ErrnoException)?.code !== 'ENOENT') throw retryError;
+      }
     }
   }
 

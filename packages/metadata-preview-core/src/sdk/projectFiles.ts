@@ -75,6 +75,14 @@ export interface IProjectFiles {
    */
   statPath?(path: string): Promise<ProjectFileStat | undefined>;
   /**
+   * Delete one seed plan file (`<projectRoot>/.seed-plan/<object>.json`) so a corrupted plan
+   * is gone before its replacement is written. The SDK only calls it with a path that passed
+   * its plan guards, and a host must refuse any other path (not a regular `.json` file in a
+   * `.seed-plan` folder inside the workspace). A missing file is not an error. Optional: when
+   * absent, the corrupted file is overwritten by the next successful write instead.
+   */
+  deleteFile?(path: string): Promise<void>;
+  /**
    * Resolve a path to its canonical real path (symlinks resolved). Rejects when
    * it cannot be resolved. Optional, same use and fallback as `statPath`.
    */

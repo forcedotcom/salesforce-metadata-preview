@@ -377,38 +377,102 @@ describe('writeSeedPlanFile over a corrupted plan', () => {
     fs.rmSync(root, { recursive: true, force: true });
   });
 
-  it.each([
-    ['org id', { orgId: 'bad', records: [{ id: GOOD, values: { Name: 'Old' } }] }],
-    [
-      'record id',
-      {
-        orgId: ORG,
-        records: [
-          { id: GOOD, values: { Name: 'Old' } },
-          { id: 'x', values: {} }
-        ]
-      }
-    ]
-  ])('replaces a plan with an invalid %s from scratch', async (_label, body) => {
-    const dir = path.join(root, '.seed-plan');
-    fs.mkdirSync(dir);
+  const dir = () => path.join(root, '.seed-plan');
+  const file = () => path.join(dir(), 'account.json');
+  const fresh = [{ id: '001xx0000000001AAA', values: { Name: 'New' } }];
+  const seedCorrupted = (body: Record<string, unknown> = { orgId: 'bad' }) => {
+    fs.mkdirSync(dir(), { recursive: true });
     fs.writeFileSync(
-      path.join(dir, 'account.json'),
+      file(),
       JSON.stringify({
         [SEED_PLAN_TAG]: true,
         extra: 'keep?',
         deferredReferences: [{ field: 'F', target: 'T' }],
+        records: [{ id: GOOD, values: { Name: 'Old' } }],
         ...body
       })
     );
-    const fresh = [{ id: '001xx0000000001AAA', values: { Name: 'New' } }];
+  };
+  const withDelete = (overrides: Partial<IProjectFiles> = {}) => {
+    const calls: string[] = [];
+    const base = createNodeProjectFiles();
+    const deleteFile = jest.fn(async (p: string) => {
+      calls.push('delete');
+      fs.rmSync(p, { force: true });
+    });
+    const writeFile: IProjectFiles['writeFile'] = async (p, c, o) => {
+      if (!p.endsWith('.gitignore')) calls.push('write');
+      return base.writeFile!(p, c, o);
+    };
+    return { calls, deleteFile, host: createNodeProjectFiles({ deleteFile, writeFile, ...overrides }) };
+  };
+
+  it('replaces a plan with an invalid org id from scratch when the host cannot delete', async () => {
+    seedCorrupted();
     expect(await writeSeedPlanFile(createNodeProjectFiles(), root, ORG, 'Account', fresh, logger)).toBe(true);
-    const written = JSON.parse(fs.readFileSync(path.join(dir, 'account.json'), 'utf8'));
+    const written = JSON.parse(fs.readFileSync(file(), 'utf8'));
     expect(written.records).toEqual(fresh);
     expect(written.orgId).toBe(ORG);
     expect(written.extra).toBeUndefined();
     expect(written.deferredReferences).toBeUndefined();
     expect(JSON.stringify(written)).not.toContain('Old');
+  });
+
+  it('deletes the corrupted plan before writing the new one', async () => {
+    seedCorrupted();
+    const { calls, deleteFile, host } = withDelete();
+    expect(await writeSeedPlanFile(host, root, ORG, 'Account', fresh, logger)).toBe(true);
+    expect(calls).toEqual(['delete', 'write']);
+    expect(deleteFile).toHaveBeenCalledTimes(1);
+    expect(path.basename(deleteFile.mock.calls[0][0])).toBe('account.json');
+    expect(JSON.parse(fs.readFileSync(file(), 'utf8')).records).toEqual(fresh);
+    expect(JSON.parse(fs.readFileSync(file(), 'utf8')).extra).toBeUndefined();
+  });
+
+  it('leaves no plan file when the write after the delete fails', async () => {
+    seedCorrupted();
+    const base = createNodeProjectFiles();
+    const writeFile: IProjectFiles['writeFile'] = async (p, c, o) => {
+      if (p.endsWith('.gitignore')) return base.writeFile!(p, c, o);
+      throw new Error('disk full');
+    };
+    const { deleteFile, host } = withDelete({ writeFile });
+    expect(await writeSeedPlanFile(host, root, ORG, 'Account', fresh, logger)).toBe(false);
+    expect(deleteFile).toHaveBeenCalledTimes(1);
+    expect(fs.existsSync(file())).toBe(false);
+  });
+
+  it('writes nothing when the delete fails', async () => {
+    seedCorrupted();
+    const written: string[] = [];
+    const base = createNodeProjectFiles();
+    const writeFile: IProjectFiles['writeFile'] = async (p, c, o) => {
+      written.push(p);
+      return base.writeFile!(p, c, o);
+    };
+    const host = createNodeProjectFiles({ deleteFile: jest.fn().mockRejectedValue(new Error('locked')), writeFile });
+    expect(await writeSeedPlanFile(host, root, ORG, 'Account', fresh, logger)).toBe(false);
+    expect(written.filter(p => !p.endsWith('.gitignore'))).toEqual([]);
+    expect(JSON.parse(fs.readFileSync(file(), 'utf8')).orgId).toBe('bad');
+  });
+
+  it('does not delete a plan whose only problem is a bad record id; it is updated in place', async () => {
+    seedCorrupted({ orgId: ORG, records: [{ id: 'x', values: {} }] });
+    const { deleteFile, host } = withDelete();
+    expect(await writeSeedPlanFile(host, root, ORG, 'Account', fresh, logger)).toBe(true);
+    expect(deleteFile).not.toHaveBeenCalled();
+    expect(JSON.parse(fs.readFileSync(file(), 'utf8')).extra).toBe('keep?');
+  });
+
+  it('never calls deleteFile for a path that is not a guarded plan file', async () => {
+    const { deleteFile, host } = withDelete();
+    // a healthy plan, a bad object name, and an untagged file that is not ours
+    expect(await writeSeedPlanFile(host, root, ORG, 'Account', fresh, logger)).toBe(true);
+    expect(await writeSeedPlanFile(host, root, ORG, '../evil', fresh, logger)).toBe(false);
+    fs.writeFileSync(path.join(dir(), 'lead.json'), JSON.stringify({ orgId: 'bad' }));
+    expect(await writeSeedPlanFile(host, root, ORG, 'Lead', fresh, logger)).toBe(false);
+    expect(deleteFile).not.toHaveBeenCalled();
+    expect(fs.readFileSync(path.join(dir(), 'lead.json'), 'utf8')).toBe('{"orgId":"bad"}');
   });
 });
 
@@ -694,7 +758,7 @@ describe('readSeedPlanFile', () => {
     expect(await readSeedPlanFile(refusing, root, 'Account', logger)).toBeUndefined();
   });
 
-  it('treats a plan with any invalid record id as corrupted (no partial use) and warns once', async () => {
+  it('drops only the records with an invalid id, keeps the rest and warns once with the count', async () => {
     fs.mkdirSync(dir());
     const write = (ids: string[]) =>
       fs.writeFileSync(
@@ -704,15 +768,22 @@ describe('readSeedPlanFile', () => {
     for (const bad of ['', '001', `${ID_A}X`, '001xx00000000-1AAA']) {
       (logger.warn as jest.Mock).mockClear();
       write([ID_A, bad, ID_B]);
-      expect(await readSeedPlanFile(projectFiles, root, 'Account', logger)).toBeUndefined();
+      const plan = await readSeedPlanFile(projectFiles, root, 'Account', logger);
+      expect(plan?.records.map(r => r.id)).toEqual([ID_A, ID_B]);
       expect(logger.warn).toHaveBeenCalledTimes(1);
-      expect((logger.warn as jest.Mock).mock.calls[0][0]).toContain('corrupted plan');
+      expect((logger.warn as jest.Mock).mock.calls[0][0]).toContain('Dropped 1 record(s)');
     }
+    (logger.warn as jest.Mock).mockClear();
+    write(['x', 'y', ID_A]);
+    expect((await readSeedPlanFile(projectFiles, root, 'Account', logger))?.records).toHaveLength(1);
+    expect((logger.warn as jest.Mock).mock.calls[0][0]).toContain('Dropped 2 record(s)');
+    (logger.warn as jest.Mock).mockClear();
     write(['001xx000000001A', ID_A]);
     expect((await readSeedPlanFile(projectFiles, root, 'Account', logger))?.records.map(r => r.id)).toEqual([
       '001xx000000001A',
       ID_A
     ]);
+    expect(logger.warn).not.toHaveBeenCalled();
   });
 
   it('treats a plan with an invalid org id as corrupted, and accepts 15 and 18 character org ids', async () => {

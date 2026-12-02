@@ -69,21 +69,17 @@ const str = (v: unknown): string | undefined => (typeof v === 'string' && v !== 
 
 /**
  * Why a stored plan is corrupted, or undefined when it is fine: an org id that is present but
- * invalid, or a record whose id is not 15 or 18 alphanumeric characters.
+ * invalid. A bad record id does not corrupt the plan; the reader drops just that record.
  *
  * Known limits, on purpose: ids are only format-checked, never looked up in the org (no org
  * reads), so a record deleted in the org later is not detected; a lookup to it or an update by
- * its id can fail and the row is reported as failed. A corrupted plan is replaced by a fresh
- * one; rows created earlier stay in the org (the step never deletes), so regenerating can
- * leave duplicates.
+ * its id can fail and the row is reported as failed. A corrupted plan is deleted and replaced by
+ * a fresh one; rows created earlier stay in the org (the step never deletes records), so
+ * regenerating can leave duplicates.
  */
 function corruptionOf(plan: Record<string, unknown>): string | undefined {
   const orgId = str(plan.orgId);
-  if (orgId !== undefined && !ORG_ID_RE.test(orgId)) return 'its org id is not valid';
-  for (const r of Array.isArray(plan.records) ? (plan.records as unknown[]) : []) {
-    if (isRecord(r) && !RECORD_ID_RE.test(str(r.id) ?? '')) return 'a record id is not valid';
-  }
-  return undefined;
+  return orgId !== undefined && !ORG_ID_RE.test(orgId) ? 'its org id is not valid' : undefined;
 }
 
 /** The path with every backslash turned into a forward slash, for separator checks and comparisons. */
@@ -228,7 +224,8 @@ async function locatePlan(
  * `fingerprint`, `records`) take the current run's values, and
  * `deferredReferences` is set when non-empty and removed when empty. `records`
  * is replaced as given; the caller merges same-org records beforehand. A corrupted
- * existing file (see `corruptionOf`) is not merged: the new plan fully replaces it.
+ * existing file (see `corruptionOf`) is not merged: it is deleted (when the host has
+ * `deleteFile`) and the new plan is written from scratch.
  *
  * This is the only filesystem write the seed step does, so it is strict. All
  * file IO goes through `IProjectFiles`: the write is `projectFiles.writeFile`
@@ -287,9 +284,14 @@ async function writeOne(
 
     const deferred = plan.deferredReferences ?? [];
     // A corrupted file is replaced from scratch: nothing of it (not even unknown keys) is carried over.
+    // It is deleted first, so if the write below fails or hangs no stale plan is left behind. A host
+    // without `deleteFile` falls back to the full overwrite of the next successful write.
+    // `location.target` already passed the plan guards, so this only ever deletes a plan file.
     const corrupted = location.content ? corruptionOf(location.content) : undefined;
-    if (corrupted)
+    if (corrupted) {
       logger.warn(`Replacing corrupted plan ${SEED_PLAN_DIR}/${plan.object.toLowerCase()}.json: ${corrupted}`);
+      await projectFiles.deleteFile?.(location.target);
+    }
     const body: Record<string, unknown> = corrupted ? {} : { ...location.content };
     body[SEED_PLAN_TAG] = true;
     body.version = SEED_SCHEMA_VERSION;
@@ -320,8 +322,8 @@ export interface StoredSeedPlan {
  * Read `<projectRoot>/.seed-plan/<Object>.json` with the same guards as the
  * writer (name, containment, symlinks, size cap, tag). Undefined when there is no
  * usable plan: missing, refused, unreadable, not JSON, or corrupted (an org id that is present but
- * invalid, or any record with an id that is not 15 or 18 alphanumeric characters; one warning,
- * no partial use). Non-object records and records without an object `values` are dropped.
+ * invalid; one warning). A record without a valid 15 or 18 character id, a non-object record
+ * and a record without an object `values` are dropped; one warning gives the count dropped for a bad id.
  * Never throws.
  */
 export async function readSeedPlanFile(
@@ -343,9 +345,14 @@ export async function readSeedPlanFile(
     }
     const orgId = str(parsed.orgId);
     const records: SeedPlanRecord[] = [];
+    let badIds = 0;
     for (const r of Array.isArray(parsed.records) ? (parsed.records as unknown[]) : []) {
-      if (isRecord(r) && isRecord(r.values)) records.push({ id: r.id as string, values: r.values });
+      if (!isRecord(r)) continue;
+      if (!RECORD_ID_RE.test(str(r.id) ?? '')) badIds++;
+      else if (isRecord(r.values)) records.push({ id: r.id as string, values: r.values });
     }
+    if (badIds > 0)
+      logger.warn(`Dropped ${badIds} record(s) with an invalid id from ${SEED_PLAN_DIR}/${object.toLowerCase()}.json`);
     return {
       version: typeof parsed.version === 'number' ? parsed.version : undefined,
       object,
