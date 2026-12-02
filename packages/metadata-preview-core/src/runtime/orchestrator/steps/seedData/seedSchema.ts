@@ -41,7 +41,13 @@ export interface DescribeSObjectLike {
   /** True for list and hierarchy custom settings: config, never seeded. */
   customSetting?: boolean;
   fields: DescribeFieldLike[];
-  recordTypeInfos?: Array<{ recordTypeId: string; available: boolean; master: boolean; active?: boolean }>;
+  recordTypeInfos?: Array<{
+    recordTypeId: string;
+    available: boolean;
+    master: boolean;
+    active?: boolean;
+    developerName?: string;
+  }>;
 }
 
 const KIND_BY_DESCRIBE_TYPE: Record<string, SeedFieldKind> = {
@@ -270,16 +276,19 @@ export function toSeedObject(
     }
   }
 
-  const recordTypeIds = (describe.recordTypeInfos ?? [])
-    .filter(rt => rt.available && !rt.master && rt.active !== false)
-    .map(rt => rt.recordTypeId);
+  const assignable = (describe.recordTypeInfos ?? []).filter(rt => rt.available && !rt.master && rt.active !== false);
+  const recordTypeIds = assignable.map(rt => rt.recordTypeId);
+  const named = assignable.filter(rt => rt.developerName);
   return {
     name: describe.name.toLowerCase(),
     label: describe.label,
     fields,
     references,
     userReferences,
-    recordTypeIds
+    recordTypeIds,
+    ...(named.length > 0 && {
+      recordTypeNames: Object.fromEntries(named.map(rt => [rt.recordTypeId, rt.developerName!]))
+    })
   };
 }
 

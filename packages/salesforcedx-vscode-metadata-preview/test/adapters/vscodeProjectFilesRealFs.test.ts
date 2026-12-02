@@ -125,3 +125,78 @@ describe('VSCodeProjectFiles.writeFile on a real temp dir', () => {
     }
   });
 });
+
+describe('VSCodeProjectFiles.readFile with maxBytes on a real temp dir', () => {
+  let root: string;
+  const files = () => new VSCodeProjectFiles();
+
+  beforeEach(() => {
+    root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'vscode-pf-read-')));
+    (vscode.workspace as any).workspaceFolders = [{ uri: { fsPath: root } }];
+  });
+  afterEach(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  it('reads a file as before when no cap is given', async () => {
+    const file = path.join(root, 'a.txt');
+    fs.writeFileSync(file, 'x'.repeat(100));
+    expect(await files().readFile(file)).toBe('x'.repeat(100));
+  });
+
+  it('reads a file at or under the cap, UTF-8 intact', async () => {
+    const file = path.join(root, 'a.txt');
+    fs.writeFileSync(file, 'h\u00e9llo');
+    const size = Buffer.byteLength('h\u00e9llo');
+    expect(await files().readFile(file, { maxBytes: size })).toBe('h\u00e9llo');
+    expect(await files().readFile(file, { maxBytes: size + 100 })).toBe('h\u00e9llo');
+    fs.writeFileSync(path.join(root, 'empty.txt'), '');
+    expect(await files().readFile(path.join(root, 'empty.txt'), { maxBytes: 0 })).toBe('');
+  });
+
+  it('rejects a file over the cap', async () => {
+    const file = path.join(root, 'big.txt');
+    fs.writeFileSync(file, 'x'.repeat(11));
+    await expect(files().readFile(file, { maxBytes: 10 })).rejects.toThrow('over 10 bytes');
+  });
+
+  it('rejects a path that is not a regular file', async () => {
+    const dir = path.join(root, 'folder');
+    fs.mkdirSync(dir);
+    await expect(files().readFile(dir, { maxBytes: 10 })).rejects.toThrow();
+  });
+
+  it('closes the file handle on success and on rejection', async () => {
+    const file = path.join(root, 'a.txt');
+    fs.writeFileSync(file, 'x'.repeat(11));
+    const close = jest.fn();
+    const open = fs.promises.open.bind(fs.promises);
+    const spy = jest.spyOn(fs.promises, 'open').mockImplementation(async (...args: Parameters<typeof open>) => {
+      const handle = await open(...args);
+      const realClose = handle.close.bind(handle);
+      handle.close = async () => {
+        close();
+        await realClose();
+      };
+      return handle;
+    });
+    try {
+      await expect(files().readFile(file, { maxBytes: 5 })).rejects.toThrow();
+      await files().readFile(file, { maxBytes: 50 });
+      expect(close).toHaveBeenCalledTimes(2);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('still refuses a file outside the workspace, with or without a cap', async () => {
+    const outside = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'vscode-pf-out-')));
+    try {
+      fs.writeFileSync(path.join(outside, 's.txt'), 'secret');
+      await expect(files().readFile(path.join(outside, 's.txt'), { maxBytes: 100 })).rejects.toThrow(
+        'outside the workspace'
+      );
+      await expect(files().readFile(path.join(outside, 's.txt'))).rejects.toThrow('outside the workspace');
+    } finally {
+      fs.rmSync(outside, { recursive: true, force: true });
+    }
+  });
+});

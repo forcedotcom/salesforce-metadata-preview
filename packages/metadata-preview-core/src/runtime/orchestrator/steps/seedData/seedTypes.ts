@@ -67,6 +67,8 @@ export interface SeedObject {
   recordTypeIds?: string[];
   /** Per record type id, per picklist field: the values that record type allows (describe order). Missing entry: all values. */
   recordTypePicklists?: Record<string, Record<string, string[]>>;
+  /** Record type id to its developer name (describe). Org independent, so the fingerprint uses it instead of the ids. */
+  recordTypeNames?: Record<string, string>;
 }
 
 /** A generated record: field API name to value. */

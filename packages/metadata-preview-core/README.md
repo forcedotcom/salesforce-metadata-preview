@@ -48,7 +48,10 @@ The runtime classes (`OrgManager`, `PreviewOrchestrator`, the steps, `OrgUtilsIm
   - Object names must be plain API names. The target must sit directly in `.seed-plan/`. `.seed-plan` and the target are never symlinks, and the real path stays under the real project root.
   - An existing target is replaced only if it parses as JSON and carries the plan tag.
   - Writes for one project run one at a time.
+  - A plan with an invalid org id or any invalid record id is corrupted. It is ignored, and the next write replaces it from scratch (nothing is merged). Rows created earlier stay in the org, because the step never deletes, so regenerating can leave duplicates.
+  - Plan ids are only format-checked. There is no existence check and no org read. A record deleted in the org later is not detected, so a lookup to it or an update by id can fail and the row is reported as failed.
   - Needs `getProjectRoot`, `writeFile`, `statPath` and `realPath`. If any is missing, no plan files are written.
+  - The fingerprint treats `string`, `combobox` and `encryptedstring` as one `string` kind on purpose. The generator makes the same data for them, so a change between them does not trigger a re-seed.
 
 ## Seed data: object and field name casing
 

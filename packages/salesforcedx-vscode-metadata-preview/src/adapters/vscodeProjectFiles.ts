@@ -289,8 +289,13 @@ export class VSCodeProjectFiles implements IProjectFiles {
     return [...names];
   }
 
-  /** Reads a file whose real path (symlinks resolved) is inside the workspace; throws otherwise. */
-  async readFile(filePath: string): Promise<string> {
+  /**
+   * Reads a file whose real path (symlinks resolved) is inside the workspace; throws otherwise.
+   * With `options.maxBytes` the read is capped: the opened file must be a regular file of at most
+   * `maxBytes`, and at most `maxBytes + 1` bytes are read, so a file that grows after the check
+   * is still not read whole. Rejects when over the cap.
+   */
+  async readFile(filePath: string, options?: { maxBytes?: number }): Promise<string> {
     const folder = vscode.workspace.workspaceFolders?.[0];
     if (!folder) {
       throw new Error('No workspace folder open');
@@ -302,7 +307,29 @@ export class VSCodeProjectFiles implements IProjectFiles {
     if (!isPathInside(realRoot, realFile)) {
       throw new Error(`Refusing to read a file outside the workspace: ${filePath}`);
     }
-    return fs.promises.readFile(filePath, 'utf-8');
+    if (options?.maxBytes === undefined) return fs.promises.readFile(filePath, 'utf-8');
+    return this.readCapped(realFile, options.maxBytes);
+  }
+
+  /** fstat the opened file, then read at most `maxBytes + 1` bytes of it; always closes the handle. */
+  private async readCapped(realFile: string, maxBytes: number): Promise<string> {
+    const handle = await fs.promises.open(realFile, 'r');
+    try {
+      const stat = await handle.stat();
+      if (!stat.isFile()) throw new Error(`Refusing to read a file that is not a regular file: ${realFile}`);
+      if (stat.size > maxBytes) throw new Error(`Refusing to read a file over ${maxBytes} bytes: ${realFile}`);
+      const buffer = Buffer.alloc(Math.min(stat.size, maxBytes) + 1);
+      let total = 0;
+      while (total < buffer.length) {
+        const { bytesRead } = await handle.read(buffer, total, buffer.length - total, null);
+        if (bytesRead === 0) break;
+        total += bytesRead;
+      }
+      if (total > maxBytes) throw new Error(`Refusing to read a file over ${maxBytes} bytes: ${realFile}`);
+      return buffer.toString('utf-8', 0, total);
+    } finally {
+      await handle.close();
+    }
   }
 
   /** lstat (does not follow a final symlink); undefined when the path does not exist. */

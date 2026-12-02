@@ -15,13 +15,15 @@ const base = (): SeedObject => ({
   ],
   references: [{ field: 'Owner__c', target: 'Acct__c', required: true }],
   userReferences: ['U2__c', 'U1__c'],
-  recordTypeIds: ['012B', '012A']
+  recordTypeIds: ['012B', '012A'],
+  recordTypeNames: { '012B': 'Sport', '012A': 'Basic' },
+  recordTypePicklists: { '012B': { Stage__c: ['B'] } }
 });
 const fp = (o: SeedObject, extra = {}) => computeSeedFingerprint(o, { locale: 'en_US', ...extra });
 
 describe('seedFingerprint', () => {
-  it('is a sha256 hex and stable', () => {
-    expect(fp(base())).toMatch(/^[0-9a-f]{64}$/);
+  it('is a 16 char hex (64-bit) and stable', () => {
+    expect(fp(base())).toMatch(/^[0-9a-f]{16}$/);
     expect(fp(base())).toBe(fp(base()));
   });
 
@@ -55,7 +57,7 @@ describe('seedFingerprint', () => {
     ['validFor', (o: SeedObject) => (o.fields[1].validFor = { A: ['x'] })],
     ['references', (o: SeedObject) => (o.references[0].required = false)],
     ['userReferences', (o: SeedObject) => o.userReferences!.push('U3__c')],
-    ['recordTypeIds', (o: SeedObject) => o.recordTypeIds!.push('012C')],
+    ['record types', (o: SeedObject) => o.recordTypeIds!.push('012C')],
     ['name', (o: SeedObject) => (o.name = 'Boat__c')],
     ['label', (o: SeedObject) => (o.label = 'Boat')],
     ['added field', (o: SeedObject) => o.fields.push({ name: 'N__c', label: 'N', kind: 'int', required: false })]
@@ -63,6 +65,35 @@ describe('seedFingerprint', () => {
     const o = base();
     mutate(o);
     expect(fp(o)).not.toBe(fp(base()));
+  });
+
+  describe('record types', () => {
+    const elsewhere = (): SeedObject => {
+      const o = base();
+      o.recordTypeIds = ['012Z', '012Y'];
+      o.recordTypeNames = { '012Z': 'Sport', '012Y': 'Basic' };
+      o.recordTypePicklists = { '012Z': { Stage__c: ['B'] } };
+      return o;
+    };
+
+    it('is the same for the same record types with different ids in another org', () => {
+      expect(fp(elsewhere())).toBe(fp(base()));
+    });
+
+    it('changes when a record type picklist changes', () => {
+      const o = elsewhere();
+      o.recordTypePicklists = { '012Z': { Stage__c: ['A', 'B'] } };
+      expect(fp(o)).not.toBe(fp(base()));
+    });
+
+    it('changes when a record type is removed or renamed', () => {
+      const removed = elsewhere();
+      removed.recordTypeIds = ['012Z'];
+      expect(fp(removed)).not.toBe(fp(base()));
+      const renamed = elsewhere();
+      renamed.recordTypeNames = { '012Z': 'Sport', '012Y': 'Other' };
+      expect(fp(renamed)).not.toBe(fp(base()));
+    });
   });
 
   it('sorts validFor controller values', () => {

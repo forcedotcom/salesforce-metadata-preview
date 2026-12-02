@@ -213,7 +213,7 @@ describe('SeedDataStep', () => {
         version: 1,
         orgId: '00Dxx0000000001AAA',
         object: 'Car__c',
-        fingerprint: expect.stringMatching(/^[0-9a-f]{64}$/),
+        fingerprint: expect.stringMatching(/^[0-9a-f]{16}$/),
         records: [{ id: 'a01xx0000000001AAA', values: { Name: 'Car__c 1' } }]
       });
     });

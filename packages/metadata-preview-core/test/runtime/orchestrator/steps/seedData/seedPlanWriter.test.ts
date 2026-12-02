@@ -14,8 +14,8 @@ import { createStubLogger } from '../../../../helpers/loggerTestUtils';
 import { trySymlink } from '../../../../helpers/symlink';
 
 const records = [
-  { id: '001A', values: { Name: 'Acme', Industry: 'Tech' } },
-  { id: '001B', values: { Name: 'Globex' } }
+  { id: '001xx0000000001AAA', values: { Name: 'Acme', Industry: 'Tech' } },
+  { id: '001xx0000000002AAA', values: { Name: 'Globex' } }
 ];
 
 const writeSeedPlanFile = (
@@ -64,8 +64,8 @@ describe('writeSeedPlanFile', () => {
       orgId: '00Dxx',
       fingerprint: 'fp1',
       records: [
-        { id: '001A', values: { Industry: 'Tech', Name: 'Acme' } },
-        { id: '001B', values: { Name: 'Globex' } }
+        { id: '001xx0000000001AAA', values: { Industry: 'Tech', Name: 'Acme' } },
+        { id: '001xx0000000002AAA', values: { Name: 'Globex' } }
       ]
     });
     expect(fs.readdirSync(planDir()).sort()).toEqual(['.gitignore', 'account.json']); // no temp files left
@@ -125,7 +125,7 @@ describe('writeSeedPlanFile', () => {
           [SEED_PLAN_TAG]: true,
           version: 1,
           object: 'Account',
-          orgId: 'old',
+          orgId: '00Dxx0000000009AAA',
           aNote: 1,
           ...extra
         })
@@ -155,7 +155,7 @@ describe('writeSeedPlanFile', () => {
     });
 
     it('updates the known fields from the current run', async () => {
-      seedExisting({ fingerprint: 'old', version: 7, records: [{ id: 'x', values: {} }] });
+      seedExisting({ fingerprint: 'old', version: 7, records: [{ id: '001xx0000000009AAA', values: {} }] });
       await writeSeedPlanFile(projectFiles, root, '00Dyy', 'Account', records, logger, { fingerprint: 'fp2' });
       expect(read('account.json')).toMatchObject({
         [SEED_PLAN_TAG]: true,
@@ -168,9 +168,9 @@ describe('writeSeedPlanFile', () => {
 
     it('removes deferredReferences when the current list is empty and sets it when not', async () => {
       seedExisting({ deferredReferences: [{ field: 'A__c', target: 'A' }] });
-      await writeSeedPlanFile(projectFiles, root, '00Dxx', 'Account', records, logger);
+      await writeSeedPlanFile(projectFiles, root, '00Dxx0000000001AAA', 'Account', records, logger);
       expect(read('account.json')).not.toHaveProperty('deferredReferences');
-      await writeSeedPlanFile(projectFiles, root, '00Dxx', 'Account', records, logger, {
+      await writeSeedPlanFile(projectFiles, root, '00Dxx0000000001AAA', 'Account', records, logger, {
         deferredReferences: [{ field: 'B__c', target: 'B' }]
       });
       expect(read('account.json').deferredReferences).toEqual([{ field: 'B__c', target: 'B' }]);
@@ -178,7 +178,7 @@ describe('writeSeedPlanFile', () => {
     });
 
     it('replaces records with exactly what the caller gives', async () => {
-      seedExisting({ records: [{ id: 'old1', values: { Name: 'Old' } }] });
+      seedExisting({ records: [{ id: '001xx0000000009AAA', values: { Name: 'Old' } }] });
       const given = [{ id: 'n1', values: { b: 1, a: 2 } }];
       await writeSeedPlanFile(projectFiles, root, '00Dxx', 'Account', given, logger);
       expect(read('account.json').records).toEqual([{ id: 'n1', values: { a: 2, b: 1 } }]);
@@ -327,7 +327,7 @@ describe('writeSeedPlanFile', () => {
 
 describe('writeSeedPlanFile project root and file names', () => {
   const logger = createStubLogger();
-  const records = [{ id: '001A', values: { Name: 'Acme' } }];
+  const records = [{ id: '001xx0000000001AAA', values: { Name: 'Acme' } }];
   let root: string;
   beforeEach(() => {
     root = fs.mkdtempSync(path.join(tmpdir(), 'seed-plan-rootcase-'));
@@ -362,6 +362,53 @@ describe('writeSeedPlanFile project root and file names', () => {
     expect(await writeSeedPlanFile(pf, root, '00Dzz', 'Car__c', records, logger)).toBe(true);
     expect(fs.readdirSync(path.join(root, '.seed-plan')).sort()).toEqual(['.gitignore', 'account.json', 'car__c.json']);
     expect(JSON.parse(fs.readFileSync(path.join(root, '.seed-plan', 'account.json'), 'utf8')).orgId).toBe('00Dyy');
+  });
+});
+
+describe('writeSeedPlanFile over a corrupted plan', () => {
+  const logger = createStubLogger();
+  const ORG = '00Dxx0000000001AAA';
+  const GOOD = '001xx0000000009AAA';
+  let root: string;
+  beforeEach(() => {
+    root = fs.mkdtempSync(path.join(tmpdir(), 'seed-plan-corrupt-'));
+  });
+  afterEach(() => {
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  it.each([
+    ['org id', { orgId: 'bad', records: [{ id: GOOD, values: { Name: 'Old' } }] }],
+    [
+      'record id',
+      {
+        orgId: ORG,
+        records: [
+          { id: GOOD, values: { Name: 'Old' } },
+          { id: 'x', values: {} }
+        ]
+      }
+    ]
+  ])('replaces a plan with an invalid %s from scratch', async (_label, body) => {
+    const dir = path.join(root, '.seed-plan');
+    fs.mkdirSync(dir);
+    fs.writeFileSync(
+      path.join(dir, 'account.json'),
+      JSON.stringify({
+        [SEED_PLAN_TAG]: true,
+        extra: 'keep?',
+        deferredReferences: [{ field: 'F', target: 'T' }],
+        ...body
+      })
+    );
+    const fresh = [{ id: '001xx0000000001AAA', values: { Name: 'New' } }];
+    expect(await writeSeedPlanFile(createNodeProjectFiles(), root, ORG, 'Account', fresh, logger)).toBe(true);
+    const written = JSON.parse(fs.readFileSync(path.join(dir, 'account.json'), 'utf8'));
+    expect(written.records).toEqual(fresh);
+    expect(written.orgId).toBe(ORG);
+    expect(written.extra).toBeUndefined();
+    expect(written.deferredReferences).toBeUndefined();
+    expect(JSON.stringify(written)).not.toContain('Old');
   });
 });
 
@@ -472,7 +519,7 @@ describe('writeSeedPlanFile .gitignore', () => {
 
 describe('writeSeedPlanFile with Windows-style paths', () => {
   const logger = createStubLogger();
-  const records = [{ id: '001A', values: { Name: 'Acme' } }];
+  const records = [{ id: '001xx0000000001AAA', values: { Name: 'Acme' } }];
 
   const fake = (root: string) => {
     const dirs = new Set<string>([root]);
@@ -615,7 +662,7 @@ describe('readSeedPlanFile', () => {
       JSON.stringify({
         [SEED_PLAN_TAG]: true,
         schemaSource: 'weird',
-        records: [{ id: ID_A, values: { A: 1 } }, { id: '', values: {} }, { id: ID_B }, 'x', { id: ID_B, values: [] }]
+        records: [{ id: ID_A, values: { A: 1 } }, { id: ID_B }, 'x', { id: ID_B, values: [] }]
       })
     );
     expect(await readSeedPlanFile(projectFiles, root, 'Account', logger)).toEqual({
@@ -636,31 +683,39 @@ describe('readSeedPlanFile', () => {
     expect(await readSeedPlanFile(projectFiles, root, 'Account', logger)).toBeUndefined();
   });
 
-  it('drops records whose id is not 15 or 18 alphanumeric characters, and keeps 15 character ids', async () => {
+  it('passes the size cap to the host read, and treats a host that rejects it as not usable', async () => {
+    await writeSeedPlanFile(projectFiles, root, ORG, 'Account', stored, logger);
+    const readFile = jest.fn(projectFiles.readFile!);
+    const spy = createNodeProjectFiles({ readFile });
+    expect((await readSeedPlanFile(spy, root, 'Account', logger))?.records).toHaveLength(2);
+    expect(readFile).toHaveBeenCalledWith(expect.stringContaining('account.json'), { maxBytes: 10 * 1024 * 1024 });
+
+    const refusing = createNodeProjectFiles({ readFile: jest.fn().mockRejectedValue(new Error('too big')) });
+    expect(await readSeedPlanFile(refusing, root, 'Account', logger)).toBeUndefined();
+  });
+
+  it('treats a plan with any invalid record id as corrupted (no partial use) and warns once', async () => {
     fs.mkdirSync(dir());
-    const id15 = '001xx000000001A';
-    fs.writeFileSync(
-      path.join(dir(), 'account.json'),
-      JSON.stringify({
-        [SEED_PLAN_TAG]: true,
-        orgId: ORG,
-        records: [
-          { id: id15, values: { A: 1 } },
-          { id: '001', values: {} },
-          { id: `${ID_A}X`, values: {} },
-          { id: '001xx00000000-1AAA', values: {} },
-          { id: ID_A, values: { B: 2 } }
-        ]
-      })
-    );
-    const plan = await readSeedPlanFile(projectFiles, root, 'Account', logger);
-    expect(plan?.records).toEqual([
-      { id: id15, values: { A: 1 } },
-      { id: ID_A, values: { B: 2 } }
+    const write = (ids: string[]) =>
+      fs.writeFileSync(
+        path.join(dir(), 'account.json'),
+        JSON.stringify({ [SEED_PLAN_TAG]: true, orgId: ORG, records: ids.map(id => ({ id, values: { A: 1 } })) })
+      );
+    for (const bad of ['', '001', `${ID_A}X`, '001xx00000000-1AAA']) {
+      (logger.warn as jest.Mock).mockClear();
+      write([ID_A, bad, ID_B]);
+      expect(await readSeedPlanFile(projectFiles, root, 'Account', logger)).toBeUndefined();
+      expect(logger.warn).toHaveBeenCalledTimes(1);
+      expect((logger.warn as jest.Mock).mock.calls[0][0]).toContain('corrupted plan');
+    }
+    write(['001xx000000001A', ID_A]);
+    expect((await readSeedPlanFile(projectFiles, root, 'Account', logger))?.records.map(r => r.id)).toEqual([
+      '001xx000000001A',
+      ID_A
     ]);
   });
 
-  it('treats a plan with an invalid org id as unusable, and accepts 15 and 18 character org ids', async () => {
+  it('treats a plan with an invalid org id as corrupted, and accepts 15 and 18 character org ids', async () => {
     fs.mkdirSync(dir());
     const plan = (orgId: unknown) =>
       fs.writeFileSync(
@@ -668,8 +723,10 @@ describe('readSeedPlanFile', () => {
         JSON.stringify({ [SEED_PLAN_TAG]: true, orgId, records: [{ id: ID_A, values: {} }] })
       );
     for (const bad of ['00Dxx', '001xx0000000001AAA', '00Dxx000000000/AAA']) {
+      (logger.warn as jest.Mock).mockClear();
       plan(bad);
       expect(await readSeedPlanFile(projectFiles, root, 'Account', logger)).toBeUndefined();
+      expect((logger.warn as jest.Mock).mock.calls[0][0]).toContain('corrupted plan');
     }
     for (const good of ['00Dxx0000000001', ORG]) {
       plan(good);

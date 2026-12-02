@@ -49,8 +49,12 @@ export interface IProjectFiles {
    * it. Callers MUST treat both an absent method and a rejection as "couldn't
    * read" and degrade — never fail the operation on it. Rejects on a
    * missing/unreadable file (consistent with `getSourcePaths`).
+   *
+   * `options.maxBytes`: a read cap. When given, the host must reject, without reading the
+   * whole file, if the file is not a regular file or is bigger than `maxBytes`. Optional: a
+   * host (or a caller) that does not pass or support it reads as before.
    */
-  readFile?(path: string): Promise<string>;
+  readFile?(path: string, options?: { maxBytes?: number }): Promise<string>;
   /**
    * Write one project text file (UTF-8), creating missing parent folders. Hosts
    * should make the write atomic (temp file + rename). Used for the seed-plan

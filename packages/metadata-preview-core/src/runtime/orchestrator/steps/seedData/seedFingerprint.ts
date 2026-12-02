@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto';
 import type { LocalValidationRule } from './seedUsageExtractors';
 import { RECORDS_PER_OBJECT, SeedField, SeedObject } from './seedTypes';
 
@@ -32,9 +31,22 @@ export function stableStringify(value: unknown): string {
 
 const sorted = (values: readonly string[] | undefined): string[] => [...(values ?? [])].sort();
 
+/** Record types by developer name (ids differ per org) with their allowed picklist values, sorted. */
+const recordTypesOf = (object: SeedObject): string[] =>
+  (object.recordTypeIds ?? [])
+    .map(id =>
+      stableStringify({
+        developerName: object.recordTypeNames?.[id] ?? '',
+        picklists: object.recordTypePicklists?.[id]
+      })
+    )
+    .sort();
+
 function hashedField(f: SeedField): Record<string, unknown> {
   return {
     name: f.name,
+    // string, combobox and encryptedstring all map to kind 'string' on purpose: the generator makes
+    // the same data for them, so a change between them needs no re-seed.
     kind: f.kind,
     required: f.required,
     length: f.length,
@@ -67,7 +79,7 @@ export function canonicalSeedString(object: SeedObject, input: FingerprintInput)
     label: object.label,
     fields: fields.map(hashedField),
     references: [...object.references].sort((a, b) => (a.field < b.field ? -1 : a.field > b.field ? 1 : 0)),
-    recordTypeIds: sorted(object.recordTypeIds),
+    recordTypes: recordTypesOf(object),
     userReferences: sorted(object.userReferences),
     recordsPerObject: RECORDS_PER_OBJECT,
     locale: input.locale,
@@ -76,6 +88,22 @@ export function canonicalSeedString(object: SeedObject, input: FingerprintInput)
   return `v${SEED_SCHEMA_VERSION}:${stableStringify(body)}`;
 }
 
-/** sha256 hex of {@link canonicalSeedString}. */
-export const computeSeedFingerprint = (object: SeedObject, input: FingerprintInput): string =>
-  createHash('sha256').update(canonicalSeedString(object, input)).digest('hex');
+const FNV_OFFSET = 0xcbf29ce484222325n;
+const FNV_PRIME = 0x100000001b3n;
+const MASK_64 = 0xffffffffffffffffn;
+
+/**
+ * 64-bit FNV-1a of {@link canonicalSeedString} as 16 hex chars. Pure TS (no node:crypto), so
+ * core stays host-agnostic. Each UTF-16 code unit is fed as two bytes, low then high. A change
+ * detector, not a security hash.
+ */
+export function computeSeedFingerprint(object: SeedObject, input: FingerprintInput): string {
+  const text = canonicalSeedString(object, input);
+  let hash = FNV_OFFSET;
+  for (let i = 0; i < text.length; i++) {
+    const unit = text.charCodeAt(i);
+    hash = ((hash ^ BigInt(unit & 0xff)) * FNV_PRIME) & MASK_64;
+    hash = ((hash ^ BigInt(unit >> 8)) * FNV_PRIME) & MASK_64;
+  }
+  return hash.toString(16).padStart(16, '0');
+}

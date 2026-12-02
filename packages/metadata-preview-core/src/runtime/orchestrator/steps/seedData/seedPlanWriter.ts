@@ -13,7 +13,7 @@ export const SEED_PLAN_TAG = 'preview-generated-seed-plan';
 /** `Account`, `Car__c`, `ns__Car__c`. No separators, dots or empties. */
 const OBJECT_NAME_RE =
   /^(?:[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)*__)?[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)*(?:__[a-z]+)?$/;
-/** Existing files bigger than this are never read back; treated as not ours. */
+/** Existing files bigger than this are never read back; treated as not ours. Also passed to the host as the read cap. */
 const MAX_EXISTING_BYTES = 10 * 1024 * 1024;
 /** A 15 or 18 character org id (`00D...`). */
 const ORG_ID_RE = /^00D(?:[a-zA-Z0-9]{12}|[a-zA-Z0-9]{15})$/;
@@ -64,6 +64,28 @@ function sortKeys(value: unknown): unknown {
   return value;
 }
 
+const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
+const str = (v: unknown): string | undefined => (typeof v === 'string' && v !== '' ? v : undefined);
+
+/**
+ * Why a stored plan is corrupted, or undefined when it is fine: an org id that is present but
+ * invalid, or a record whose id is not 15 or 18 alphanumeric characters.
+ *
+ * Known limits, on purpose: ids are only format-checked, never looked up in the org (no org
+ * reads), so a record deleted in the org later is not detected; a lookup to it or an update by
+ * its id can fail and the row is reported as failed. A corrupted plan is replaced by a fresh
+ * one; rows created earlier stay in the org (the step never deletes), so regenerating can
+ * leave duplicates.
+ */
+function corruptionOf(plan: Record<string, unknown>): string | undefined {
+  const orgId = str(plan.orgId);
+  if (orgId !== undefined && !ORG_ID_RE.test(orgId)) return 'its org id is not valid';
+  for (const r of Array.isArray(plan.records) ? (plan.records as unknown[]) : []) {
+    if (isRecord(r) && !RECORD_ID_RE.test(str(r.id) ?? '')) return 'a record id is not valid';
+  }
+  return undefined;
+}
+
 /** The path with every backslash turned into a forward slash, for separator checks and comparisons. */
 const slashed = (p: string): string => p.replace(/\\/g, '/');
 /** A drive-letter (`C:/`) or UNC (`//host`) path, once slashed. */
@@ -109,7 +131,7 @@ async function readOurFile(
 ): Promise<Record<string, unknown> | undefined> {
   if (size > MAX_EXISTING_BYTES || !projectFiles.readFile) return undefined;
   try {
-    const parsed: unknown = JSON.parse(await projectFiles.readFile(file));
+    const parsed: unknown = JSON.parse(await projectFiles.readFile(file, { maxBytes: MAX_EXISTING_BYTES }));
     return typeof parsed === 'object' &&
       parsed !== null &&
       !Array.isArray(parsed) &&
@@ -205,7 +227,8 @@ async function locatePlan(
  * keys are appended). The known fields (`version`, `object`, `orgId`,
  * `fingerprint`, `records`) take the current run's values, and
  * `deferredReferences` is set when non-empty and removed when empty. `records`
- * is replaced as given; the caller merges same-org records beforehand.
+ * is replaced as given; the caller merges same-org records beforehand. A corrupted
+ * existing file (see `corruptionOf`) is not merged: the new plan fully replaces it.
  *
  * This is the only filesystem write the seed step does, so it is strict. All
  * file IO goes through `IProjectFiles`: the write is `projectFiles.writeFile`
@@ -263,7 +286,11 @@ async function writeOne(
     if (!(await ensureGitignore(projectFiles, location.dir))) return false;
 
     const deferred = plan.deferredReferences ?? [];
-    const body: Record<string, unknown> = { ...location.content };
+    // A corrupted file is replaced from scratch: nothing of it (not even unknown keys) is carried over.
+    const corrupted = location.content ? corruptionOf(location.content) : undefined;
+    if (corrupted)
+      logger.warn(`Replacing corrupted plan ${SEED_PLAN_DIR}/${plan.object.toLowerCase()}.json: ${corrupted}`);
+    const body: Record<string, unknown> = corrupted ? {} : { ...location.content };
     body[SEED_PLAN_TAG] = true;
     body.version = SEED_SCHEMA_VERSION;
     body.object = plan.object;
@@ -289,14 +316,12 @@ export interface StoredSeedPlan {
   records: SeedPlanRecord[];
 }
 
-const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
-const str = (v: unknown): string | undefined => (typeof v === 'string' && v !== '' ? v : undefined);
-
 /**
  * Read `<projectRoot>/.seed-plan/<Object>.json` with the same guards as the
  * writer (name, containment, symlinks, size cap, tag). Undefined when there is no
- * usable plan: missing, refused, unreadable, not JSON or with an org id that is present but
- * invalid. Records without a valid 15 or 18 character id and an object `values` are dropped.
+ * usable plan: missing, refused, unreadable, not JSON, or corrupted (an org id that is present but
+ * invalid, or any record with an id that is not 15 or 18 alphanumeric characters; one warning,
+ * no partial use). Non-object records and records without an object `values` are dropped.
  * Never throws.
  */
 export async function readSeedPlanFile(
@@ -311,15 +336,15 @@ export async function readSeedPlanFile(
     if (!location?.existing) return undefined;
     const parsed = location.content;
     if (!parsed) return undefined;
-    const orgId = str(parsed.orgId);
-    if (orgId !== undefined && !ORG_ID_RE.test(orgId)) {
-      logger.warn(`Not using ${SEED_PLAN_DIR}/${object.toLowerCase()}.json: its org id is not valid`);
+    const corrupted = corruptionOf(parsed);
+    if (corrupted) {
+      logger.warn(`Ignoring corrupted plan ${SEED_PLAN_DIR}/${object.toLowerCase()}.json: ${corrupted}`);
       return undefined;
     }
+    const orgId = str(parsed.orgId);
     const records: SeedPlanRecord[] = [];
     for (const r of Array.isArray(parsed.records) ? (parsed.records as unknown[]) : []) {
-      if (isRecord(r) && RECORD_ID_RE.test(str(r.id) ?? '') && isRecord(r.values))
-        records.push({ id: r.id as string, values: r.values });
+      if (isRecord(r) && isRecord(r.values)) records.push({ id: r.id as string, values: r.values });
     }
     return {
       version: typeof parsed.version === 'number' ? parsed.version : undefined,

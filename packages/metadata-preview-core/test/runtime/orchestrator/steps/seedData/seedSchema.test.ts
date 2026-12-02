@@ -577,8 +577,8 @@ describe('toSeedObject special references', () => {
         fields: [ref('OwnerId', ['Group', 'User']), ref('Manager__c', ['User'])],
         recordTypeInfos: [
           { recordTypeId: '012MASTER', available: true, master: true },
-          { recordTypeId: '012A', available: true, master: false },
-          { recordTypeId: '012HIDDEN', available: false, master: false }
+          { recordTypeId: '012A', available: true, master: false, developerName: 'Basic' },
+          { recordTypeId: '012HIDDEN', available: false, master: false, developerName: 'Hidden' }
         ]
       },
       new Set(['Car__c'])
@@ -586,6 +586,7 @@ describe('toSeedObject special references', () => {
     expect(o.references).toEqual([]);
     expect(o.userReferences).toEqual(['Manager__c']);
     expect(o.recordTypeIds).toEqual(['012A']);
+    expect(o.recordTypeNames).toEqual({ '012A': 'Basic' });
   });
 });
 
