@@ -2,6 +2,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import * as vscode from 'vscode';
+import { SEED_PLAN_DIR } from '@salesforce/metadata-preview-core';
 import { VSCodeProjectFiles } from '../../src/adapters/vscodeProjectFiles';
 
 /** Directory symlink (junction on Windows, which needs no privilege). False when the OS refuses (EPERM): the test then skips. */
@@ -224,6 +225,14 @@ describe('VSCodeProjectFiles.deleteFile on a real temp dir', () => {
     fs.writeFileSync(plan('.gitignore'), '*\n');
     await files().deleteFile(plan());
     expect(fs.readdirSync(path.join(root, '.seed-plan')).sort()).toEqual(['.gitignore', 'lead.json']);
+  });
+
+  it("accepts a plan file in a folder named exactly like core's SEED_PLAN_DIR (guards against drift)", async () => {
+    const dir = path.join(root, SEED_PLAN_DIR);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'account.json'), '{}');
+    await files().deleteFile(path.join(dir, 'account.json'));
+    expect(fs.existsSync(path.join(dir, 'account.json'))).toBe(false);
   });
 
   it('is not an error when the file or the .seed-plan folder is missing', async () => {
