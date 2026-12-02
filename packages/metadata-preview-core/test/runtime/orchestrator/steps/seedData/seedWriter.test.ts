@@ -824,6 +824,45 @@ describe('restricted picklist retries', () => {
       expect(results[0]).toMatchObject({ updated: 1, failed: 1 });
     });
 
+    it('keeps a parent whose update failed as a lookup target for its children', async () => {
+      const Parent = obj('Parent');
+      const Child = obj('Child', [{ field: 'Main__c', target: 'Parent', required: true }]);
+      const creates: Array<Array<Record<string, unknown>>> = [];
+      const connection = {
+        sobject: (name: string) => ({
+          update: jest.fn(async () => [
+            { success: false, errors: [{ message: 'locked', statusCode: 'ENTITY_IS_LOCKED' }] }
+          ]),
+          create: jest.fn(async (recs: Array<Record<string, unknown>>) => {
+            if (name === 'Child') creates.push(recs);
+            return recs.map((_r, i) => ({ success: true, id: `c${i}` }));
+          })
+        })
+      } as unknown as Connection;
+      const results = await writeSeedRecords(
+        connection,
+        planSeedOrder([Parent, Child]),
+        new Map([
+          ['Parent', Parent],
+          ['Child', Child]
+        ]),
+        new Map([
+          ['Parent', rows('p1')],
+          ['Child', rows('c1')]
+        ]),
+        {
+          ...options,
+          knownIds: new Map([['Parent', ['P-old']]]),
+          updateIds: new Map([['Parent', ['P-old']]]),
+          sleep: async () => undefined
+        },
+        createStubLogger()
+      );
+      expect(results.find(r => r.object === 'Parent')).toMatchObject({ updated: 0, failed: 1 });
+      expect(results.find(r => r.object === 'Child')).toMatchObject({ inserted: 1, failed: 0 });
+      expect(creates[0]).toEqual([{ Name: 'c1', Main__c: 'P-old' }]);
+    });
+
     it('keeps known ids available as lookup targets and counts kept parents', async () => {
       const Parent = obj('Parent');
       const Child = obj('Child', [{ field: 'Main__c', target: 'Parent', required: true }]);

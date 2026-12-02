@@ -11,6 +11,7 @@ import {
 import { IProjectFiles } from '../../../../../src/sdk/projectFiles';
 import { createNodeProjectFiles } from '../../../../helpers/nodeProjectFiles';
 import { createStubLogger } from '../../../../helpers/loggerTestUtils';
+import { trySymlink } from '../../../../helpers/symlink';
 
 const records = [
   { id: '001A', values: { Name: 'Acme', Industry: 'Tech' } },
@@ -56,7 +57,7 @@ describe('writeSeedPlanFile', () => {
 
   it('writes a tagged file with the org, object and inserted records', async () => {
     expect(await write('Account')).toBe(true);
-    expect(read('Account.json')).toEqual({
+    expect(read('account.json')).toEqual({
       [SEED_PLAN_TAG]: true,
       version: 1,
       object: 'Account',
@@ -67,7 +68,7 @@ describe('writeSeedPlanFile', () => {
         { id: '001B', values: { Name: 'Globex' } }
       ]
     });
-    expect(fs.readdirSync(planDir()).sort()).toEqual(['.gitignore', 'Account.json']); // no temp files left
+    expect(fs.readdirSync(planDir()).sort()).toEqual(['.gitignore', 'account.json']); // no temp files left
   });
 
   it('runs writes for one project one at a time', async () => {
@@ -87,22 +88,22 @@ describe('writeSeedPlanFile', () => {
     );
     expect(results).toEqual([true, true, true]);
     expect(maxActive).toBe(1);
-    expect(fs.readdirSync(planDir()).sort()).toEqual(['.gitignore', 'Account.json', 'Contact.json', 'Lead.json']);
+    expect(fs.readdirSync(planDir()).sort()).toEqual(['.gitignore', 'account.json', 'contact.json', 'lead.json']);
   });
 
   it('records deferred references as names only', async () => {
     await writeSeedPlanFile(projectFiles, root, '00Dxx', 'Account', records, logger, {
       deferredReferences: [{ field: 'Other__c', target: 'Other' }]
     });
-    expect(read('Account.json').deferredReferences).toEqual([{ field: 'Other__c', target: 'Other' }]);
+    expect(read('account.json').deferredReferences).toEqual([{ field: 'Other__c', target: 'Other' }]);
     await writeSeedPlanFile(projectFiles, root, '00Dxx', 'Account', records, logger);
-    expect(read('Account.json')).not.toHaveProperty('deferredReferences');
+    expect(read('account.json')).not.toHaveProperty('deferredReferences');
   });
 
   it('accepts custom and namespaced object names', async () => {
     expect(await write('Car__c')).toBe(true);
     expect(await write('ns__Car__c')).toBe(true);
-    expect(fs.readdirSync(planDir()).sort()).toEqual(['.gitignore', 'Car__c.json', 'ns__Car__c.json']);
+    expect(fs.readdirSync(planDir()).sort()).toEqual(['.gitignore', 'car__c.json', 'ns__car__c.json']);
   });
 
   it('updates a file it generated earlier', async () => {
@@ -110,11 +111,11 @@ describe('writeSeedPlanFile', () => {
     expect(
       await writeSeedPlanFile(projectFiles, root, '00Dyy', 'Account', [{ id: '001Z', values: { Name: 'New' } }], logger)
     ).toBe(true);
-    expect(read('Account.json')).toMatchObject({ orgId: '00Dyy', records: [{ id: '001Z', values: { Name: 'New' } }] });
+    expect(read('account.json')).toMatchObject({ orgId: '00Dyy', records: [{ id: '001Z', values: { Name: 'New' } }] });
   });
 
   describe('update in place', () => {
-    const file = () => path.join(planDir(), 'Account.json');
+    const file = () => path.join(planDir(), 'account.json');
     const seedExisting = (extra: Record<string, unknown>) => {
       fs.mkdirSync(planDir());
       fs.writeFileSync(
@@ -134,7 +135,7 @@ describe('writeSeedPlanFile', () => {
     it('keeps unknown top-level keys in their order and appends new ones', async () => {
       seedExisting({ records: [] });
       expect(await writeSeedPlanFile(projectFiles, root, '00Dxx', 'Account', records, logger)).toBe(true);
-      expect(Object.keys(read('Account.json'))).toEqual([
+      expect(Object.keys(read('account.json'))).toEqual([
         'zNote',
         SEED_PLAN_TAG,
         'version',
@@ -144,19 +145,19 @@ describe('writeSeedPlanFile', () => {
         'records',
         'fingerprint'
       ]);
-      expect(read('Account.json')).toMatchObject({ zNote: 'mine', aNote: 1 });
+      expect(read('account.json')).toMatchObject({ zNote: 'mine', aNote: 1 });
     });
 
     it('keeps a schemaSource tag left by an older plan file as an unknown key', async () => {
       seedExisting({ schemaSource: 'local', records: [] });
       expect(await writeSeedPlanFile(projectFiles, root, '00Dxx', 'Account', records, logger)).toBe(true);
-      expect(read('Account.json').schemaSource).toBe('local');
+      expect(read('account.json').schemaSource).toBe('local');
     });
 
     it('updates the known fields from the current run', async () => {
       seedExisting({ fingerprint: 'old', version: 7, records: [{ id: 'x', values: {} }] });
       await writeSeedPlanFile(projectFiles, root, '00Dyy', 'Account', records, logger, { fingerprint: 'fp2' });
-      expect(read('Account.json')).toMatchObject({
+      expect(read('account.json')).toMatchObject({
         [SEED_PLAN_TAG]: true,
         version: 1,
         object: 'Account',
@@ -168,26 +169,26 @@ describe('writeSeedPlanFile', () => {
     it('removes deferredReferences when the current list is empty and sets it when not', async () => {
       seedExisting({ deferredReferences: [{ field: 'A__c', target: 'A' }] });
       await writeSeedPlanFile(projectFiles, root, '00Dxx', 'Account', records, logger);
-      expect(read('Account.json')).not.toHaveProperty('deferredReferences');
+      expect(read('account.json')).not.toHaveProperty('deferredReferences');
       await writeSeedPlanFile(projectFiles, root, '00Dxx', 'Account', records, logger, {
         deferredReferences: [{ field: 'B__c', target: 'B' }]
       });
-      expect(read('Account.json').deferredReferences).toEqual([{ field: 'B__c', target: 'B' }]);
-      expect(read('Account.json').zNote).toBe('mine');
+      expect(read('account.json').deferredReferences).toEqual([{ field: 'B__c', target: 'B' }]);
+      expect(read('account.json').zNote).toBe('mine');
     });
 
     it('replaces records with exactly what the caller gives', async () => {
       seedExisting({ records: [{ id: 'old1', values: { Name: 'Old' } }] });
       const given = [{ id: 'n1', values: { b: 1, a: 2 } }];
       await writeSeedPlanFile(projectFiles, root, '00Dxx', 'Account', given, logger);
-      expect(read('Account.json').records).toEqual([{ id: 'n1', values: { a: 2, b: 1 } }]);
+      expect(read('account.json').records).toEqual([{ id: 'n1', values: { a: 2, b: 1 } }]);
     });
 
     it('still refuses an untagged file, an oversize file and a symlink', async () => {
       fs.mkdirSync(planDir());
       fs.writeFileSync(file(), JSON.stringify({ keep: true }));
       expect(await write('Account')).toBe(false);
-      expect(read('Account.json')).toEqual({ keep: true });
+      expect(read('account.json')).toEqual({ keep: true });
 
       fs.writeFileSync(file(), JSON.stringify({ [SEED_PLAN_TAG]: true, pad: 'x'.repeat(10 * 1024 * 1024 + 10) }));
       expect(await write('Account')).toBe(false);
@@ -203,7 +204,7 @@ describe('writeSeedPlanFile', () => {
     it('creates the file on first write', async () => {
       expect(fs.existsSync(file())).toBe(false);
       expect(await write('Account')).toBe(true);
-      expect(read('Account.json')).toMatchObject({ [SEED_PLAN_TAG]: true, object: 'Account' });
+      expect(read('account.json')).toMatchObject({ [SEED_PLAN_TAG]: true, object: 'Account' });
     });
   });
 
@@ -216,7 +217,7 @@ describe('writeSeedPlanFile', () => {
     '.',
     '',
     'Acc ount',
-    'Account.json',
+    'account.json',
     'Acc\u0000',
     '1Account',
     'a__'
@@ -249,23 +250,23 @@ describe('writeSeedPlanFile', () => {
     fs.mkdirSync(path.join(root, '.seed-plan'));
     const victim = path.join(outside, 'victim.json');
     fs.writeFileSync(victim, JSON.stringify({ [SEED_PLAN_TAG]: true }));
-    fs.symlinkSync(victim, path.join(root, '.seed-plan', 'Account.json'));
+    fs.symlinkSync(victim, path.join(root, '.seed-plan', 'account.json'));
     expect(await write('Account')).toBe(false);
     expect(JSON.parse(fs.readFileSync(victim, 'utf8'))).toEqual({ [SEED_PLAN_TAG]: true });
   });
 
   it('never overwrites an untagged or unparseable existing file', async () => {
     fs.mkdirSync(path.join(root, '.seed-plan'));
-    const untagged = path.join(root, '.seed-plan', 'Account.json');
+    const untagged = path.join(root, '.seed-plan', 'account.json');
     fs.writeFileSync(untagged, JSON.stringify({ mine: true }));
     expect(await write('Account')).toBe(false);
     expect(JSON.parse(fs.readFileSync(untagged, 'utf8'))).toEqual({ mine: true });
 
-    const falseTag = path.join(root, '.seed-plan', 'Lead.json');
+    const falseTag = path.join(root, '.seed-plan', 'lead.json');
     fs.writeFileSync(falseTag, JSON.stringify({ [SEED_PLAN_TAG]: false }));
     expect(await write('Lead')).toBe(false);
 
-    const garbage = path.join(root, '.seed-plan', 'Case.json');
+    const garbage = path.join(root, '.seed-plan', 'case.json');
     fs.writeFileSync(garbage, 'not json');
     expect(await write('Case')).toBe(false);
     expect(fs.readFileSync(garbage, 'utf8')).toBe('not json');
@@ -273,7 +274,7 @@ describe('writeSeedPlanFile', () => {
   });
 
   it('refuses when the target is a directory', async () => {
-    fs.mkdirSync(path.join(root, '.seed-plan', 'Account.json'), { recursive: true });
+    fs.mkdirSync(path.join(root, '.seed-plan', 'account.json'), { recursive: true });
     expect(await write('Account')).toBe(false);
   });
 
@@ -312,8 +313,8 @@ describe('writeSeedPlanFile', () => {
       { id: '1', values: { Zed: 1, Alpha: { b: 1, a: 2 }, Mid: [{ y: 1, x: 2 }] } }
     ];
     expect(await writeSeedPlanFile(projectFiles, root, '00Dxx', 'Account', recs, logger)).toBe(true);
-    const text = fs.readFileSync(path.join(planDir(), 'Account.json'), 'utf8');
-    expect(Object.keys(read('Account.json').records[0].values)).toEqual(['Alpha', 'Mid', 'Zed']);
+    const text = fs.readFileSync(path.join(planDir(), 'account.json'), 'utf8');
+    expect(Object.keys(read('account.json').records[0].values)).toEqual(['Alpha', 'Mid', 'Zed']);
     expect(text.indexOf('"a"')).toBeLessThan(text.indexOf('"b"'));
     expect(text.indexOf('"x"')).toBeLessThan(text.indexOf('"y"'));
   });
@@ -321,6 +322,46 @@ describe('writeSeedPlanFile', () => {
   it('writes no plan for zero records', async () => {
     expect(await writeSeedPlanFile(projectFiles, root, '00Dxx', 'Account', [], logger)).toBe(false);
     expect(fs.existsSync(path.join(root, '.seed-plan'))).toBe(false);
+  });
+});
+
+describe('writeSeedPlanFile project root and file names', () => {
+  const logger = createStubLogger();
+  const records = [{ id: '001A', values: { Name: 'Acme' } }];
+  let root: string;
+  beforeEach(() => {
+    root = fs.mkdtempSync(path.join(tmpdir(), 'seed-plan-rootcase-'));
+  });
+  afterEach(() => {
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  it('refuses a project root that is a symlink to a file', async () => {
+    const file = path.join(root, 'not-a-folder.txt');
+    fs.writeFileSync(file, 'x');
+    const link = path.join(root, 'link');
+    if (!trySymlink(file, link, 'file')) return;
+    const pf = createNodeProjectFiles();
+    expect(await writeSeedPlanFile(pf, link, '00Dxx', 'Account', records, logger)).toBe(false);
+    expect(await readSeedPlanFile(pf, link, 'Account', logger)).toBeUndefined();
+    expect(fs.existsSync(path.join(root, '.seed-plan'))).toBe(false);
+  });
+
+  it('accepts a project root that is a symlink to a folder', async () => {
+    const real = path.join(root, 'real');
+    fs.mkdirSync(real);
+    const link = path.join(root, 'link');
+    if (!trySymlink(real, link, 'dir')) return;
+    expect(await writeSeedPlanFile(createNodeProjectFiles(), link, '00Dxx', 'Account', records, logger)).toBe(true);
+  });
+
+  it('writes one lower-cased file per object whatever the casing of its name', async () => {
+    const pf = createNodeProjectFiles();
+    expect(await writeSeedPlanFile(pf, root, '00Dxx', 'Account', records, logger)).toBe(true);
+    expect(await writeSeedPlanFile(pf, root, '00Dyy', 'ACCOUNT', records, logger)).toBe(true);
+    expect(await writeSeedPlanFile(pf, root, '00Dzz', 'Car__c', records, logger)).toBe(true);
+    expect(fs.readdirSync(path.join(root, '.seed-plan')).sort()).toEqual(['.gitignore', 'account.json', 'car__c.json']);
+    expect(JSON.parse(fs.readFileSync(path.join(root, '.seed-plan', 'account.json'), 'utf8')).orgId).toBe('00Dyy');
   });
 });
 
@@ -376,7 +417,7 @@ describe('writeSeedPlanFile .gitignore', () => {
     };
     expect(await writeSeedPlanFile(pf, root, '00Dxx', 'Account', records, logger)).toBe(true);
     expect(fs.readFileSync(gitignore(), 'utf8')).toBe('theirs\n');
-    expect(fs.existsSync(path.join(path.dirname(gitignore()), 'Account.json'))).toBe(true);
+    expect(fs.existsSync(path.join(path.dirname(gitignore()), 'account.json'))).toBe(true);
   });
 
   it('concurrent writers all succeed and leave one intact .gitignore', async () => {
@@ -462,14 +503,28 @@ describe('writeSeedPlanFile with Windows-style paths', () => {
     );
     expect(written).toEqual([
       'C:\\Users\\me\\proj\\.seed-plan\\.gitignore',
-      'C:\\Users\\me\\proj\\.seed-plan\\Account.json'
+      'C:\\Users\\me\\proj\\.seed-plan\\account.json'
     ]);
   });
 
   it('does not double the separator for a root with a trailing backslash', async () => {
     const { projectFiles, written } = fake('C:\\');
     expect(await writeSeedPlanFile(projectFiles, 'C:\\', '00Dxx', 'Account', records, logger)).toBe(true);
-    expect(written[1]).toBe('C:\\.seed-plan\\Account.json');
+    expect(written[1]).toBe('C:\\.seed-plan\\account.json');
+  });
+
+  it('keeps backslashes for a drive-letter root with mixed separators', async () => {
+    const root = 'C:\\ws/proj';
+    const { projectFiles, written } = fake(root);
+    expect(await writeSeedPlanFile(projectFiles, root, '00Dxx', 'Account', records, logger)).toBe(true);
+    expect(written).toEqual(['C:\\ws/proj\\.seed-plan\\.gitignore', 'C:\\ws/proj\\.seed-plan\\account.json']);
+  });
+
+  it('does not double the separator for a root ending in a forward slash', async () => {
+    const root = 'C:\\ws/';
+    const { projectFiles, written } = fake(root);
+    expect(await writeSeedPlanFile(projectFiles, root, '00Dxx', 'Account', records, logger)).toBe(true);
+    expect(written[1]).toBe('C:\\ws/.seed-plan\\account.json');
   });
 
   it('keeps forward slashes for a POSIX root', async () => {
@@ -478,7 +533,7 @@ describe('writeSeedPlanFile with Windows-style paths', () => {
       written.push(p);
     };
     await writeSeedPlanFile(projectFiles, '/home/me/proj', '00Dxx', 'Account', records, logger);
-    expect(written).toContain('/home/me/proj/.seed-plan/Account.json');
+    expect(written).toContain('/home/me/proj/.seed-plan/account.json');
   });
 });
 
@@ -488,6 +543,13 @@ describe('readSeedPlanFile', () => {
   const logger = createStubLogger();
   const projectFiles: IProjectFiles = createNodeProjectFiles();
   const dir = () => path.join(root, '.seed-plan');
+  const ORG = '00Dxx0000000001AAA';
+  const ID_A = '001xx0000000001AAA';
+  const ID_B = '001xx0000000002AAA';
+  const stored = [
+    { id: ID_A, values: { Name: 'Acme', Industry: 'Tech' } },
+    { id: ID_B, values: { Name: 'Globex' } }
+  ];
 
   beforeEach(() => {
     jest.clearAllMocks();
@@ -500,15 +562,15 @@ describe('readSeedPlanFile', () => {
   });
 
   it('round-trips a written plan', async () => {
-    await writeSeedPlanFile(projectFiles, root, '00Dxx', 'Account', records, logger);
+    await writeSeedPlanFile(projectFiles, root, ORG, 'Account', stored, logger);
     expect(await readSeedPlanFile(projectFiles, root, 'Account', logger)).toEqual({
       version: 1,
       object: 'Account',
-      orgId: '00Dxx',
+      orgId: ORG,
       fingerprint: 'fp1',
       records: [
-        { id: '001A', values: { Industry: 'Tech', Name: 'Acme' } },
-        { id: '001B', values: { Name: 'Globex' } }
+        { id: ID_A, values: { Industry: 'Tech', Name: 'Acme' } },
+        { id: ID_B, values: { Name: 'Globex' } }
       ]
     });
   });
@@ -525,11 +587,11 @@ describe('readSeedPlanFile', () => {
     fs.mkdirSync(dir());
     const victim = path.join(outside, 'v.json');
     fs.writeFileSync(victim, JSON.stringify({ [SEED_PLAN_TAG]: true, records: [] }));
-    fs.symlinkSync(victim, path.join(dir(), 'Account.json'));
+    fs.symlinkSync(victim, path.join(dir(), 'account.json'));
     expect(await readSeedPlanFile(projectFiles, root, 'Account', logger)).toBeUndefined();
-    fs.writeFileSync(path.join(dir(), 'Lead.json'), JSON.stringify({ mine: 1 }));
+    fs.writeFileSync(path.join(dir(), 'lead.json'), JSON.stringify({ mine: 1 }));
     expect(await readSeedPlanFile(projectFiles, root, 'Lead', logger)).toBeUndefined();
-    fs.writeFileSync(path.join(dir(), 'Case.json'), '{nope');
+    fs.writeFileSync(path.join(dir(), 'case.json'), '{nope');
     expect(await readSeedPlanFile(projectFiles, root, 'Case', logger)).toBeUndefined();
     fs.rmSync(dir(), { recursive: true });
     fs.symlinkSync(outside, dir());
@@ -549,11 +611,11 @@ describe('readSeedPlanFile', () => {
   it('tolerates missing metadata and drops malformed records', async () => {
     fs.mkdirSync(dir());
     fs.writeFileSync(
-      path.join(dir(), 'Account.json'),
+      path.join(dir(), 'account.json'),
       JSON.stringify({
         [SEED_PLAN_TAG]: true,
         schemaSource: 'weird',
-        records: [{ id: '1', values: { A: 1 } }, { id: '', values: {} }, { id: '3' }, 'x', { id: '4', values: [] }]
+        records: [{ id: ID_A, values: { A: 1 } }, { id: '', values: {} }, { id: ID_B }, 'x', { id: ID_B, values: [] }]
       })
     );
     expect(await readSeedPlanFile(projectFiles, root, 'Account', logger)).toEqual({
@@ -561,16 +623,62 @@ describe('readSeedPlanFile', () => {
       object: 'Account',
       orgId: undefined,
       fingerprint: undefined,
-      records: [{ id: '1', values: { A: 1 } }]
+      records: [{ id: ID_A, values: { A: 1 } }]
     });
-    fs.writeFileSync(path.join(dir(), 'Lead.json'), JSON.stringify({ [SEED_PLAN_TAG]: true }));
+    fs.writeFileSync(path.join(dir(), 'lead.json'), JSON.stringify({ [SEED_PLAN_TAG]: true }));
     expect((await readSeedPlanFile(projectFiles, root, 'Lead', logger))?.records).toEqual([]);
   });
 
   it('does not read files larger than the cap', async () => {
     fs.mkdirSync(dir());
     const big = JSON.stringify({ [SEED_PLAN_TAG]: true, pad: 'x'.repeat(10 * 1024 * 1024 + 10) });
-    fs.writeFileSync(path.join(dir(), 'Account.json'), big);
+    fs.writeFileSync(path.join(dir(), 'account.json'), big);
     expect(await readSeedPlanFile(projectFiles, root, 'Account', logger)).toBeUndefined();
+  });
+
+  it('drops records whose id is not 15 or 18 alphanumeric characters, and keeps 15 character ids', async () => {
+    fs.mkdirSync(dir());
+    const id15 = '001xx000000001A';
+    fs.writeFileSync(
+      path.join(dir(), 'account.json'),
+      JSON.stringify({
+        [SEED_PLAN_TAG]: true,
+        orgId: ORG,
+        records: [
+          { id: id15, values: { A: 1 } },
+          { id: '001', values: {} },
+          { id: `${ID_A}X`, values: {} },
+          { id: '001xx00000000-1AAA', values: {} },
+          { id: ID_A, values: { B: 2 } }
+        ]
+      })
+    );
+    const plan = await readSeedPlanFile(projectFiles, root, 'Account', logger);
+    expect(plan?.records).toEqual([
+      { id: id15, values: { A: 1 } },
+      { id: ID_A, values: { B: 2 } }
+    ]);
+  });
+
+  it('treats a plan with an invalid org id as unusable, and accepts 15 and 18 character org ids', async () => {
+    fs.mkdirSync(dir());
+    const plan = (orgId: unknown) =>
+      fs.writeFileSync(
+        path.join(dir(), 'account.json'),
+        JSON.stringify({ [SEED_PLAN_TAG]: true, orgId, records: [{ id: ID_A, values: {} }] })
+      );
+    for (const bad of ['00Dxx', '001xx0000000001AAA', '00Dxx000000000/AAA']) {
+      plan(bad);
+      expect(await readSeedPlanFile(projectFiles, root, 'Account', logger)).toBeUndefined();
+    }
+    for (const good of ['00Dxx0000000001', ORG]) {
+      plan(good);
+      expect((await readSeedPlanFile(projectFiles, root, 'Account', logger))?.orgId).toBe(good);
+    }
+  });
+
+  it('reads a plan written under a differently cased object name', async () => {
+    await writeSeedPlanFile(projectFiles, root, ORG, 'Account', stored, logger);
+    expect((await readSeedPlanFile(projectFiles, root, 'ACCOUNT', logger))?.records).toHaveLength(2);
   });
 });

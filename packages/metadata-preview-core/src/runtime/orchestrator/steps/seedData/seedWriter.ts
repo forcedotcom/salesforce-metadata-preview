@@ -477,7 +477,9 @@ export async function writeSeedRecords(
     }
 
     // Kept rows (not rewritten this run) stay available as lookup targets next to the written ones.
-    ids.set(name, [...(ids.get(name) ?? []).filter(id => !updateIds.includes(id)), ...result.ids]);
+    // An id whose update failed is still a live record, so it stays; only updated ids are replaced
+    // (they are back in `result.ids`).
+    ids.set(name, [...(ids.get(name) ?? []).filter(id => !result.ids.includes(id)), ...result.ids]);
     results.push(result);
     if (result.inserted + result.updated > 0 && !options.signal?.aborted) {
       try {

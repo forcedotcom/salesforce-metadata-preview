@@ -207,7 +207,7 @@ describe('SeedDataStep', () => {
 
     it('writes a seed-plan file for the inserted object under the project root', async () => {
       await new SeedDataStep().execute(createContext());
-      const file = path.join(fs.realpathSync(root), '.seed-plan', 'Car__c.json');
+      const file = path.join(fs.realpathSync(root), '.seed-plan', 'car__c.json');
       expect(JSON.parse(fs.readFileSync(file, 'utf8'))).toEqual({
         'preview-generated-seed-plan': true,
         version: 1,
@@ -230,7 +230,7 @@ describe('SeedDataStep', () => {
       const result = await new SeedDataStep().execute(createContext());
       expect(result.message).toBe('Seeded 1 record(s), 0 failed, 1 link update(s) applied, 2 failed');
       expect(result.data).toMatchObject({ outcome: 'succeeded', linked: 1, linkFailed: 2 });
-      const file = path.join(fs.realpathSync(root), '.seed-plan', 'Car__c.json');
+      const file = path.join(fs.realpathSync(root), '.seed-plan', 'car__c.json');
       expect(JSON.parse(fs.readFileSync(file, 'utf8')).deferredReferences).toEqual([
         { field: 'Self__c', target: 'Car__c' }
       ]);
@@ -247,10 +247,10 @@ describe('SeedDataStep', () => {
 
     it('does not overwrite a user-owned seed-plan file and still succeeds', async () => {
       fs.mkdirSync(path.join(root, '.seed-plan'));
-      fs.writeFileSync(path.join(root, '.seed-plan', 'Car__c.json'), '{"mine":true}');
+      fs.writeFileSync(path.join(root, '.seed-plan', 'car__c.json'), '{"mine":true}');
       const result = await new SeedDataStep().execute(createContext());
       expect(result.success).toBe(true);
-      expect(fs.readFileSync(path.join(root, '.seed-plan', 'Car__c.json'), 'utf8')).toBe('{"mine":true}');
+      expect(fs.readFileSync(path.join(root, '.seed-plan', 'car__c.json'), 'utf8')).toBe('{"mine":true}');
     });
 
     it('skips plan files when the host gives no project root', async () => {
