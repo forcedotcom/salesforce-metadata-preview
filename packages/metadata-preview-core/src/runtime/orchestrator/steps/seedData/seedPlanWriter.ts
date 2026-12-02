@@ -55,21 +55,20 @@ async function ensureGitignore(
   planDirName: string,
   logger: ILogger
 ): Promise<boolean> {
-  const { writeFile, statPath, readFile } = projectFiles;
-  if (!writeFile || !statPath) return false;
+  if (!projectFiles.writeFile || !projectFiles.statPath) return false;
   const file = joinPath(dir, '.gitignore');
-  const existing = await statPath(file);
+  const existing = await projectFiles.statPath(file);
   if (existing) {
     if (existing.isSymbolicLink || !existing.isFile) {
       logger.warn(`Not writing seed plan files: ${planDirName}/.gitignore is not a regular file`);
       return false;
     }
-    const current = await readFile?.(file).catch(() => undefined);
-    if (current !== GITIGNORE_CONTENT) await writeFile(file, GITIGNORE_CONTENT);
+    const current = await projectFiles.readFile?.(file).catch(() => undefined);
+    if (current !== GITIGNORE_CONTENT) await projectFiles.writeFile(file, GITIGNORE_CONTENT);
     return true;
   }
   try {
-    await writeFile(file, GITIGNORE_CONTENT, { exclusive: true });
+    await projectFiles.writeFile(file, GITIGNORE_CONTENT, { exclusive: true });
   } catch (error) {
     if ((error as NodeJS.ErrnoException)?.code !== 'EEXIST') throw error;
   }
@@ -147,9 +146,9 @@ async function writeOne(
   deferred: ReadonlyArray<{ field: string; target: string }>
 ): Promise<boolean> {
   try {
-    const { writeFile, statPath, realPath, seedPlanDir: planDirName } = projectFiles;
+    const planDirName = projectFiles.seedPlanDir;
     // A host without these cannot be guarded safely: skip rather than guess.
-    if (!writeFile || !statPath || !realPath) return false;
+    if (!projectFiles.writeFile || !projectFiles.statPath || !projectFiles.realPath) return false;
     if (planDirName === undefined || !isValidPlanDirName(planDirName)) {
       logger.warn('Not writing seed plan files: the host gave no valid seedPlanDir (one plain folder name)');
       return false;
@@ -158,20 +157,20 @@ async function writeOne(
       logger.warn(`Not writing a seed plan file: "${object}" is not a valid object API name`);
       return false;
     }
-    const rootStat = await statPath(projectRoot);
+    const rootStat = await projectFiles.statPath(projectRoot);
     if (!rootStat?.isDirectory && !rootStat?.isSymbolicLink) {
       logger.warn('Not writing a seed plan file: the project root does not exist');
       return false;
     }
-    const realRoot = await realPath(projectRoot);
+    const realRoot = await projectFiles.realPath(projectRoot);
     const dir = joinPath(realRoot, planDirName);
 
-    const dirStat = await statPath(dir);
+    const dirStat = await projectFiles.statPath(dir);
     if (dirStat?.isSymbolicLink || (dirStat && !dirStat.isDirectory)) {
       logger.warn(`Not writing seed plan files: ${planDirName} is not a plain folder`);
       return false;
     }
-    if (dirStat && foldCase(await realPath(dir)) !== foldCase(dir)) {
+    if (dirStat && foldCase(await projectFiles.realPath(dir)) !== foldCase(dir)) {
       logger.warn(`Not writing seed plan files: ${planDirName} resolves outside the project`);
       return false;
     }
@@ -180,7 +179,7 @@ async function writeOne(
 
     const target = joinPath(dir, `${object}.json`);
 
-    const existing: ProjectFileStat | undefined = await statPath(target);
+    const existing: ProjectFileStat | undefined = await projectFiles.statPath(target);
     if (existing) {
       if (existing.isSymbolicLink || !existing.isFile) {
         logger.warn(`Not overwriting ${planDirName}/${object}.json: it is not a regular file`);
@@ -199,7 +198,7 @@ async function writeOne(
       records: records.map(r => ({ id: r.id, ...r.values })),
       ...(deferred.length > 0 && { deferredReferences: deferred.map(({ field, target }) => ({ field, target })) })
     };
-    await writeFile(target, `${JSON.stringify(body, null, 2)}\n`);
+    await projectFiles.writeFile(target, `${JSON.stringify(body, null, 2)}\n`);
     return true;
   } catch (error) {
     logger.warn(`Could not write seed plan file for ${object}: ${messageOf(error)}`);

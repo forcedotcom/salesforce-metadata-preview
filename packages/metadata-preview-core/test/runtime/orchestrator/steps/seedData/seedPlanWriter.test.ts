@@ -42,6 +42,32 @@ describe('writeSeedPlanFile', () => {
     expect(fs.existsSync(path.join(root, '.seed-plan'))).toBe(false);
   });
 
+  it('calls host methods with the host as receiver (a class host uses `this`)', async () => {
+    const node = createNodeProjectFiles();
+    const host: IProjectFiles = {
+      seedPlanDir: node.seedPlanDir,
+      async statPath(p) {
+        if (this !== host) throw new TypeError('statPath called detached');
+        return node.statPath!(p);
+      },
+      async realPath(p) {
+        if (this !== host) throw new TypeError('realPath called detached');
+        return node.realPath!(p);
+      },
+      async readFile(p) {
+        if (this !== host) throw new TypeError('readFile called detached');
+        return node.readFile!(p);
+      },
+      async writeFile(p, c, o) {
+        if (this !== host) throw new TypeError('writeFile called detached');
+        return node.writeFile!(p, c, o);
+      }
+    } as IProjectFiles;
+    expect(await writeSeedPlanFile(host, root, '00Dxx', 'Account', records, logger)).toBe(true);
+    expect(await writeSeedPlanFile(host, root, '00Dxx', 'Account', records, logger)).toBe(true); // existing .gitignore and plan: readFile paths
+    expect(fs.readdirSync(planDir()).sort()).toEqual(['.gitignore', 'Account.json']);
+  });
+
   it('writes a tagged file with the org, object and inserted records', async () => {
     expect(await write('Account')).toBe(true);
     expect(read('Account.json')).toEqual({
