@@ -481,6 +481,15 @@ describe('PreviewEngine', () => {
     // Host turns seeding off: the option is forwarded as stepConfigs.seedData.
     await engine.preview({ filePath: '/foo.cls', seedData: { enabled: false } });
     expect(setupSpy).toHaveBeenLastCalledWith(true, { seedData: { enabled: false } });
+
+    // Only enabled and maxObjects are forwarded, under the seed step's name; nothing else a host passes gets through.
+    await engine.preview({
+      filePath: '/foo.cls',
+      seedData: { enabled: true, maxObjects: 7, timeout: 1, maxRetries: 9 } as any
+    });
+    const stepConfigs = setupSpy.mock.calls[setupSpy.mock.calls.length - 1][1];
+    expect(Object.keys(stepConfigs!)).toEqual([StepName.SeedData]);
+    expect(stepConfigs![StepName.SeedData]).toStrictEqual({ enabled: true, maxObjects: 7 });
   });
 
   it('surfaces BOTH sourceOrgId and orgId on an ok result when the record carries a source org', async () => {

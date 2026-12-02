@@ -7,7 +7,8 @@ import { PreviewResult, PreviewProvisionResult, PreviewDeployResult, PreviewAppU
 import { isPreviewOrgError } from '../sdk/previewOrgErrors';
 import { OrgManager } from '../runtime/orgManager/orgManager';
 import { PreviewOrchestrator } from '../runtime/orchestrator/previewOrchestrator';
-import { SeedDataConfig } from '../runtime/orchestrator/contracts/setupStepConfig';
+import { SeedDataOptions } from '../sdk/seedDataOptions';
+import { SeedDataConfig, StepConfigMap } from '../runtime/orchestrator/contracts/setupStepConfig';
 import { StepName } from '../runtime/orchestrator/steps/stepNameEnum';
 import { PluginManager } from '../runtime/pluginManager';
 import { OrgUtilsImpl } from '../runtime/utils/orgUtilsImpl';
@@ -190,7 +191,7 @@ export class PreviewEngine {
    * home page. When `filePath` is present, behavior is unchanged: `findPlugin`
    * resolves the file-backed plugin, guarding `no-plugin` when none matches.
    */
-  async preview({ filePath, seedData }: { filePath?: string; seedData?: SeedDataConfig }): Promise<PreviewResult> {
+  async preview({ filePath, seedData }: { filePath?: string; seedData?: SeedDataOptions }): Promise<PreviewResult> {
     if (filePath === undefined) {
       // No-file invocation → home-page preview. The home plugin ignores the
       // file argument, so pass an empty string; the shared runner provisions
@@ -222,7 +223,11 @@ export class PreviewEngine {
    * the file-backed path and the no-file home path route here so the org
    * setup, stage reporting, URL resolution, and failure mapping stay identical.
    */
-  private async runPreview(plugin: PreviewPlugin, filePath: string, seedData?: SeedDataConfig): Promise<PreviewResult> {
+  private async runPreview(
+    plugin: PreviewPlugin,
+    filePath: string,
+    seedData?: SeedDataOptions
+  ): Promise<PreviewResult> {
     // Hold the run's org IDs at function scope so a throw AFTER a successful
     // provision (the URL/frontdoor resolution below lands in the catch, past the
     // point `outcome` is in scope) still carries them onto the failed result,
@@ -232,8 +237,14 @@ export class PreviewEngine {
     let orgId: string | undefined;
     try {
       const assignPermsets = plugin.metadata.assignPermsets ?? false;
-      const outcome = seedData
-        ? await this.orchestrator.setupPreviewOrg(assignPermsets, { seedData })
+      // Map only the host-settable fields onto the step's config, under the step's name.
+      const seedConfig: SeedDataConfig | undefined = seedData && {
+        enabled: seedData.enabled,
+        maxObjects: seedData.maxObjects
+      };
+      const stepConfigs: StepConfigMap | undefined = seedConfig && { [StepName.SeedData]: seedConfig };
+      const outcome = stepConfigs
+        ? await this.orchestrator.setupPreviewOrg(assignPermsets, stepConfigs)
         : await this.orchestrator.setupPreviewOrg(assignPermsets);
       if (!outcome.ok) {
         // Carry the typed classification out so the host can route on

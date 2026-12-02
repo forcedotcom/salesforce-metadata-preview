@@ -9,6 +9,20 @@ const obj = (name: string, refs: SeedObject['references'] = []): SeedObject => (
 });
 
 describe('planSeedOrder', () => {
+  it('breaks an optional cycle by code-unit name order, not the host locale', () => {
+    // Code-unit order puts 'a1' before 'a_b' ('1' < '_'), and 'B' before 'a' (upper before lower).
+    const digit = planSeedOrder([
+      obj('a_b', [{ field: 'X__c', target: 'a1', required: false }]),
+      obj('a1', [{ field: 'Y__c', target: 'a_b', required: false }])
+    ]);
+    expect(digit.deferred).toEqual([{ object: 'a_b', field: 'X__c', target: 'a1' }]);
+    const mixed = planSeedOrder([
+      obj('a', [{ field: 'X__c', target: 'B', required: false }]),
+      obj('B', [{ field: 'Y__c', target: 'a', required: false }])
+    ]);
+    expect(mixed.deferred).toEqual([{ object: 'a', field: 'X__c', target: 'B' }]);
+  });
+
   it('orders parents before children', () => {
     const plan = planSeedOrder([
       obj('C', [{ field: 'B__c', target: 'B', required: true }]),

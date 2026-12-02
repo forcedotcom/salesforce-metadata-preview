@@ -1,7 +1,7 @@
 import { Connection } from '@salesforce/core';
 import { ILogger } from '../../../../sdk/logger';
 import { decodeBase64 } from './decodeBase64';
-import { SeedField, SeedFieldKind, SeedObject, SeedReference } from './seedTypes';
+import { DEFAULT_MAX_OBJECTS, SeedField, SeedFieldKind, SeedObject, SeedReference } from './seedTypes';
 import { ProjectUsage, seedObjectKind } from './seedUsage';
 import { messageOf } from '../../../utils/utils';
 
@@ -125,7 +125,7 @@ const DESCRIBE_CONCURRENCY = 5;
 export const DESCRIBE_BUDGET_FACTOR = 3;
 
 /** Safety net on required parents pulled past `maxObjects`; far above any real parent chain. */
-const MAX_PULLED = 50;
+export const MAX_PULLED = 50;
 
 /**
  * The one rule for which target a lookup uses, shared by {@link toSeedObject}
@@ -323,10 +323,12 @@ export async function buildSeedObjects(
     /** Per object, how many times the project uses it; orders the queue so the cap keeps the most-used. */
     objectUseCounts?: ReadonlyMap<string, number>;
   },
-  maxObjects: number,
+  requestedMaxObjects: number,
   logger: ILogger,
   signal?: AbortSignal
 ): Promise<SeedObject[]> {
+  // The cap comes from the host: anything but a whole number (NaN, 2.5, Infinity, undefined) uses the default.
+  const maxObjects = Number.isInteger(requestedMaxObjects) ? requestedMaxObjects : DEFAULT_MAX_OBJECTS;
   // Nothing may be seeded: no describes, and no cap warning for a deliberate zero.
   if (maxObjects <= 0) return [];
   const lowered = (names: string[]): string[] => names.map(n => n.toLowerCase());
@@ -434,6 +436,10 @@ export async function buildSeedObjects(
     }
     if (alternates.size > 0) {
       for (const a of alternates) {
+        if (pulled.size >= MAX_PULLED) {
+          logger.warn(`Seed required-parent limit (${MAX_PULLED}) reached; not pulling ${a}`);
+          continue;
+        }
         queue.push(a);
         pulled.add(a);
       }

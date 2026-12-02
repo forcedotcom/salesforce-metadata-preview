@@ -195,6 +195,12 @@ export function getPackageDirectories(
 /** Directories read in parallel per batch by {@link VSCodeProjectFiles.listFiles}. */
 const LIST_FILES_CONCURRENCY = 8;
 
+/** Entries `listFiles` never lists: dependencies, tool caches, VCS data and static resources (vendored bundles, never usage signals). */
+const LIST_FILES_SKIPPED = new Set(['node_modules', '.git', '.sfdx', '.sf', 'staticresources']);
+
+/** Object definition files; the seed scan ranks the same names first when a tree is over its file cap. */
+const OBJECT_FILE_RE = /\.(?:object-meta\.xml|field-meta\.xml|object)$/;
+
 /**
  * VS Code host implementation of {@link IProjectFiles}.
  * - `getSourcePaths()` returns one `fsPaths` entry per package directory declared
@@ -281,8 +287,8 @@ export class VSCodeProjectFiles implements IProjectFiles {
   }
 
   /**
-   * Every file under the package roots (recursive, files only). `node_modules` and
-   * `.git` are skipped. Symlinks are followed only when their real path stays inside
+   * Every file under the package roots (recursive, files only). `node_modules`, `.git`,
+   * `.sfdx`, `.sf`, `staticresources` and `*.min.js` are skipped. Symlinks are followed only when their real path stays inside
    * the workspace root, and a visited-realpath set stops loops. Unreadable
    * directories are skipped (a failure other than ENOENT is logged). The walk goes level by
    * level: the directories of a level are read in batches of {@link LIST_FILES_CONCURRENCY}
@@ -293,7 +299,9 @@ export class VSCodeProjectFiles implements IProjectFiles {
    * Traversal order: breadth first, but object folders go first. Roots in the order given, then each
    * level's directories in discovery order; entries of a directory are sorted by name. Directories
    * named `objects`, their child folders and those folders' `fields` subfolders are walked to the
-   * end before any other pending directory, so object and field files survive a cap. When `limit`
+   * end before any other pending directory, so object and field files survive a cap. Only object files
+   * (`.object-meta.xml`, `.field-meta.xml`, `.object`) are listed from those folders right away; any other
+   * file there is listed after everything else, the same rule the seed scan ranks by. When `limit`
    * is given, the walk stops once `limit` files are collected, and the result is the first `limit`
    * files in that order.
    */
@@ -327,7 +335,7 @@ export class VSCodeProjectFiles implements IProjectFiles {
       const entries: Listing['entries'] = [];
       // Sorted by name: readdir order is OS- and FS-dependent, and the order decides which files survive a cap.
       for (const entry of [...dirents].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) {
-        if (entry.name === 'node_modules' || entry.name === '.git') continue;
+        if (LIST_FILES_SKIPPED.has(entry.name) || entry.name.endsWith('.min.js')) continue;
         const full = path.join(dir, entry.name);
         let isDir = entry.isDirectory();
         let isFile = entry.isFile();
@@ -350,6 +358,7 @@ export class VSCodeProjectFiles implements IProjectFiles {
     type Pending = { dir: string; objDepth?: number };
     const childDepth = (name: string, parent?: number): number | undefined =>
       name === 'objects' ? 0 : parent === 0 ? 1 : parent === 1 && name === 'fields' ? 2 : undefined;
+    const deferred: string[] = [];
     let objectLevel: Pending[] = [];
     let otherLevel: Pending[] = roots.map(dir => ({ dir }));
     while ((objectLevel.length > 0 || otherLevel.length > 0) && out.length < limit) {
@@ -367,13 +376,17 @@ export class VSCodeProjectFiles implements IProjectFiles {
             if (isDir) {
               const objDepth = childDepth(path.basename(full), batch[j].objDepth);
               (objDepth === undefined ? nextOthers : nextObjects).push({ dir: full, objDepth });
-            } else if (out.length < limit) out.push(full);
+            } else if (out.length < limit) {
+              if (batch[j].objDepth !== undefined && !OBJECT_FILE_RE.test(full)) deferred.push(full);
+              else out.push(full);
+            }
           }
         });
       }
       objectLevel = nextObjects;
       otherLevel = fromObjects ? [...otherLevel, ...nextOthers] : nextOthers;
     }
+    for (const f of deferred) if (out.length < limit) out.push(f);
     return out;
   }
 

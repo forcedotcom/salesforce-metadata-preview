@@ -196,6 +196,34 @@ describe('seed usage extractors', () => {
         expect(parseXmlText('<r><!ENTITY a "b"></r>', 'e')).toBeUndefined();
       });
 
+      it('ignores DOCTYPE text inside CDATA or a comment, still rejects a real DOCTYPE', () => {
+        const log = logger();
+        expect(parseXmlText('<a><b><![CDATA[<!DOCTYPE html>]]></b></a>', 'cdata.xml', log)).toEqual({
+          b: '<!DOCTYPE html>'
+        });
+        expect(parseXmlText('<!-- <!DOCTYPE html> --><a><b>x</b></a>', 'comment.xml', log)).toEqual({ b: 'x' });
+        expect(parseXmlText('<a><b><![CDATA[<!ENTITY x "y">]]></b><!-- <!ENTITY z "w"> --></a>', 'e', log)).toEqual({
+          b: '<!ENTITY x "y">'
+        });
+        expect(log.warn).not.toHaveBeenCalled();
+        // a real declaration next to harmless CDATA/comments is still rejected
+        const real = '<!DOCTYPE r [<!ENTITY a "b">]><r><![CDATA[x]]><!-- c --></r>';
+        expect(parseXmlText(real, 'real.xml', log)).toBeUndefined();
+        expect(parseXmlText('<!-- c --><!DOCTYPE r><r/>', 'real2.xml', log)).toBeUndefined();
+        expect(parseXmlText('<!-- unterminated <!DOCTYPE r><r/>', 'real3.xml', log)).toBeUndefined();
+        expect(log.warn).toHaveBeenCalledTimes(3);
+      });
+
+      it('never expands a custom entity, even when its DOCTYPE hides behind a "<!--" in an attribute value', () => {
+        const hidden = '<r a="<!--"><!DOCTYPE r [<!ENTITY a "EXPANDED">]>--><x>&a;</x></r>';
+        expect(tagValues(parseXmlText(hidden, 'hidden.xml')!, 'x')).toEqual(['&a;']);
+      });
+
+      it('decodes only the five built-in entities', () => {
+        const root = parseXmlText('<r><x>a &amp; b &lt;&gt; &quot;&apos; &amp;lt;</x></r>', 't')!;
+        expect(tagValues(root, 'x')).toEqual(['a & b <> "\' &lt;']);
+      });
+
       it('parses a file with very many built-in entities', () => {
         const root = parseXmlText(`<r><a>${'&amp;'.repeat(50_001)}</a></r>`, 'big')!;
         expect(tagValues(root, 'a')[0]).toBe('&'.repeat(50_001));
@@ -855,6 +883,13 @@ describe('seed usage extractors', () => {
       expect([...r.objects]).toEqual(['Contact']);
     });
 
+    it('skips .SObjectType on parameters, loop variables and any-case names', () => {
+      const r = apex(
+        'void f(Account p, List<Case> cs) { for (Lead ld : ls) { a = ld.SObjectType; b = P.SObjectType; c = cs.SObjectType; } y = Contact.SObjectType; }'
+      );
+      expect([...r.objects]).toEqual(['Contact']);
+    });
+
     it('reads SObjectType tokens and schema describes', () => {
       const r = apex(
         'a = Account.SObjectType; b = Schema.SObjectType.Case.fields.Status; c = Schema.SObjectType.Lead; d = Schema.SObjectType;'
@@ -913,6 +948,15 @@ describe('seed usage extractors', () => {
         expect([...apex("Database.countQuery( 'select count() from Cnt__c' );").objects]).toEqual(['Cnt__c']);
         expect([...apex("String q = 'SELECT Name FROM Lit__c'; run(q);").objects]).toEqual(['Lit__c']);
         expect([...apex("Search.query('FIND \\'x\\' RETURNING Srch__c(Name__c)');").objects]).toEqual(['Srch__c']);
+      });
+
+      it('keeps the first field of dynamic SOQL (SELECT is not a field)', () => {
+        const q = apex("Database.query('SELECT Foo__c, Name FROM Account');");
+        expect(fieldsOf(q, 'Account')).toEqual(['Foo__c', 'Name']);
+        const lower = apex("String q = 'select Bar__c from Account'; Database.query(q);");
+        expect(fieldsOf(lower, 'Account')).toEqual(['Bar__c']);
+        const spaced = apex("Database.query('  SELECT   Baz__c FROM Account');");
+        expect(fieldsOf(spaced, 'Account')).toEqual(['Baz__c']);
       });
 
       it('does not skip a file when @IsTest only appears in a comment or literal', () => {
@@ -1247,6 +1291,13 @@ describe('seed usage extractors', () => {
     const scanAura = (text: string): Recorder => run('AuraDefinitionBundle', 'B', { walk: [file('x.cmp', text)] }).code;
     const scanHtml = (text: string): Recorder =>
       run('LightningComponentBundle', 'B', { walk: [file('x.html', text)] }).code;
+
+    it('Apex X.SObjectType scan stays linear with many matches (repeated and distinct names)', () => {
+      const repeated = 'Account.SObjectType;\n'.repeat(8_000);
+      const distinct = Array.from({ length: 10_000 }, (_, i) => `Obj${i}.SObjectType;`).join('\n');
+      expect(timed(() => scanApex(repeated, recorder()))).toBeLessThan(FAST_MS);
+      expect(timed(() => scanApex(distinct, recorder()))).toBeLessThan(FAST_MS);
+    });
 
     it('form, field and aura markup scans stay fast on unterminated tags (~400 KB)', () => {
       const forms = '<lightning-record-form '.repeat(18_000);

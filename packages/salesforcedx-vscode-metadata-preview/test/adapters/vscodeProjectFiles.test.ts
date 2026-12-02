@@ -748,6 +748,23 @@ describe('VSCodeProjectFiles', () => {
       expect(result.sort()).toEqual([path.join(root, 'a.cls'), path.join(root, 'sub', 'b.xml')].sort());
     });
 
+    it.each(['.sfdx', '.sf', 'staticresources'])('skips a %s directory at any depth', async name => {
+      tree({
+        [root]: [F('a.cls'), D(name), D('sub')],
+        [path.join(root, name)]: [F('x.json')],
+        [path.join(root, 'sub')]: [F('b.xml'), D(name)],
+        [path.join(root, 'sub', name)]: [F('y.json')]
+      });
+      const result = await new VSCodeProjectFiles().listFiles([root]);
+      expect(result.sort()).toEqual([path.join(root, 'a.cls'), path.join(root, 'sub', 'b.xml')].sort());
+    });
+
+    it('skips *.min.js files but lists other .js files', async () => {
+      tree({ [root]: [F('app.min.js'), F('app.js'), F('app.min.js.map')] });
+      const result = await new VSCodeProjectFiles().listFiles([root]);
+      expect(result.sort()).toEqual([path.join(root, 'app.js'), path.join(root, 'app.min.js.map')].sort());
+    });
+
     it('does not follow a symlink whose real path escapes the workspace', async () => {
       const evil = path.join(root, 'evil');
       tree({ [root]: [F('a.cls'), L('evil')], [evil]: [F('secret')] }, { [evil]: path.resolve('/etc') });
@@ -842,6 +859,25 @@ describe('VSCodeProjectFiles', () => {
       ]);
       const all = await new VSCodeProjectFiles().listFiles([root]);
       expect(all).toHaveLength(6);
+    });
+
+    it('lists a non-object file inside an objects folder after the other directories, like the seed scan ranks it', async () => {
+      const objects = path.join(root, 'objects');
+      tree({
+        [root]: [D('classes'), D('objects')],
+        [path.join(root, 'classes')]: [F('A.cls')],
+        [objects]: [D('Account__c')],
+        [path.join(objects, 'Account__c')]: [F('Account__c.object-meta.xml'), F('Helper.cls')]
+      });
+      const metaFile = path.join(objects, 'Account__c', 'Account__c.object-meta.xml');
+      const capped = await new VSCodeProjectFiles().listFiles([root], 2);
+      expect(capped).toEqual([metaFile, path.join(root, 'classes', 'A.cls')]);
+      const all = await new VSCodeProjectFiles().listFiles([root]);
+      expect(all).toEqual([
+        metaFile,
+        path.join(root, 'classes', 'A.cls'),
+        path.join(objects, 'Account__c', 'Helper.cls')
+      ]);
     });
 
     it('does not read a symlinked directory whose real path was already visited', async () => {

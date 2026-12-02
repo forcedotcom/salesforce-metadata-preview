@@ -72,9 +72,8 @@ export interface IProjectFiles {
    * vary between runs. The seed scan passes `MAX_SCAN_FILES + 1`, so exceeding the cap is
    * still detectable.
    *
-   * Optional: when absent, the SDK falls back to SDR's default node-fs scan. A
-   * rejection is logged and also falls back. Note SDR still reads `.forceignore`
-   * through node fs.
+   * Optional: when absent, the seed scan finds nothing (best-effort). A rejection is
+   * logged and also finds nothing. Note SDR still reads `.forceignore` through node fs.
    */
   listFiles?(roots: string[], limit?: number): Promise<string[]>;
   /**
@@ -83,7 +82,7 @@ export interface IProjectFiles {
    * arguments are host-native paths. Used by the seed scan to keep reads inside the
    * source roots and to group listed files by root.
    *
-   * Optional: when absent, the seed scan reads no files and uses SDR's default node-fs scan.
+   * Optional: when absent, the seed scan finds nothing.
    */
   isPathInside?(root: string, file: string): boolean;
 }
