@@ -5,10 +5,18 @@ import type { SeedWriteResult } from './seedWriter';
 /**
  * Per-object re-seed cases (live org = the current preview org id; a plan with no
  * orgId counts as a different org):
- *  1   same org, same fingerprint        skip, keep ids; top up to RECORDS_PER_OBJECT
+ *  1   same org, same fingerprint,       skip, keep ids. NEVER tops up: a completed plan is trusted as it is,
+ *      plan not inProgress               so a row that failed for another reason is not retried on every preview
  *  2   other org, same fingerprint       insert the saved values (no regeneration)
- *  3   no plan, or no fingerprint        generate and insert
- *  4   same org, other fingerprint       regenerate; update stored ids, insert the rest
+ *      same org, plan left inProgress    RESUME (shown as case 1 with `resume`): the stored rows are already in
+ *                                        the org, so generate only enough to reach RECORDS_PER_OBJECT in total
+ *                                        (none when they are all there; the plan is just finished); no
+ *                                        fingerprint check
+ *  3   no plan, no fingerprint, a plan   generate and insert (an inProgress plan from another org is ignored)
+ *      without records, or an inProgress
+ *      plan of another org
+ *  4   same org, other fingerprint       regenerate; update every stored id (more than RECORDS_PER_OBJECT
+ *                                        too, so no old row keeps stale values), insert the rest
  *  4b  other org, other fingerprint      regenerate and insert all
  * Nothing is ever deleted from the org.
  */
@@ -21,6 +29,8 @@ export interface ReseedDecision {
   generateCount: number;
   /** The stored plan records (empty when there is no plan). */
   stored: SeedPlanRecord[];
+  /** True for a same-org plan left inProgress: tops up to RECORDS_PER_OBJECT and still has to finish the plan. */
+  resume?: boolean;
 }
 
 export interface ReseedInput {
@@ -39,19 +49,27 @@ export function decideReseed(input: ReseedInput): ReseedDecision[] {
     const plan = input.plans.get(object.name);
     const stored = plan?.records ?? [];
     const missing = Math.max(0, RECORDS_PER_OBJECT - stored.length);
-    if (!plan || !plan.fingerprint)
+    const sameOrg = !!plan?.orgId && plan.orgId === input.orgId;
+    // Resume (only here, never in case 1): a run that did not finish this object left its rows in the org, so
+    // generate just enough to reach RECORDS_PER_OBJECT in total, never a full new set.
+    if (plan?.inProgress && sameOrg)
+      return { object: object.name, case: '1', generateCount: missing, stored, resume: true };
+    // A completed plan without records is no usable plan: a case 1 on it would seed nothing, run after run.
+    if (!plan || !plan.fingerprint || plan.inProgress || stored.length === 0)
       return { object: object.name, case: '3', generateCount: RECORDS_PER_OBJECT, stored };
-    const sameOrg = !!plan.orgId && plan.orgId === input.orgId;
     const sameFingerprint = plan.fingerprint === input.fingerprints.get(object.name);
-    if (sameOrg && sameFingerprint) return { object: object.name, case: '1', generateCount: missing, stored };
+    // Case 1 never tops up, even when fewer than RECORDS_PER_OBJECT rows are stored.
+    if (sameOrg && sameFingerprint) return { object: object.name, case: '1', generateCount: 0, stored };
     if (sameFingerprint) return { object: object.name, case: '2', generateCount: missing, stored };
-    return { object: object.name, case: sameOrg ? '4' : '4b', generateCount: RECORDS_PER_OBJECT, stored };
+    // Case 4 rewrites every stored row, so it generates one row per stored id when there are more than the usual set.
+    const generateCount = sameOrg ? Math.max(RECORDS_PER_OBJECT, stored.length) : RECORDS_PER_OBJECT;
+    return { object: object.name, case: sameOrg ? '4' : '4b', generateCount, stored };
   });
 }
 
-/** True when every object is case 1 with a full set of rows: nothing to do. */
+/** True when every object is case 1 (a completed plan, nothing to insert) and none is a resume: nothing to do. */
 export const isFullySeeded = (decisions: readonly ReseedDecision[]): boolean =>
-  decisions.length > 0 && decisions.every(d => d.case === '1' && d.generateCount === 0);
+  decisions.length > 0 && decisions.every(d => d.case === '1' && !d.resume);
 
 /** Fields the writer sets itself (lookups, user lookups, record type); saved values must not carry old-org ids. */
 const writerOwnedFields = (object: SeedObject): Set<string> =>
@@ -62,7 +80,7 @@ export interface WriteInputs {
   rows: Map<string, SeedRecord[]>;
   /** Stored ids to update by id (case 4). */
   updateIds: Map<string, string[]>;
-  /** Ids already in the org that stay as lookup targets (case 1). */
+  /** Ids already in the org that stay as lookup targets (case 1 and a resume). */
   knownIds: Map<string, string[]>;
 }
 
@@ -76,12 +94,16 @@ export function buildWriteInputs(
   for (const d of decisions) {
     const fresh = (generated.get(d.object) ?? []).slice(0, d.generateCount);
     if (d.case === '1') {
+      // Trusted as is: the ids are never checked against the org (no record reads). Records deleted
+      // since the plan was written stay in the list and give bad lookups; they are not re-created.
+      // Case 1 has nothing to insert; only a resume has rows here (the top-up to RECORDS_PER_OBJECT).
       out.knownIds.set(
         d.object,
         d.stored.map(r => r.id)
       );
       if (fresh.length > 0) out.rows.set(d.object, fresh);
     } else if (d.case === '2') {
+      // Saved values are not re-checked against the schema: a plan file edited by hand is used as is.
       const owned = writerOwnedFields(objects.get(d.object)!);
       const saved = d.stored.map(r => Object.fromEntries(Object.entries(r.values).filter(([k]) => !owned.has(k))));
       out.rows.set(d.object, [...saved, ...fresh]);
@@ -90,7 +112,7 @@ export function buildWriteInputs(
       if (d.case === '4') {
         out.updateIds.set(
           d.object,
-          d.stored.slice(0, RECORDS_PER_OBJECT).map(r => r.id)
+          d.stored.map(r => r.id)
         );
       }
     }
@@ -101,7 +123,7 @@ export function buildWriteInputs(
 /**
  * The records to put in the object's plan file after the write, or undefined when
  * the file must stay as it is (nothing new was written).
- *  - case 1 top-up: the kept records plus the new ones;
+ *  - a resume (the only case 1 decision that inserts): the kept records plus the new ones;
  *  - case 4: the written records plus stored ones that were not rewritten (still in the org);
  *  - other cases: the written records (new org ids).
  */

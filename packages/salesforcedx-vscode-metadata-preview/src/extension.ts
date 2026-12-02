@@ -28,7 +28,7 @@ import { CONFIG_SECTION, FIX_WITH_VIBES_SETTING } from './constants/constants';
 import { CoreExtensionService } from './services/coreExtensionService';
 import { VSCodeTelemetryProvider } from './telemetry/vscodeTelemetryProvider';
 import { TelemetryEvent } from './telemetry/sanitize';
-import { isSeedPlanPath } from './seedPlanPath';
+import { createSeedPlanMatcher } from './seedPlanPath';
 
 let outputChannel: vscode.OutputChannel | undefined;
 let isExecuting = false;
@@ -251,7 +251,8 @@ const handOffProperties = (outcome: HandOffOutcome): Record<string, string> => {
 };
 
 /** True for the previewer's own `.seed-plan/` files, which must not mark the org dirty. */
-const isSeedPlan = (fsPath?: string): boolean => isSeedPlanPath(fsPath, getProjectRoot());
+const seedPlanMatcher = createSeedPlanMatcher(getProjectRoot);
+const isSeedPlan = seedPlanMatcher.isSeedPlan;
 
 export function activate(context: vscode.ExtensionContext): void {
   const activationStart = Date.now();
@@ -692,6 +693,7 @@ export function activate(context: vscode.ExtensionContext): void {
       // matches nothing in VS Code's matcher; use '**/*' so watching still works.
       const glob = dir === '.' ? '**/*' : `${dir}/**/*`;
       const pattern = new vscode.RelativePattern(folder, glob);
+      void seedPlanMatcher.prime();
       const watcher = vscode.workspace.createFileSystemWatcher(pattern);
       watcher.onDidChange(uri => {
         if (isSeedPlan(uri?.fsPath)) return;

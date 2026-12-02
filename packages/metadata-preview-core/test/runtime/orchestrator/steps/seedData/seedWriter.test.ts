@@ -606,6 +606,84 @@ describe('restricted picklist retries', () => {
       expect(results.find(r => r.object === 'A')).toMatchObject({ linkFailed: 1, failed: 0 });
     });
 
+    it('lists the lookups that did not fully link as pendingLinks, and none when all linked', async () => {
+      const ok = withUpdate();
+      const done = await go(ok.connection, cycle(), { A: rows('a1'), B: rows('b1') });
+      expect(done.find(r => r.object === 'A')!.pendingLinks).toEqual([]);
+      const bad = withUpdate(c => c.records.map(() => ({ success: false, errors: [{ message: 'nope' }] })));
+      const failed = await go(bad.connection, cycle(), { A: rows('a1'), B: rows('b1') });
+      expect(failed.find(r => r.object === 'A')!.pendingLinks).toEqual([{ field: 'B__c', target: 'B' }]);
+      const noTarget = await go(withUpdate().connection, cycle(), { A: rows('a1') });
+      expect(noTarget[0].pendingLinks).toEqual([{ field: 'B__c', target: 'B' }]);
+    });
+
+    it('sets the lookup on kept rows too after a top-up', async () => {
+      const { connection, updates } = withUpdate();
+      const results = await go(
+        connection,
+        cycle(),
+        { A: rows('a1'), B: rows('b1') },
+        {
+          ...options,
+          knownIds: new Map([['A', ['ka1', 'ka2']]])
+        }
+      );
+      const [a, b] = [results.find(r => r.object === 'A')!, results.find(r => r.object === 'B')!];
+      expect(updates[0].records).toEqual(['ka1', 'ka2', a.ids[0]].map(Id => ({ Id, B__c: b.ids[0] })));
+      expect(a).toMatchObject({ linked: 3, pendingLinks: [] });
+    });
+
+    it('chains a self lookup across kept and new rows', async () => {
+      const A = obj('A', [{ field: 'Parent__c', target: 'A', required: false }]);
+      const { connection, updates } = withUpdate();
+      const [r] = await go(connection, [A], { A: rows('a1') }, { ...options, knownIds: new Map([['A', ['ka1']]]) });
+      expect(updates[0].records).toEqual([{ Id: 'ka1', Parent__c: r.ids[0] }]);
+    });
+
+    it('links the kept rows of an object in `relink` even when it wrote nothing this run', async () => {
+      const { connection, updates } = withUpdate();
+      const results = await go(
+        connection,
+        cycle(),
+        { B: rows('b1') },
+        {
+          ...options,
+          knownIds: new Map([['A', ['ka1', 'ka2']]]),
+          relink: new Set(['A'])
+        }
+      );
+      const [a, b] = [results.find(r => r.object === 'A')!, results.find(r => r.object === 'B')!];
+      expect(updates).toHaveLength(1);
+      expect(updates[0]).toEqual({
+        object: 'A',
+        records: ['ka1', 'ka2'].map(Id => ({ Id, B__c: b.ids[0] }))
+      });
+      expect(a).toMatchObject({ inserted: 0, updated: 0, failed: 0, linked: 2, pendingLinks: [] });
+    });
+
+    it('does not link an object that wrote nothing and is not in `relink`', async () => {
+      const { connection, updates } = withUpdate();
+      await go(connection, cycle(), { B: rows('b1') }, { ...options, knownIds: new Map([['A', ['ka1']]]) });
+      expect(updates).toHaveLength(0);
+    });
+
+    it('leaves pendingLinks unset when the run is stopped before linking', async () => {
+      const ctl = new AbortController();
+      ctl.abort();
+      const results = await go(
+        withUpdate().connection,
+        cycle(),
+        { B: rows('b1') },
+        {
+          ...options,
+          signal: ctl.signal,
+          knownIds: new Map([['A', ['ka1']]]),
+          relink: new Set(['A'])
+        }
+      );
+      expect(results.every(r => r.pendingLinks === undefined)).toBe(true);
+    });
+
     it('chunks updates at 200 and stops on abort', async () => {
       const ctl = new AbortController();
       const { connection, updates } = withUpdate(c => {

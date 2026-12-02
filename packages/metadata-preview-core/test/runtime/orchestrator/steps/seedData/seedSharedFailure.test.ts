@@ -105,6 +105,30 @@ describe('parseFailingRefs', () => {
       expect(parseFailingRefs(flow, code)).toEqual([]);
     }
   });
+
+  describe('HTML tags in a flow message', () => {
+    const flow = (text: string) => parseFailingRefs(text, FLOW);
+    it('strips balanced tags', () => {
+      expect(flow('because the "Car <b>After</b> Save" process failed')).toEqual([
+        { kind: 'flowLabel', label: 'Car After Save' }
+      ]);
+    });
+    it('keeps a stray "<" from eating the text up to the next tag', () => {
+      expect(flow('x < y because the "Car After Save" process failed <b>fault</b>')).toEqual([
+        { kind: 'flowLabel', label: 'Car After Save' }
+      ]);
+    });
+    it('strips only the innermost tag of a nested "<<b>>"', () => {
+      const refs = flow('because the "Car <<b>>After Save" process failed');
+      expect(refs).toHaveLength(1);
+      expect(refs[0]).toMatchObject({ kind: 'flowLabel', label: expect.stringContaining('After Save') });
+    });
+    it('finishes fast on 100k "<" with no closing ">"', () => {
+      const started = Date.now();
+      flow(`${'<'.repeat(100_000)} because the "Car After Save" process failed`);
+      expect(Date.now() - started).toBeLessThan(200);
+    });
+  });
 });
 
 describe('findSharedFailure', () => {
@@ -171,6 +195,53 @@ describe('findSharedFailure', () => {
   });
   it('does nothing for an unknown flow label', () => {
     expect(findSharedFailure({ ...base, failures: fail('because the "Nope" process failed', FLOW) })).toBeUndefined();
+  });
+  describe('fallback when the error text names nothing (not English or unknown format)', () => {
+    const german =
+      'Wir können diesen Datensatz nicht speichern, weil der Prozess „Car After Save“ fehlgeschlagen ist. Geben Sie diese Details Ihrem Salesforce-Administrator.';
+    const germanTrigger = 'CarTrigger: Ausführung von BeforeInsert verursacht durch: x';
+    const kinds = new Map<string, 'trigger' | 'flow'>([
+      ['cartrigger', 'trigger'],
+      ['car_after_save', 'flow'],
+      ['solo', 'trigger'],
+      ['outer', 'trigger']
+    ]);
+    const withKinds = { ...base, componentKinds: kinds };
+
+    it('parses no names from a German message', () => {
+      expect(parseFailingRefs(german, FLOW)).toEqual([]);
+      expect(parseFailingRefs(germanTrigger, TRIG)).toEqual([]);
+    });
+    it('skips pending objects that share a flow with the failed object (flow status)', () => {
+      const out = findSharedFailure({ ...withKinds, failures: fail(german, FLOW) });
+      expect(out?.skipped).toEqual([
+        { object: 'Boat__c', reason: 'shared-failure with flow car_after_save (assumed: error text not recognized)' }
+      ]);
+      expect(out?.components).toEqual([{ kind: 'flow', name: 'car_after_save' }]);
+    });
+    it('skips pending objects that share a trigger with the failed object (trigger status)', () => {
+      const out = findSharedFailure({ ...withKinds, failures: fail(germanTrigger, TRIG) });
+      expect(out?.skipped.map(s => s.object)).toEqual(['Boat__c', 'Lot__c', 'Dock__c']);
+      expect(out?.skipped.every(s => s.reason.includes('(assumed'))).toBe(true);
+    });
+    it('uses only the kind the status code names and never skips the failed object', () => {
+      const out = findSharedFailure({ ...withKinds, failures: fail(germanTrigger, TRIG) });
+      expect(out?.skipped.some(s => s.reason.includes('flow'))).toBe(false);
+      expect(out?.skipped.map(s => s.object)).not.toContain('Car__c');
+    });
+    it('skips nothing when the scan has no kinds, or the failed object shares nothing', () => {
+      expect(findSharedFailure({ ...base, failures: fail(german, FLOW) })).toBeUndefined();
+      expect(findSharedFailure({ ...withKinds, object: 'Other__c', failures: fail(german, FLOW) })).toBeUndefined();
+    });
+    it('does not apply to other status codes or to transient failures', () => {
+      expect(
+        findSharedFailure({ ...withKinds, failures: fail(german, 'FIELD_CUSTOM_VALIDATION_EXCEPTION') })
+      ).toBeUndefined();
+      expect(findSharedFailure({ ...withKinds, failures: fail(german, 'UNABLE_TO_LOCK_ROW') })).toBeUndefined();
+    });
+    it('is not used when a name was read but is not in the project', () => {
+      expect(findSharedFailure({ ...withKinds, failures: fail(trig('Mystery')) })).toBeUndefined();
+    });
   });
   it('never skips objects that are not pending (already inserted) or the failed object', () => {
     expect(findSharedFailure({ ...base, pending: ['Other__c'], failures: fail(trig('CarTrigger')) })).toBeUndefined();

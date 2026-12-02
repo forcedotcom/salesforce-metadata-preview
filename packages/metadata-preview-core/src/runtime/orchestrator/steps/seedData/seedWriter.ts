@@ -86,6 +86,12 @@ export interface SeedWriteResult {
   linked?: number;
   /** Failed row UPDATES in the second pass (same unit as `linked`). Not counted in `failed`. */
   linkFailed?: number;
+  /**
+   * Set when the second pass ran for this object: the deferred lookups that are not fully set (an update
+   * failed, or the target has no ids). Empty when all are. Absent when the pass did not run (nothing to
+   * link, or the run was stopped), so a caller keeps whatever it stored.
+   */
+  pendingLinks?: Array<{ field: string; target: string }>;
 }
 
 export interface WriteOptions {
@@ -117,6 +123,11 @@ export interface WriteOptions {
   onObjectFailed?: (result: SeedWriteResult, pending: readonly string[]) => void;
   /** Called right after each object's writes finish (only when at least one row went in). */
   onObjectWritten?: (result: SeedWriteResult) => void | Promise<void>;
+  /**
+   * Objects whose kept rows (not written this run) still need their deferred lookups set, e.g. after a
+   * resume top-up or a failed link in an earlier run. They are linked in the second pass next to the written objects.
+   */
+  relink?: ReadonlySet<string>;
   /** Checked before each object and each chunk; on abort the writer stops and returns the partial results. */
   signal?: AbortSignal;
   /**
@@ -249,7 +260,8 @@ async function update(
   return Array.isArray(res) ? (res as SaveResultLike[]) : [res as SaveResultLike];
 }
 
-const codeOf = (error: unknown): string | undefined => {
+/** The error code of a thrown error: `errorCode`, `code`, or a custom `name`. */
+export const codeOf = (error: unknown): string | undefined => {
   const e = error as { errorCode?: unknown; code?: unknown; name?: unknown } | undefined;
   for (const c of [e?.errorCode, e?.code]) if (typeof c === 'string' && c) return c;
   return typeof e?.name === 'string' && e.name !== 'Error' ? e.name : undefined;
@@ -606,11 +618,14 @@ async function writeChunk(
 
 /**
  * Second pass: set the optional lookups the planner deferred (they closed a cycle). Runs after all
- * inserts. Each created record gets a target id picked from `ids` by name, rotating over the target's
- * ids; a self lookup chains record i to record i+1 and leaves the last record unset (no wrap-around,
- * so no record points at itself and the chain has no cycle). Best-effort: a missing target is skipped silently,
- * update failures are logged and counted in `linkFailed` (never in `failed`), and nothing throws.
- * Only rows written this run are updated, in chunks of {@link CHUNK_SIZE}, and the run stops on abort.
+ * inserts, for each object written this run and each object in `options.relink`. Every row of the object
+ * is updated, kept rows (`knownIds`, earlier runs) as well as the ones written now, so a resume or a retry
+ * leaves no row unlinked; setting the same value again is harmless. Each row gets a target id picked from
+ * `ids` by name, rotating over the target's ids; a self lookup chains row i to row i+1 and leaves the last
+ * row unset (no wrap-around, so no row points at itself and the chain has no cycle). Writes only: no
+ * records are read. Best-effort: update failures are logged and counted in `linkFailed` (never in
+ * `failed`), and nothing throws. Lookups that did not fully link are listed in `pendingLinks` so the
+ * caller can keep them for the next run. Updates go in chunks of {@link CHUNK_SIZE}; the run stops on abort.
  */
 async function linkDeferred(
   connection: Connection,
@@ -620,20 +635,32 @@ async function linkDeferred(
   options: WriteOptions,
   logger: ILogger
 ): Promise<void> {
-  for (const result of results) {
-    // Only rows written this run are updated; kept rows (knownIds) are left as they are.
-    const own = result.ids;
-    for (const ref of plan.deferred.filter(d => d.object === result.object)) {
+  for (const name of options.relink ?? []) {
+    if (!results.some(r => r.object === name) && plan.deferred.some(d => d.object === name))
+      results.push({ object: name, inserted: 0, updated: 0, failed: 0, ids: [], records: [], failures: [] });
+  }
+  for (const result of [...results]) {
+    const all = ids.get(result.object) ?? [];
+    const refs = plan.deferred.filter(d => d.object === result.object);
+    if (all.length === 0 || refs.length === 0) continue;
+    const pending: Array<{ field: string; target: string }> = [];
+    for (const ref of refs) {
       if (options.signal?.aborted) return;
       const self = ref.target === ref.object;
-      const targets = self ? own : (ids.get(ref.target) ?? []);
-      if (own.length === 0 || targets.length === 0 || (self && targets.length < 2)) continue;
+      const targets = self ? all : (ids.get(ref.target) ?? []);
+      // One row cannot point at another row of its own.
+      if (self && all.length < 2) continue;
+      if (targets.length === 0) {
+        pending.push({ field: ref.field, target: ref.target });
+        continue;
+      }
       // Self lookup: a chain i -> i+1; the last row has nothing to point at and is not updated.
-      const rows = (self ? own.slice(0, -1) : own).map((id, i) => ({
+      const rows = (self ? all.slice(0, -1) : all).map((id, i) => ({
         Id: id,
         [ref.field]: self ? targets[i + 1] : targets[i % targets.length]
       }));
       let firstError: string | undefined;
+      let refFailed = false;
       for (let start = 0; start < rows.length; start += CHUNK_SIZE) {
         if (options.signal?.aborted) return;
         const chunk = rows.slice(start, start + CHUNK_SIZE);
@@ -643,16 +670,20 @@ async function linkDeferred(
             if (r.success) result.linked = (result.linked ?? 0) + 1;
             else {
               result.linkFailed = (result.linkFailed ?? 0) + 1;
+              refFailed = true;
               firstError ??= errorText(r);
             }
           }
         } catch (error) {
           result.linkFailed = (result.linkFailed ?? 0) + chunk.length;
+          refFailed = true;
           firstError ??= messageOf(error);
         }
       }
+      if (refFailed) pending.push({ field: ref.field, target: ref.target });
       logger.info(`Linked ${ref.object}.${ref.field} to ${ref.target}`);
       if (firstError) logger.warn(`Seed link ${ref.object}.${ref.field} first error: ${firstError}`);
     }
+    result.pendingLinks = pending;
   }
 }

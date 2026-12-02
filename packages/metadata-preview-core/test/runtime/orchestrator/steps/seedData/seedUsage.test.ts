@@ -934,6 +934,12 @@ describe('scanProjectUsage components', () => {
       expect(usage.components.get('cartrigger')).toEqual(new Set(['car__c']));
       expect(usage.components.get('upd')).toEqual(new Set(['lead']));
       expect(usage.components.get('svc')).toEqual(new Set(['account']));
+      expect(usage.componentKinds).toEqual(
+        new Map([
+          ['cartrigger', 'trigger'],
+          ['upd', 'flow']
+        ])
+      );
       expect(usage.flowLabels.get('upd lead flow')).toEqual(new Set(['upd']));
       expect(usage.flowLabels.get('upd process')).toEqual(new Set(['upd']));
     } finally {

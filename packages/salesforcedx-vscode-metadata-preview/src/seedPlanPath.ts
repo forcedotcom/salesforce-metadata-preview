@@ -1,3 +1,4 @@
+import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { SEED_PLAN_DIR } from '@salesforce/metadata-preview-core';
 
@@ -22,4 +23,41 @@ export const isSeedPlanPath = (
   const rel = p.relative(norm(p.join(projectRoot, SEED_PLAN_DIR)), norm(fsPath));
   if (rel === '') return true;
   return rel !== '..' && !rel.startsWith(`..${p.sep}`) && !p.isAbsolute(rel);
+};
+
+/**
+ * Sync check for the watcher handlers. A path counts when it is inside the `.seed-plan` folder of the raw
+ * project root OR of its real path (the root may be a symlink, and the watcher may report either form).
+ * The real path is resolved once per root, in the background, and cached; until then only the raw root
+ * is checked. A root that cannot be resolved falls back to the raw root.
+ */
+export const createSeedPlanMatcher = (
+  getRoot: () => string | undefined,
+  realPath: (p: string) => Promise<string> = p => fs.promises.realpath(p),
+  platform: NodeJS.Platform = process.platform
+): { isSeedPlan: (fsPath?: string) => boolean; prime: () => Promise<void> } => {
+  let cachedRoot: string | undefined;
+  let real: string | undefined;
+  let pending: Promise<void> = Promise.resolve();
+  const prime = (): Promise<void> => {
+    const root = getRoot();
+    if (root === cachedRoot) return pending;
+    cachedRoot = root;
+    real = undefined;
+    if (!root) return pending;
+    pending = realPath(root).then(
+      resolved => {
+        if (cachedRoot === root) real = resolved;
+      },
+      () => undefined
+    );
+    return pending;
+  };
+  return {
+    prime,
+    isSeedPlan: fsPath => {
+      void prime();
+      return isSeedPlanPath(fsPath, getRoot(), platform) || isSeedPlanPath(fsPath, real, platform);
+    }
+  };
 };

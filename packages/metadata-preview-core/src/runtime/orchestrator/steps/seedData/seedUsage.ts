@@ -162,6 +162,8 @@ export interface ProjectUsage {
    * object. Class: the objects its source references.
    */
   components: Map<string, Set<string>>;
+  /** Which of `components` are triggers or flows (lowercased name -> kind). Classes are left out. */
+  componentKinds?: Map<string, 'trigger' | 'flow'>;
   /** Flow labels (the text error messages carry): normalized label -> lowercased flow API names. */
   flowLabels: Map<string, Set<string>>;
 }
@@ -540,6 +542,7 @@ export async function scanProjectUsage(
     const key = component.toLowerCase();
     componentObjects.set(key, (componentObjects.get(key) ?? new Set()).add(object.toLowerCase()));
   };
+  const componentKinds = new Map<string, 'trigger' | 'flow'>();
   const labelIndex = new Map<string, Set<string>>();
   const use: Use = {
     object: n => void addObject(n),
@@ -634,7 +637,10 @@ export async function scanProjectUsage(
       try {
         if (type === 'ApexTrigger') {
           const object = triggerObject(read(component.content));
-          events.push(() => runsOn(component.fullName, object));
+          events.push(() => {
+            runsOn(component.fullName, object);
+            componentKinds.set(component.fullName.toLowerCase(), 'trigger');
+          });
         }
         if (type === 'Flow') {
           const xml = read(component.xml);
@@ -642,6 +648,7 @@ export async function scanProjectUsage(
           const keys = flowLabels(xml, logger, component.xml).map(normalizeFlowLabel).filter(Boolean);
           events.push(() => {
             runsOn(component.fullName, start);
+            componentKinds.set(component.fullName.toLowerCase(), 'flow');
             for (const key of keys)
               labelIndex.set(key, (labelIndex.get(key) ?? new Set()).add(component.fullName.toLowerCase()));
           });
@@ -710,6 +717,7 @@ export async function scanProjectUsage(
     }),
     validationRules: rules,
     flowLabels: labelIndex,
-    components: componentObjects
+    components: componentObjects,
+    componentKinds
   };
 }

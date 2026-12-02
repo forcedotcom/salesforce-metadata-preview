@@ -66,7 +66,7 @@ export function parseFailingRefs(message: string, statusCode: string | undefined
       if (names.length > 0) refs.push({ kind: 'class', names });
     }
   } else if (statusCode === FLOW_STATUS) {
-    const text = message.replace(/<[^>]*>/g, '');
+    const text = message.replace(/<[^<>]*>/g, '');
     for (const re of FLOW_LABEL_PATTERNS) {
       const label = text.match(re)?.[1]?.replace(/\.$/, '');
       if (label && normalizeFlowLabel(label)) {
@@ -88,6 +88,8 @@ export interface SharedFailureInput {
   components: ReadonlyMap<string, ReadonlySet<string>>;
   /** Scanner map: normalized flow label -> lowercased flow API names. */
   flowLabels: ReadonlyMap<string, ReadonlySet<string>>;
+  /** Scanner map: which components are triggers or flows. Without it the fallback below is off. */
+  componentKinds?: ReadonlyMap<string, 'trigger' | 'flow'>;
 }
 
 /** The scanned components a ref resolves to, with the objects each runs on. */
@@ -117,10 +119,44 @@ function resolve(
 }
 
 /**
+ * Fallback for when the error text is not English or not in a known format: the
+ * status code says a trigger (or a flow) failed, but no name could be read from the
+ * message. Treat every scanned trigger (or flow) that runs on the failed object as
+ * the cause. May skip more than needed. The failed object itself is never skipped.
+ */
+function sharedByStatus(
+  input: SharedFailureInput,
+  code: string | undefined
+): { components: FailingComponent[]; skipped: Map<string, SkippedObject> } | undefined {
+  const kind = code === TRIGGER_STATUS ? 'trigger' : code === FLOW_STATUS ? 'flow' : undefined;
+  if (!kind || !input.componentKinds) return undefined;
+  const failed = input.object.toLowerCase();
+  const components: FailingComponent[] = [];
+  const skipped = new Map<string, SkippedObject>();
+  for (const [name, objects] of input.components) {
+    const runsOn = new Set([...objects].map(o => o.toLowerCase()));
+    if (input.componentKinds.get(name) !== kind || !runsOn.has(failed)) continue;
+    let hit = false;
+    for (const object of input.pending) {
+      if (object.toLowerCase() === failed || !runsOn.has(object.toLowerCase())) continue;
+      hit = true;
+      if (!skipped.has(object))
+        skipped.set(object, {
+          object,
+          reason: `shared-failure with ${kind} ${name} (assumed: error text not recognized)`
+        });
+    }
+    if (hit) components.push({ kind, name });
+  }
+  return { components, skipped };
+}
+
+/**
  * Objects to skip because a non-transient failure names customer code that also
  * runs on them. Only objects in `pending` can be skipped; the failed object itself
- * and anything already written are left alone. Undefined when the component cannot
- * be parsed, is not in the scanned project, or runs on no other pending object.
+ * and anything already written are left alone. Undefined when the component is not in
+ * the scanned project or runs on no other pending object. When the message names no
+ * component at all, {@link sharedByStatus} decides from the status code and the scan.
  */
 export function findSharedFailure(
   input: SharedFailureInput
@@ -129,7 +165,14 @@ export function findSharedFailure(
     if (isTransientError(failure.code, failure.message)) continue;
     const components: FailingComponent[] = [];
     const skipped = new Map<string, SkippedObject>();
-    for (const ref of parseFailingRefs(failure.message, failure.code)) {
+    const refs = parseFailingRefs(failure.message, failure.code);
+    if (refs.length === 0) {
+      const byStatus = sharedByStatus(input, failure.code);
+      if (byStatus && byStatus.skipped.size > 0)
+        return { components: byStatus.components, skipped: [...byStatus.skipped.values()] };
+      continue;
+    }
+    for (const ref of refs) {
       for (const { component, runsOn } of resolve(ref, input)) {
         const others = new Set([...runsOn].map(o => o.toLowerCase()));
         let hit = false;

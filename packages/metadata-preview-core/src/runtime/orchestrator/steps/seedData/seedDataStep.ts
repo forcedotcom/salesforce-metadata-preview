@@ -4,9 +4,10 @@ import { BaseStepConfig, SeedDataConfig } from '../../contracts/setupStepConfig'
 import { StepName } from '../stepNameEnum';
 import { messageOf, scrubSecrets } from '../../../utils/utils';
 import { computeSeedFingerprint } from './seedFingerprint';
+import { acquireSeedLock } from './seedLock';
 import { createFaker, generateSeedRecords, regeneratePicklists } from './seedGenerator';
 import { planSeedOrder } from './seedPlanner';
-import { StoredSeedPlan, readSeedPlanFile, writeSeedPlanFile } from './seedPlanWriter';
+import { SeedPlanInput, StoredSeedPlan, readSeedPlanFile, writeSeedPlanFile } from './seedPlanWriter';
 import { buildWriteInputs, decideReseed, finalPlanRecords, isFullySeeded } from './seedReseed';
 import { buildSeedObjects } from './seedSchema';
 import { findSharedFailure } from './seedSharedFailure';
@@ -96,7 +97,25 @@ export class SeedDataStep extends BaseSetupStep {
     return true;
   }
 
+  /**
+   * Holds the project lock (see `seedLock.ts`) for the whole run, the late plan write retry included, and
+   * releases it on success, failure, abort and timeout. After a timeout this still waits for the run to
+   * stop, so the lock is not freed while writes may still happen.
+   */
   protected async doExecute(context: SetupContext, signal: AbortSignal): Promise<SetupStepResult> {
+    const held: { release?: () => Promise<void> } = {};
+    try {
+      return await this.seed(context, signal, held);
+    } finally {
+      await held.release?.();
+    }
+  }
+
+  private async seed(
+    context: SetupContext,
+    signal: AbortSignal,
+    held: { release?: () => Promise<void> }
+  ): Promise<SetupStepResult> {
     const validationError = this.requireConnection(context);
     if (validationError) return validationError;
 
@@ -125,11 +144,35 @@ export class SeedDataStep extends BaseSetupStep {
     let projectRoot: string | undefined;
     try {
       projectRoot = await context.projectFiles.getProjectRoot?.();
-    } catch {
+    } catch (error) {
       projectRoot = undefined;
+      log.warn(`Could not get the project root: ${scrubSecrets(messageOf(error))}`);
     }
     if (!projectRoot) log.warn('The host gave no project root; not writing seed plan files');
+    // Plan files need all of these. Without them nothing is written, and nothing is skipped for it.
+    const pf = context.projectFiles;
+    const canWritePlans = !!(projectRoot && pf.writeFile && pf.statPath && pf.realPath);
+    if (projectRoot && !canWritePlans)
+      log.warn('The host cannot write seed plan files (writeFile, statPath and realPath are needed)');
     if (abort.aborted) return this.stopped(log, 0, 0);
+
+    // One seeding run per project at a time (concurrency only; it does not recover ids lost in a crash).
+    // Taken before the plans are read, so no other run changes them between the read and the writes. A host
+    // that cannot lock (no exclusive write, no deleteFile) or a missing project root: no lock, seed as before.
+    if (canWritePlans) {
+      const lock = await acquireSeedLock(pf, projectRoot, log, SEED_TIMEOUT_MS);
+      if (lock.status === 'busy') {
+        log.info('Skipping data seeding - another preview is seeding this project');
+        return this.createBestEffortResult(
+          'skipped',
+          'Another preview is seeding this project',
+          { inserted: 0, succeeded: 0, failed: 0 },
+          caveatsOf(skips)
+        );
+      }
+      if (lock.status === 'held') held.release = lock.release;
+      if (abort.aborted) return this.stopped(log, 0, 0);
+    }
 
     // Stored plans, read once per object (read-only, same guards as the writer).
     const storedPlans = new Map<string, StoredSeedPlan | undefined>();
@@ -144,6 +187,7 @@ export class SeedDataStep extends BaseSetupStep {
     // Counts describe calls so a run where every describe failed is reported as failed, not skipped.
     let describes = 0;
     let describeFailures = 0;
+    let lastDescribeError: unknown;
     const counting = new Proxy(connection, {
       get: (target, key, receiver) =>
         key === 'describe'
@@ -153,6 +197,7 @@ export class SeedDataStep extends BaseSetupStep {
                 return await target.describe(name);
               } catch (error) {
                 describeFailures++;
+                lastDescribeError = error;
                 throw error;
               }
             }
@@ -160,18 +205,30 @@ export class SeedDataStep extends BaseSetupStep {
     });
     const skippedTypes: string[] = [];
     const objects = await buildSeedObjects(counting, usage, config.maxObjects, log, abort, skippedTypes, {
-      onDescribeUnavailable: name => skipped.push({ object: name, reason: 'describe-unavailable' })
+      onDescribeUnavailable: (name, why) =>
+        skipped.push({ object: name, reason: why ? `describe-unavailable: ${why}` : 'describe-unavailable' })
     });
     skips.push(...skippedTypes.map(name => `${name}: every record type was dropped`));
     for (const name of skippedTypes) log.info(`Not seeding ${name}: every record type was dropped`);
     if (abort.aborted) return this.stopped(log, 0, 0);
     if (objects.length === 0) {
       const allFailed = describes > 0 && describeFailures === describes;
-      return this.createBestEffortResult(
-        allFailed ? 'failed' : 'skipped',
-        allFailed ? 'Every describe failed' : 'No seedable objects',
-        { inserted: 0, succeeded: 0, failed: 0, ...countsOf([], skipped) }
-      );
+      if (allFailed) {
+        const reason = scrubSecrets(messageOf(lastDescribeError));
+        log.warn(`Describe failed for every object: ${reason}`);
+        return this.createBestEffortResult('failed', `Describe failed for every object: ${reason}`, {
+          inserted: 0,
+          succeeded: 0,
+          failed: 0,
+          ...countsOf([], skipped)
+        });
+      }
+      return this.createBestEffortResult('skipped', 'No seedable objects', {
+        inserted: 0,
+        succeeded: 0,
+        failed: 0,
+        ...countsOf([], skipped)
+      });
     }
 
     const plan = planSeedOrder(objects);
@@ -197,7 +254,20 @@ export class SeedDataStep extends BaseSetupStep {
     const decisions = decideReseed({ objects: seedable, plans, fingerprints, orgId: record.orgId });
     const decisionOf = new Map(decisions.map(d => [d.object, d]));
 
-    if (isFullySeeded(decisions) && plan.dropped.length === 0) {
+    // Case 1 (and resumed) objects whose kept rows still wait for a deferred lookup (the last run did not set it, or it
+    // failed): the writer sets it on them in its second pass. Writes only; no records are read.
+    const relink = new Set(
+      decisions
+        .filter(
+          d =>
+            d.case === '1' &&
+            (plans.get(d.object)?.deferredReferences?.length ?? 0) > 0 &&
+            plan.deferred.some(x => x.object === d.object)
+        )
+        .map(d => d.object)
+    );
+
+    if (isFullySeeded(decisions) && plan.dropped.length === 0 && relink.size === 0) {
       log.info('Skipping data seeding - every object is already seeded in this org');
       return this.createBestEffortResult(
         'skipped',
@@ -208,7 +278,7 @@ export class SeedDataStep extends BaseSetupStep {
     }
     log.info(
       `Seeding ${plan.order.length} object(s), up to ${RECORDS_PER_OBJECT} record(s) each: ${plan.order
-        .map(n => `${n} (case ${decisionOf.get(n)?.case})`)
+        .map(n => `${n} (case ${decisionOf.get(n)?.case}${decisionOf.get(n)?.resume ? ', resume' : ''})`)
         .join(', ')}`
     );
 
@@ -222,6 +292,10 @@ export class SeedDataStep extends BaseSetupStep {
     let shortfall = 0;
     const seenKeysByObject = new Map<string, Set<string>>();
     const skipMap = new Map<string, string>();
+    // Final plan writes that failed, kept whole so they can be tried once more after the writer returns.
+    const unwritten = new Map<string, SeedPlanInput>();
+    // The last final plan input per object, so the links still pending can be written into it after the second pass.
+    const lastInput = new Map<string, SeedPlanInput>();
     const results = await context.uiService.withProgress('Adding sample data...', async () => {
       const generated = generateSeedRecords(
         seedable.filter(o => counts.has(o.name)),
@@ -236,6 +310,46 @@ export class SeedDataStep extends BaseSetupStep {
         }
       );
       const inputs = buildWriteInputs(decisions, byName, generated);
+      // Plan first, then insert. An object whose rows are all new to this org's plan (cases 2, 3, 4b) gets a
+      // pending plan now: this org, `inProgress`, no fingerprint, no records. If that cannot be written, the
+      // object is skipped, so rows are never inserted that a later run could not know about. Cases 1 and 4
+      // already have a plan in place, and a plan left inProgress by an earlier run stays as it is: they are
+      // not pre-written. The final write adds the fingerprint and drops `inProgress` once every row went in;
+      // after a failed row the plan keeps the records and `inProgress`, so the next run tops up only the
+      // missing rows. If the run dies between inserting an object's rows and that write, the rows' ids are
+      // lost: the next run sees the pending plan with no records and may add duplicates. The project lock
+      // does not change that: it only stops two previews from seeding the same project at once.
+      if (canWritePlans) {
+        for (const name of plan.order) {
+          if (abort.aborted) break;
+          const d = decisionOf.get(name);
+          const c = d?.case;
+          // A resumed plan whose rows are all there already (nothing to top up) only needs its final write.
+          if (d?.resume && d.generateCount === 0) {
+            const input: SeedPlanInput = {
+              orgId: record.orgId,
+              object: name,
+              fingerprint: fingerprints.get(name)!,
+              records: d.stored,
+              deferredReferences: plans.get(name)?.deferredReferences ?? []
+            };
+            lastInput.set(name, input);
+            if (!(await writeSeedPlanFile(pf, projectRoot!, input, log))) unwritten.set(name, input);
+            continue;
+          }
+          if (!(c === '2' || c === '3' || c === '4b') || (inputs.rows.get(name) ?? []).length === 0) continue;
+          const ok = await writeSeedPlanFile(
+            pf,
+            projectRoot!,
+            { orgId: record.orgId, object: name, inProgress: true, records: [], deferredReferences: [] },
+            log
+          );
+          if (ok) continue;
+          log.warn(`Not seeding ${name}: its seed plan file cannot be written`);
+          skipMap.set(name, 'plan-not-writable');
+          skipped.push({ object: name, reason: 'plan-not-writable' });
+        }
+      }
       return writeSeedRecords(
         connection,
         plan,
@@ -245,6 +359,7 @@ export class SeedDataStep extends BaseSetupStep {
           userId: record.userId,
           signal: abort,
           knownIds: inputs.knownIds,
+          relink,
           updateIds: inputs.updateIds,
           skip: skipMap,
           regenerate: (object, row, fields) =>
@@ -255,7 +370,8 @@ export class SeedDataStep extends BaseSetupStep {
               failures: failedResult.failures,
               pending,
               components: usage.components,
-              flowLabels: usage.flowLabels
+              flowLabels: usage.flowLabels,
+              componentKinds: usage.componentKinds
             });
             if (!shared) return;
             for (const s of shared.skipped) {
@@ -271,24 +387,75 @@ export class SeedDataStep extends BaseSetupStep {
             const seeded = byName.get(written.object);
             const decision = decisionOf.get(written.object);
             const records = decision && finalPlanRecords(decision, written);
-            if (projectRoot && seeded && records)
-              await writeSeedPlanFile(
-                context.projectFiles,
-                projectRoot,
-                {
-                  orgId: record.orgId,
-                  object: written.object,
-                  fingerprint: fingerprints.get(written.object)!,
-                  records,
-                  deferredReferences: plan.deferred.filter(d => d.object === written.object)
-                },
-                log
-              );
+            if (!canWritePlans || !seeded || !records) return;
+            // The new fingerprint goes in last, and only when every row went through; the same write drops
+            // `inProgress`. After a failed row the plan keeps the records, and: a case 4 plan keeps the old
+            // fingerprint (the next run retries it, and old-schema rows are never reused as case 2 for the new
+            // schema); any other plan (cases 2, 3, 4b and a resumed one) stays `inProgress` with no fingerprint,
+            // so the next run tops up to RECORDS_PER_OBJECT rows. A case 1 plan never gets here: it inserts nothing.
+            const keepsOld = decision.case === '4';
+            const failedRow = written.failed > 0;
+            const input: SeedPlanInput = {
+              orgId: record.orgId,
+              object: written.object,
+              fingerprint: !failedRow
+                ? fingerprints.get(written.object)!
+                : keepsOld
+                  ? plans.get(written.object)!.fingerprint
+                  : undefined,
+              ...(failedRow && !keepsOld && { inProgress: true }),
+              records,
+              deferredReferences: plan.deferred.filter(d => d.object === written.object)
+            };
+            lastInput.set(written.object, input);
+            if (!(await writeSeedPlanFile(pf, projectRoot!, input, log))) unwritten.set(written.object, input);
           }
         },
         log
       );
     });
+
+    // The plan lists every deferred lookup as pending when the rows are written. Now that the second pass
+    // has run, keep only the ones that did not fully link, so the next run sets them on the kept rows too.
+    if (canWritePlans) {
+      for (const r of results) {
+        if (!r.pendingLinks) continue;
+        const stored = plans.get(r.object);
+        const base =
+          lastInput.get(r.object) ??
+          (relink.has(r.object) && stored
+            ? {
+                orgId: record.orgId,
+                object: r.object,
+                fingerprint: stored.fingerprint,
+                ...(stored.inProgress && { inProgress: true }),
+                records: stored.records,
+                deferredReferences: stored.deferredReferences
+              }
+            : undefined);
+        const key = (d: { field: string; target: string }): string => `${d.field}>${d.target}`;
+        const before = new Set((base?.deferredReferences ?? []).map(key));
+        if (!base || (before.size === r.pendingLinks.length && r.pendingLinks.every(d => before.has(key(d))))) continue;
+        const next: SeedPlanInput = { ...base, deferredReferences: r.pendingLinks };
+        lastInput.set(r.object, next);
+        if (unwritten.has(r.object)) unwritten.set(r.object, next);
+        else if (!(await writeSeedPlanFile(pf, projectRoot!, next, log)))
+          log.warn(
+            `Could not update the pending links in the seed plan for ${r.object}; they will be set again next run`
+          );
+      }
+    }
+
+    // One more try for each final plan write that failed, also after an abort or a timeout: the rows are
+    // in the org, so the plan is what keeps the next run from adding them again.
+    const planWriteFailed: string[] = [];
+    for (const [name, input] of unwritten) {
+      if (!(await writeSeedPlanFile(pf, projectRoot!, input, log))) planWriteFailed.push(name);
+    }
+    if (planWriteFailed.length > 0)
+      log.warn(
+        `Could not write the seed plan for ${planWriteFailed.join(', ')}; rows exist in the org, so the next run may add duplicates`
+      );
 
     const inserted = results.reduce((n, r) => n + r.inserted, 0);
     const updated = results.reduce((n, r) => n + r.updated, 0);
@@ -303,15 +470,23 @@ export class SeedDataStep extends BaseSetupStep {
       log.info(`Deferred lookups: ${linked} row update(s) succeeded, ${linkFailed} failed`);
     if (abort.aborted) return this.stopped(log, inserted + updated, failed);
     const linkNote = linked > 0 || linkFailed > 0 ? `, ${linked} link update(s) applied, ${linkFailed} failed` : '';
+    const status = statusOf(inserted + updated, failed);
+    const noPlanNote =
+      !canWritePlans && inserted + updated > 0
+        ? '; plan files were not written, so the rows may be duplicated next run'
+        : '';
     return this.createBestEffortResult(
-      statusOf(inserted + updated, failed),
-      `Seeded ${inserted + updated} record(s), ${failed} failed${linkNote}`,
+      // An object left out for an error (describe unavailable, shared failure, plan not writable) or a
+      // final plan write that failed is not a clean success.
+      status === 'succeeded' && (skipped.length > 0 || planWriteFailed.length > 0) ? 'partial' : status,
+      `Seeded ${inserted + updated} record(s), ${failed} failed${linkNote}${noPlanNote}`,
       {
         inserted,
         updated,
         succeeded: inserted + updated,
         failed,
         ...objectCounts,
+        ...(planWriteFailed.length > 0 && { planWriteFailed }),
         ...(linkNote && { linked, linkFailed })
       },
       caveatsOf(skips)

@@ -2,7 +2,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import * as vscode from 'vscode';
-import { SEED_PLAN_DIR } from '@salesforce/metadata-preview-core';
+import { SEED_LOCK_FILE, SEED_PLAN_DIR } from '@salesforce/metadata-preview-core';
 import { VSCodeProjectFiles } from '../../src/adapters/vscodeProjectFiles';
 
 /** Directory symlink (junction on Windows, which needs no privilege). False when the OS refuses (EPERM): the test then skips. */
@@ -233,6 +233,19 @@ describe('VSCodeProjectFiles.deleteFile on a real temp dir', () => {
     fs.writeFileSync(path.join(dir, 'account.json'), '{}');
     await files().deleteFile(path.join(dir, 'account.json'));
     expect(fs.existsSync(path.join(dir, 'account.json'))).toBe(false);
+  });
+
+  it("creates the seed lock exclusively and deletes only that file (core's SEED_LOCK_FILE name)", async () => {
+    const lock = path.join(root, SEED_PLAN_DIR, SEED_LOCK_FILE);
+    fs.writeFileSync(plan(), '{}');
+    await files().writeFile(lock, '{"startedAt":1}', { exclusive: true });
+    await expect(files().writeFile(lock, '{"startedAt":2}', { exclusive: true })).rejects.toMatchObject({
+      code: 'EEXIST'
+    });
+    expect(fs.readFileSync(lock, 'utf8')).toBe('{"startedAt":1}');
+    await files().deleteFile(lock);
+    expect(fs.readdirSync(path.join(root, SEED_PLAN_DIR))).toEqual(['account.json']);
+    await expect(files().deleteFile(lock)).resolves.toBeUndefined();
   });
 
   it('is not an error when the file or the .seed-plan folder is missing', async () => {

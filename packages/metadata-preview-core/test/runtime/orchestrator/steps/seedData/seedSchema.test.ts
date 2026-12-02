@@ -2,6 +2,7 @@ import { Connection } from '@salesforce/core';
 import {
   DescribeSObjectLike,
   DESCRIBE_BUDGET_FACTOR,
+  DESCRIBE_RETRY_DELAY_MS,
   buildSeedObjects,
   lookupTarget,
   toSeedObject
@@ -570,7 +571,7 @@ describe('buildSeedObjects', () => {
   });
 });
 
-const sleep = jest.fn(async (_ms: number): Promise<void> => undefined);
+const sleep = jest.fn(async (_ms: number, _signal?: AbortSignal): Promise<void> => undefined);
 
 describe('buildSeedObjects describe retry', () => {
   const conn = (fn: (name: string, n: number) => unknown) => {
@@ -590,37 +591,112 @@ describe('buildSeedObjects describe retry', () => {
     definedObjects: names,
     fieldsInUse: new Map<string, Set<string>>()
   });
+  const err = (message: string, errorCode?: string) => Object.assign(new Error(message), { errorCode });
+  const transient = () => err('socket hang up', 'ECONNRESET');
+  const build = (
+    connection: Connection,
+    names: string[],
+    unavailable: Array<[string, string | undefined]> = [],
+    extra: Partial<Parameters<typeof buildSeedObjects>[6]> = {},
+    signal?: AbortSignal
+  ) =>
+    buildSeedObjects(connection, use(names), 200, createStubLogger(), signal, undefined, {
+      sleep,
+      retryDelayMs: 7,
+      onDescribeUnavailable: (n, why) => unavailable.push([n, why]),
+      ...extra
+    });
   beforeEach(() => sleep.mockClear());
 
-  it('retries once after a wait and keeps the object when the retry works', async () => {
-    const { connection, describe } = conn((name, n) => (n === 1 ? new Error('blip') : ok(name)));
-    const out = await buildSeedObjects(connection, use(['a__c']), 200, createStubLogger(), undefined, undefined, {
-      sleep,
-      retryDelayMs: 7
-    });
+  it('retries a transient failure once after a wait and keeps the object when the retry works', async () => {
+    const { connection, describe } = conn((name, n) => (n === 1 ? transient() : ok(name)));
+    const out = await build(connection, ['a__c']);
     expect(describe).toHaveBeenCalledTimes(2);
-    expect(sleep).toHaveBeenCalledWith(7);
+    expect(sleep).toHaveBeenCalledWith(7, undefined);
     expect(out.map(o => o.name)).toEqual(['a__c']);
   });
 
-  it('retries only once, then skips the object and reports it', async () => {
-    const { connection, describe } = conn((name, _n) => (name === 'b__c' ? ok(name) : new Error('down')));
-    const skipped: string[] = [];
-    const out = await buildSeedObjects(
-      connection,
-      use(['a__c', 'b__c']),
-      200,
-      createStubLogger(),
-      undefined,
-      undefined,
-      {
-        sleep,
-        onDescribeUnavailable: n => skipped.push(n)
-      }
-    );
+  it('waits once per wave, not once per object', async () => {
+    const { connection } = conn((name, n) => (n === 1 ? transient() : ok(name)));
+    await build(connection, ['a__c', 'b__c', 'c__c']);
+    expect(sleep).toHaveBeenCalledTimes(1);
+  });
+
+  it('retries only once, then skips the object and reports it with the error', async () => {
+    const { connection, describe } = conn(name => (name === 'b__c' ? ok(name) : transient()));
+    const unavailable: Array<[string, string | undefined]> = [];
+    const out = await build(connection, ['a__c', 'b__c'], unavailable);
     expect(describe.mock.calls.filter(c => c[0] === 'a__c')).toHaveLength(2);
     expect(out.map(o => o.name)).toEqual(['b__c']);
-    expect(skipped).toEqual(['a__c']);
+    expect(unavailable).toEqual([['a__c', 'socket hang up']]);
+  });
+
+  it.each([
+    ['not found', () => err('The requested resource does not exist', 'NOT_FOUND')],
+    ['invalid type', () => err("sObject type 'x__c' is not supported.", 'INVALID_TYPE')]
+  ])('does not retry a %s error: skips and reports it at once', async (_label, makeError) => {
+    const { connection, describe } = conn(name => (name === 'b__c' ? ok(name) : makeError()));
+    const unavailable: Array<[string, string | undefined]> = [];
+    const out = await build(connection, ['a__c', 'b__c'], unavailable);
+    expect(describe.mock.calls.filter(c => c[0] === 'a__c')).toHaveLength(1);
+    expect(sleep).not.toHaveBeenCalled();
+    expect(out.map(o => o.name)).toEqual(['b__c']);
+    expect(unavailable[0][0]).toBe('a__c');
+    expect(unavailable[0][1]).toEqual(expect.any(String));
+  });
+
+  it('breaker: when a whole wave fails twice, later waves are not described and are reported', async () => {
+    const names = Array.from({ length: 8 }, (_, i) => `o${i}__c`);
+    const { connection, describe } = conn(() => transient());
+    const unavailable: Array<[string, string | undefined]> = [];
+    const out = await build(connection, names, unavailable);
+    expect(out).toEqual([]);
+    // First wave of 5, twice. The other 3 are never described.
+    expect(describe).toHaveBeenCalledTimes(10);
+    expect(unavailable.map(([n]) => n).sort()).toEqual([...names].sort());
+    const never = unavailable.filter(([n]) => !describe.mock.calls.some(c => c[0] === n));
+    expect(never).toHaveLength(3);
+    expect(never[0][1]).toContain('failed twice');
+  });
+
+  it('breaker: a session error stops describing at once, with no retry', async () => {
+    const names = Array.from({ length: 8 }, (_, i) => `o${i}__c`);
+    const { connection, describe } = conn(() => err('Session expired or invalid', 'INVALID_SESSION_ID'));
+    const unavailable: Array<[string, string | undefined]> = [];
+    await build(connection, names, unavailable);
+    expect(describe).toHaveBeenCalledTimes(5);
+    expect(sleep).not.toHaveBeenCalled();
+    expect(unavailable).toHaveLength(8);
+    expect(unavailable.at(-1)?.[1]).toContain('session error');
+  });
+
+  it('does not trip the breaker when only some of a wave failed twice', async () => {
+    const names = Array.from({ length: 7 }, (_, i) => `o${i}__c`);
+    const { connection } = conn(name => (name === 'o0__c' ? transient() : ok(name)));
+    const unavailable: Array<[string, string | undefined]> = [];
+    const out = await build(connection, names, unavailable);
+    expect(out).toHaveLength(6);
+    expect(unavailable.map(([n]) => n)).toEqual(['o0__c']);
+  });
+
+  it('an abort during the wait ends it at once: no retry, no further waves', async () => {
+    const ctrl = new AbortController();
+    const { connection, describe } = conn(() => {
+      setTimeout(() => ctrl.abort(), 10);
+      return transient();
+    });
+    const started = Date.now();
+    // Real sleep (default 5 s): the signal must wake it.
+    await buildSeedObjects(connection, use(['a__c', 'b__c']), 200, createStubLogger(), ctrl.signal);
+    expect(Date.now() - started).toBeLessThan(2000);
+    expect(describe).toHaveBeenCalledTimes(2);
+  });
+
+  it('waits DESCRIBE_RETRY_DELAY_MS (5 s) by default', async () => {
+    expect(DESCRIBE_RETRY_DELAY_MS).toBe(5000);
+    const { connection } = conn((name, n) => (n === 1 ? transient() : ok(name)));
+    await buildSeedObjects(connection, use(['a__c']), 200, createStubLogger(), undefined, undefined, { sleep });
+    expect(sleep).toHaveBeenCalledWith(5000, undefined);
   });
 });
 
@@ -1044,7 +1120,12 @@ describe('buildSeedObjects record type picklists', () => {
       picklistValues: vs.map(value => ({ value }))
     }))
   });
-  const run = async (layouts: jest.Mock, describes: DescribeSObjectLike[] = [caseDescribe()], signal?: AbortSignal) => {
+  const run = async (
+    layouts: jest.Mock,
+    describes: DescribeSObjectLike[] = [caseDescribe()],
+    signal?: AbortSignal,
+    options?: Parameters<typeof buildSeedObjects>[6]
+  ) => {
     const logger = createStubLogger();
     const warn = jest.spyOn(logger, 'warn');
     const skipped: string[] = [];
@@ -1057,7 +1138,8 @@ describe('buildSeedObjects record type picklists', () => {
       200,
       logger,
       signal,
-      skipped
+      skipped,
+      options
     );
     return { objects, warn, skipped };
   };
@@ -1119,6 +1201,32 @@ describe('buildSeedObjects record type picklists', () => {
     expect(objects[0].recordTypeIds).toEqual([RT1, RT2]);
     expect(objects[0].recordTypePicklists).toBeUndefined();
     expect(warn).toHaveBeenCalledWith(expect.stringContaining('layout boom'));
+  });
+
+  it('retries a transient layouts() failure once and uses the result', async () => {
+    sleep.mockClear();
+    let n = 0;
+    const layouts = jest.fn(async () => {
+      if (++n === 1) throw Object.assign(new Error('socket hang up'), { errorCode: 'ECONNRESET' });
+      return { recordTypeMappings: [mapping(RT1, { Origin: ['Phone'] })] };
+    });
+    const { objects } = await run(layouts, [caseDescribe()], undefined, { sleep, retryDelayMs: 7 });
+    expect(layouts).toHaveBeenCalledTimes(2);
+    expect(sleep).toHaveBeenCalledWith(7, undefined);
+    expect(objects[0].recordTypePicklists).toEqual({ [RT1]: { Origin: ['Phone'] } });
+  });
+
+  it('stops reading layouts after a session error and keeps all values', async () => {
+    sleep.mockClear();
+    const layouts = jest.fn(async () => {
+      throw Object.assign(new Error('Session expired or invalid'), { errorCode: 'INVALID_SESSION_ID' });
+    });
+    const many = Array.from({ length: 6 }, (_, i) => ({ ...caseDescribe(), name: `Case${i}` }));
+    const { objects, warn } = await run(layouts, many, undefined, { sleep });
+    expect(layouts).toHaveBeenCalledTimes(5);
+    expect(sleep).not.toHaveBeenCalled();
+    expect(objects).toHaveLength(6);
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('Stopped reading record type picklists'));
   });
 
   it('makes no layouts() call without custom record types', async () => {

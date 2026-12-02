@@ -25,7 +25,7 @@ const writeSeedPlanFile = (
   object: string,
   recs: Array<{ id: string; values: Record<string, unknown> }>,
   log: ReturnType<typeof createStubLogger>,
-  extra: Partial<Pick<SeedPlanInput, 'fingerprint' | 'deferredReferences'>> = {}
+  extra: Partial<Pick<SeedPlanInput, 'fingerprint' | 'deferredReferences' | 'inProgress'>> = {}
 ) => writePlan(pf, root, { orgId, object, fingerprint: 'fp1', records: recs, ...extra }, log);
 
 describe('writeSeedPlanFile', () => {
@@ -322,6 +322,42 @@ describe('writeSeedPlanFile', () => {
   it('writes no plan for zero records', async () => {
     expect(await writeSeedPlanFile(projectFiles, root, '00Dxx', 'Account', [], logger)).toBe(false);
     expect(fs.existsSync(path.join(root, '.seed-plan'))).toBe(false);
+  });
+
+  const inProgress = { fingerprint: undefined, inProgress: true };
+
+  it('writes the pending marker: inProgress, no records and no fingerprint', async () => {
+    expect(await writeSeedPlanFile(projectFiles, root, '00Dxx', 'Account', [], logger, inProgress)).toBe(true);
+    const body = read('account.json');
+    expect(body).toMatchObject({ orgId: '00Dxx', records: [], inProgress: true });
+    expect(body).not.toHaveProperty('fingerprint');
+  });
+
+  it('writes no marker for zero records unless the plan is inProgress', async () => {
+    expect(await writeSeedPlanFile(projectFiles, root, '00Dxx', 'Account', [], logger, { fingerprint: 'fp1' })).toBe(
+      false
+    );
+  });
+
+  it('drops the old fingerprint when the pending marker replaces a finished plan', async () => {
+    await write('Account');
+    expect(read('account.json').fingerprint).toBe('fp1');
+    expect(read('account.json')).not.toHaveProperty('inProgress');
+    await writeSeedPlanFile(projectFiles, root, '00Dyy', 'Account', [], logger, inProgress);
+    const body = read('account.json');
+    expect(body).toMatchObject({ orgId: '00Dyy', records: [], inProgress: true });
+    expect(body).not.toHaveProperty('fingerprint');
+  });
+
+  it('keeps inProgress with the records that went in, then the final write adds the fingerprint and drops it', async () => {
+    await writeSeedPlanFile(projectFiles, root, '00Dxx', 'Account', records.slice(0, 1), logger, inProgress);
+    expect(read('account.json')).toMatchObject({ inProgress: true, records: [{ id: records[0].id }] });
+    expect(read('account.json')).not.toHaveProperty('fingerprint');
+    await writeSeedPlanFile(projectFiles, root, '00Dxx', 'Account', records, logger);
+    const body = read('account.json');
+    expect(body.fingerprint).toBe('fp1');
+    expect(body).not.toHaveProperty('inProgress');
+    expect(body.records).toHaveLength(2);
   });
 });
 
@@ -682,8 +718,49 @@ describe('readSeedPlanFile', () => {
       records: [
         { id: ID_A, values: { Industry: 'Tech', Name: 'Acme' } },
         { id: ID_B, values: { Name: 'Globex' } }
-      ]
+      ],
+      deferredReferences: []
     });
+  });
+
+  it('reads inProgress as true only for a boolean true', async () => {
+    fs.mkdirSync(dir());
+    for (const [file, value] of [
+      ['account', true],
+      ['lead', false],
+      ['case', 'true'],
+      ['task', 1]
+    ] as const)
+      fs.writeFileSync(
+        path.join(dir(), `${file}.json`),
+        JSON.stringify({ [SEED_PLAN_TAG]: true, records: [], inProgress: value })
+      );
+    fs.writeFileSync(path.join(dir(), 'event.json'), JSON.stringify({ [SEED_PLAN_TAG]: true, records: [] }));
+    const flag = async (name: string) => (await readSeedPlanFile(projectFiles, root, name, logger))?.inProgress;
+    expect(await flag('Account')).toBe(true);
+    for (const name of ['Lead', 'Case', 'Task', 'Event']) expect(await flag(name)).toBeFalsy();
+  });
+
+  it('reads the deferred references, drops malformed ones, and gives none for a file without the field', async () => {
+    fs.mkdirSync(dir());
+    fs.writeFileSync(
+      path.join(dir(), 'account.json'),
+      JSON.stringify({
+        [SEED_PLAN_TAG]: true,
+        records: [],
+        deferredReferences: [{ field: 'Parent__c', target: 'Account' }, { field: 'Bad' }, 'x', { target: 'T' }]
+      })
+    );
+    expect((await readSeedPlanFile(projectFiles, root, 'Account', logger))?.deferredReferences).toEqual([
+      { field: 'Parent__c', target: 'Account' }
+    ]);
+    fs.writeFileSync(path.join(dir(), 'lead.json'), JSON.stringify({ [SEED_PLAN_TAG]: true, records: [] }));
+    expect((await readSeedPlanFile(projectFiles, root, 'Lead', logger))?.deferredReferences).toEqual([]);
+    fs.writeFileSync(
+      path.join(dir(), 'case.json'),
+      JSON.stringify({ [SEED_PLAN_TAG]: true, records: [], deferredReferences: 'nope' })
+    );
+    expect((await readSeedPlanFile(projectFiles, root, 'Case', logger))?.deferredReferences).toEqual([]);
   });
 
   it('returns undefined when there is no folder or file, and creates nothing', async () => {
@@ -734,7 +811,8 @@ describe('readSeedPlanFile', () => {
       object: 'Account',
       orgId: undefined,
       fingerprint: undefined,
-      records: [{ id: ID_A, values: { A: 1 } }]
+      records: [{ id: ID_A, values: { A: 1 } }],
+      deferredReferences: []
     });
     fs.writeFileSync(path.join(dir(), 'lead.json'), JSON.stringify({ [SEED_PLAN_TAG]: true }));
     expect((await readSeedPlanFile(projectFiles, root, 'Lead', logger))?.records).toEqual([]);
