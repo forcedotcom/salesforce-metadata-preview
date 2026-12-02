@@ -1,8 +1,10 @@
-import { isSeedPlanPath } from '../src/seedPlanPath';
-
-jest.mock('@salesforce/metadata-preview-core', () => ({ SEED_PLAN_DIR: '.seed-plan' }));
+import { SEED_PLAN_DIR, isSeedPlanPath } from '../src/seedPlanPath';
 
 describe('isSeedPlanPath', () => {
+  it('uses the .seed-plan folder name', () => {
+    expect(SEED_PLAN_DIR).toBe('.seed-plan');
+  });
+
   const root = '/ws/proj';
   it.each([
     ['/ws/proj/.seed-plan/Account.json', true],

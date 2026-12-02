@@ -1,6 +1,6 @@
 import { Connection } from '@salesforce/core';
 import { ILogger } from '../../../../sdk/logger';
-import { messageOf } from '../../../utils/utils';
+import { messageOf, scrubSecrets } from '../../../utils/utils';
 import { SeedPlan } from './seedPlanner';
 import { SeedObject, SeedRecord, SeedReference } from './seedTypes';
 
@@ -47,7 +47,10 @@ export interface WriteOptions {
   userId?: string;
   /** Share of records that get an optional lookup set, 0..1. Default {@link OPTIONAL_LOOKUP_FILL_RATIO}. */
   optionalLookupFillRatio?: number;
-  /** Called right after each object's inserts finish (only when at least one row went in). */
+  /**
+   * Called right after each object's inserts finish (only when at least one row went in),
+   * also when the run was stopped part way, so rows already inserted reach the plan file.
+   */
   onObjectWritten?: (result: SeedWriteResult) => void | Promise<void>;
   /** Checked before each object and each chunk; on abort the writer stops and returns the partial results. */
   signal?: AbortSignal;
@@ -213,6 +216,8 @@ async function create(connection: Connection, name: string, rows: SeedRecord[]):
  *
  * `options.signal` stops the run between objects, chunks and retries; the partial
  * results so far are returned (an in-flight insert call is not interrupted).
+ * `onObjectWritten` still fires for the object that was being written when the run stopped.
+ * A create call that throws counts all its rows as failed, though they may exist in the org.
  */
 export async function writeSeedRecords(
   connection: Connection,
@@ -351,7 +356,7 @@ export async function writeSeedRecords(
 
     ids.set(name, result.ids);
     results.push(result);
-    if (result.inserted > 0 && !options.signal?.aborted) {
+    if (result.inserted > 0) {
       try {
         await options.onObjectWritten?.(result);
       } catch (error) {
@@ -359,7 +364,7 @@ export async function writeSeedRecords(
       }
     }
     logger.info(`Seeded ${name}: ${result.inserted} inserted, ${result.failed} failed`);
-    if (result.firstError) logger.warn(`Seed ${name} first error: ${result.firstError}`);
+    if (result.firstError) logger.warn(`Seed ${name} first error: ${scrubSecrets(result.firstError)}`);
   }
 
   if (limitHit) logger.warn(`Seeding stopped: ${limitHit}`);
@@ -396,14 +401,17 @@ async function linkDeferred(
         [ref.field]: self ? targets[i + 1] : targets[i % targets.length]
       }));
       let firstError: string | undefined;
+      let linkedHere = 0;
       for (let start = 0; start < rows.length; start += CHUNK_SIZE) {
         if (options.signal?.aborted) return;
         const chunk = rows.slice(start, start + CHUNK_SIZE);
         try {
           const saved = await update(connection, ref.object, chunk);
           for (const r of saved) {
-            if (r.success) result.linked = (result.linked ?? 0) + 1;
-            else {
+            if (r.success) {
+              result.linked = (result.linked ?? 0) + 1;
+              linkedHere++;
+            } else {
               result.linkFailed = (result.linkFailed ?? 0) + 1;
               firstError ??= errorText(r);
             }
@@ -413,8 +421,8 @@ async function linkDeferred(
           firstError ??= messageOf(error);
         }
       }
-      logger.info(`Linked ${ref.object}.${ref.field} to ${ref.target}`);
-      if (firstError) logger.warn(`Seed link ${ref.object}.${ref.field} first error: ${firstError}`);
+      if (linkedHere > 0) logger.info(`Linked ${linkedHere} ${ref.object}.${ref.field} row(s) to ${ref.target}`);
+      if (firstError) logger.warn(`Seed link ${ref.object}.${ref.field} first error: ${scrubSecrets(firstError)}`);
     }
   }
 }

@@ -11,6 +11,7 @@ const isPathInside = (root: string, file: string): boolean => {
 export const createNodeProjectFiles = (overrides: Partial<IProjectFiles> = {}): IProjectFiles => ({
   getSourcePaths: async () => ({ fsPaths: [] }),
   listPermissionSets: async () => [],
+  seedPlanDir: '.seed-plan',
   readFile: p => fs.promises.readFile(p, 'utf8'),
   writeFile: async (p, c) => {
     fs.mkdirSync(path.dirname(p), { recursive: true });

@@ -3,8 +3,6 @@ import { messageOf } from '../../../utils/utils';
 import { IProjectFiles, ProjectFileStat } from '../../../../sdk/projectFiles';
 import { InsertedRecord } from './seedWriter';
 
-/** Folder in the user's project root that holds the seed plan files. */
-export const SEED_PLAN_DIR = '.seed-plan';
 /** Content of the folder's own `.gitignore`: ignore everything, itself included, so plans are never committed. */
 const GITIGNORE_CONTENT = '*\n';
 /** Top-level marker that says a file was written by the previewer and may be rewritten. */
@@ -14,6 +12,10 @@ const OBJECT_NAME_RE =
   /^(?:[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)*__)?[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)*(?:__[a-z]+)?$/;
 /** Existing files bigger than this are never read back; treated as not ours. */
 const MAX_EXISTING_BYTES = 10 * 1024 * 1024;
+
+/** A single plain folder name: not empty, `.` or `..`, no separators, NUL or `:` (drive or stream), no edge whitespace. */
+const isValidPlanDirName = (name: string): boolean =>
+  name !== '' && name !== '.' && name !== '..' && !/[\\/\0:]/.test(name) && name.trim() === name;
 
 export const isValidObjectApiName = (name: string): boolean => OBJECT_NAME_RE.test(name);
 
@@ -40,16 +42,32 @@ const foldCase = (p: string): string =>
   process.platform === 'win32' || process.platform === 'darwin' ? p.toLowerCase() : p;
 
 /**
- * Make sure `<dir>/.gitignore` (`*`) exists so seed files are never committed. Runs on
- * every write, so a folder that already exists without one gets it too. Created
- * exclusively: an existing file is never overwritten, and losing a race (EEXIST) is fine.
- * Returns false when it cannot be written.
+ * Make sure `<dir>/.gitignore` has exactly `*` so seed files are never committed. Runs on
+ * every write, so a folder that already exists without one gets it too. Absent: created
+ * exclusively (losing a race, EEXIST, is fine). A regular file with other content (empty
+ * after an interrupted create, `!*`, user edits) is rewritten: leaving it would let a stray
+ * `!*` publish the plan files. A symlink or non-regular entry is never written through.
+ * Returns false when it cannot be made right.
  */
-async function ensureGitignore(projectFiles: IProjectFiles, dir: string): Promise<boolean> {
-  const { writeFile, statPath } = projectFiles;
+async function ensureGitignore(
+  projectFiles: IProjectFiles,
+  dir: string,
+  planDirName: string,
+  logger: ILogger
+): Promise<boolean> {
+  const { writeFile, statPath, readFile } = projectFiles;
   if (!writeFile || !statPath) return false;
   const file = joinPath(dir, '.gitignore');
-  if (await statPath(file)) return true;
+  const existing = await statPath(file);
+  if (existing) {
+    if (existing.isSymbolicLink || !existing.isFile) {
+      logger.warn(`Not writing seed plan files: ${planDirName}/.gitignore is not a regular file`);
+      return false;
+    }
+    const current = await readFile?.(file).catch(() => undefined);
+    if (current !== GITIGNORE_CONTENT) await writeFile(file, GITIGNORE_CONTENT);
+    return true;
+  }
   try {
     await writeFile(file, GITIGNORE_CONTENT, { exclusive: true });
   } catch (error) {
@@ -84,9 +102,10 @@ async function isOurFile(projectFiles: IProjectFiles, file: string, size: number
  *   real path of `.seed-plan` must stay under the real project root;
  * - an existing target is replaced only if it parses as JSON and has the tag;
  *   anything else is left alone with a warning;
- * - `.seed-plan/.gitignore` (content `*`) is written on every write when it is missing
- *   (exclusive create, so an existing file is never overwritten and a lost race is
- *   fine); if ours cannot be written the plan is not written;
+ * - `.seed-plan/.gitignore` always ends up with the content `*`: created exclusively when
+ *   missing (a lost race is fine), rewritten when it is a regular file with other content,
+ *   never written through when it is a symlink or not a regular file; if it cannot be made
+ *   right the plan is not written;
  * - writes for one project run one at a time (an in-process queue), never overlapping;
  * - the host creates missing folders and should write atomically (temp + rename).
  *
@@ -128,9 +147,13 @@ async function writeOne(
   deferred: ReadonlyArray<{ field: string; target: string }>
 ): Promise<boolean> {
   try {
-    const { writeFile, statPath, realPath } = projectFiles;
+    const { writeFile, statPath, realPath, seedPlanDir: planDirName } = projectFiles;
     // A host without these cannot be guarded safely: skip rather than guess.
     if (!writeFile || !statPath || !realPath) return false;
+    if (planDirName === undefined || !isValidPlanDirName(planDirName)) {
+      logger.warn('Not writing seed plan files: the host gave no valid seedPlanDir (one plain folder name)');
+      return false;
+    }
     if (!isValidObjectApiName(object)) {
       logger.warn(`Not writing a seed plan file: "${object}" is not a valid object API name`);
       return false;
@@ -141,30 +164,30 @@ async function writeOne(
       return false;
     }
     const realRoot = await realPath(projectRoot);
-    const dir = joinPath(realRoot, SEED_PLAN_DIR);
+    const dir = joinPath(realRoot, planDirName);
 
     const dirStat = await statPath(dir);
     if (dirStat?.isSymbolicLink || (dirStat && !dirStat.isDirectory)) {
-      logger.warn(`Not writing seed plan files: ${SEED_PLAN_DIR} is not a plain folder`);
+      logger.warn(`Not writing seed plan files: ${planDirName} is not a plain folder`);
       return false;
     }
     if (dirStat && foldCase(await realPath(dir)) !== foldCase(dir)) {
-      logger.warn(`Not writing seed plan files: ${SEED_PLAN_DIR} resolves outside the project`);
+      logger.warn(`Not writing seed plan files: ${planDirName} resolves outside the project`);
       return false;
     }
 
-    if (!(await ensureGitignore(projectFiles, dir))) return false;
+    if (!(await ensureGitignore(projectFiles, dir, planDirName, logger))) return false;
 
     const target = joinPath(dir, `${object}.json`);
 
     const existing: ProjectFileStat | undefined = await statPath(target);
     if (existing) {
       if (existing.isSymbolicLink || !existing.isFile) {
-        logger.warn(`Not overwriting ${SEED_PLAN_DIR}/${object}.json: it is not a regular file`);
+        logger.warn(`Not overwriting ${planDirName}/${object}.json: it is not a regular file`);
         return false;
       }
       if (!(await isOurFile(projectFiles, target, existing.size))) {
-        logger.warn(`Not overwriting ${SEED_PLAN_DIR}/${object}.json: it was not generated by the previewer`);
+        logger.warn(`Not overwriting ${planDirName}/${object}.json: it was not generated by the previewer`);
         return false;
       }
     }

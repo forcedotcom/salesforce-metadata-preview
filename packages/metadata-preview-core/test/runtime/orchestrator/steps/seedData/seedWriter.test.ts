@@ -161,6 +161,30 @@ describe('writeSeedRecords', () => {
     expect(logger.warn).toHaveBeenCalledWith('Seed Car__c first error: bad value');
   });
 
+  it('scrubs secrets from the first error in the log', async () => {
+    const connection = {
+      sobject: () => ({
+        create: jest.fn(async (records: unknown[]) =>
+          records.map(() => ({ success: false, errors: [{ message: 'bad url https://x/?sid=SECRET123 end' }] }))
+        )
+      })
+    } as unknown as Connection;
+    const logger = createStubLogger();
+    const objects = [obj('Car__c')];
+    await writeSeedRecords(
+      connection,
+      planSeedOrder(objects),
+      new Map(objects.map(o => [o.name, o])),
+      new Map(Object.entries({ Car__c: rows('a') })),
+      options,
+      logger
+    );
+    const logged = (logger.warn as jest.Mock).mock.calls.map(c => String(c[0])).join('\n');
+    expect(logged).toContain('Seed Car__c first error:');
+    expect(logged).not.toContain('SECRET123');
+    expect(logged).toContain('sid=');
+  });
+
   it('saves in chunks of 200 with allOrNone off', async () => {
     const names = Array.from({ length: 450 }, (_, i) => `n${i}`);
     const { calls, results } = await run([obj('Car__c')], { Car__c: rows(...names) });
@@ -589,6 +613,27 @@ describe('restricted picklist retries', () => {
       expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('X: nope'));
     });
 
+    it('does not log Linked when every update fails, and logs the count when some succeed', async () => {
+      const objects = cycle();
+      const link = async (updateImpl: Parameters<typeof withUpdate>[0]) => {
+        const { connection } = withUpdate(updateImpl);
+        const logger = createStubLogger();
+        await writeSeedRecords(
+          connection,
+          planSeedOrder(objects),
+          new Map(objects.map(o => [o.name, o])),
+          new Map(Object.entries({ A: rows('a1', 'a2', 'a3'), B: rows('b1') })),
+          options,
+          logger
+        );
+        return (logger.info as jest.Mock).mock.calls.map(c => String(c[0])).filter(m => m.startsWith('Linked'));
+      };
+      expect(await link(c => c.records.map(() => ({ success: false, errors: [{ message: 'nope' }] })))).toEqual([]);
+      expect(await link(c => c.records.map((_, i) => (i === 0 ? { success: true } : { success: false })))).toEqual([
+        'Linked 1 A.B__c row(s) to B'
+      ]);
+    });
+
     it('survives a thrown update', async () => {
       const { connection } = withUpdate(() => {
         throw new Error('boom');
@@ -731,7 +776,7 @@ describe('short result arrays, timeout and org limits', () => {
     expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('2 retried row(s) got no result'));
   });
 
-  it('timeout writes no plan: onObjectWritten is not called once aborted', async () => {
+  it('calls onObjectWritten for rows inserted before an abort', async () => {
     const ctl = new AbortController();
     const { connection } = connectionWith(async (_o, recs) => {
       ctl.abort();
@@ -749,7 +794,8 @@ describe('short result arrays, timeout and org limits', () => {
       }
     );
     expect(results[0].inserted).toBe(1);
-    expect(onObjectWritten).not.toHaveBeenCalled();
+    expect(onObjectWritten).toHaveBeenCalledTimes(1);
+    expect(onObjectWritten).toHaveBeenCalledWith(expect.objectContaining({ object: 'A', inserted: 1 }));
   });
 
   it.each(['STORAGE_LIMIT_EXCEEDED', 'REQUEST_LIMIT_EXCEEDED'])(

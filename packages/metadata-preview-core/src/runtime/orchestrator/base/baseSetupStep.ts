@@ -158,7 +158,7 @@ export abstract class BaseSetupStep implements SetupStepStrategy {
     }
   }
 
-  /** Hook called when the step timeout fires (after the signal is aborted). Default: nothing. */
+  /** Hook called when the step timeout fires (after the signal is aborted). Default: nothing. SeedDataStep uses it to report partial counts. */
   protected onTimeout(_context: SetupContext): void {
     // Default: do nothing
   }

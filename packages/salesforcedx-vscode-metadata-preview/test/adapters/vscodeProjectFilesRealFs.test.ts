@@ -114,6 +114,47 @@ describe('VSCodeProjectFiles.writeFile on a real temp dir', () => {
     expect(fs.readFileSync(target, 'utf8')).toBe('*\n');
   });
 
+  describe('parent directory swapped for a symlink between the check and the temp write', () => {
+    afterEach(() => jest.restoreAllMocks());
+
+    it('removes the temp file, rejects, and leaves nothing outside the root', async () => {
+      const outside = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'vscode-pf-race-')));
+      try {
+        const dir = path.join(root, '.seed-plan');
+        const target = path.join(dir, 'Account.json');
+        const realWrite = fs.promises.writeFile.bind(fs.promises);
+        let linked = false;
+        // The directory check has passed; swap the folder for a link to `outside` just before the temp write.
+        jest.spyOn(fs.promises, 'writeFile').mockImplementation(async (file, ...rest) => {
+          if (!linked && String(file).endsWith('.tmp')) {
+            fs.renameSync(dir, `${dir}.real`);
+            linked = tryLink(outside, dir);
+            if (!linked) fs.renameSync(`${dir}.real`, dir); // OS refused the link: the test then skips
+          }
+          return realWrite(file, ...(rest as [any]));
+        });
+        const outcome = await new VSCodeProjectFiles().writeFile(target, 'x').then(
+          () => 'written',
+          () => 'rejected'
+        );
+        if (!linked) return;
+        expect(outcome).toBe('rejected');
+        expect(fs.readdirSync(outside)).toEqual([]);
+      } finally {
+        fs.rmSync(outside, { recursive: true, force: true });
+      }
+    });
+
+    // O_NOFOLLOW is undefined on Windows; there only the re-verify guards the write.
+    (fs.constants.O_NOFOLLOW === undefined ? it.skip : it)('opens the temp file with O_NOFOLLOW', async () => {
+      const spy = jest.spyOn(fs.promises, 'writeFile');
+      await new VSCodeProjectFiles().writeFile(path.join(root, 'a.json'), 'x');
+      const flag = spy.mock.calls.find(c => String(c[0]).endsWith('.tmp'))?.[2] as { flag: number };
+      expect(flag.flag & fs.constants.O_NOFOLLOW).toBe(fs.constants.O_NOFOLLOW);
+      expect(flag.flag & fs.constants.O_EXCL).toBe(fs.constants.O_EXCL);
+    });
+  });
+
   it('refuses a path in a second workspace folder', async () => {
     const other = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'vscode-pf-other-')));
     try {

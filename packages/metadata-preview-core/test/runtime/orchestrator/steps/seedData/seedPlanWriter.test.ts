@@ -56,6 +56,42 @@ describe('writeSeedPlanFile', () => {
     expect(fs.readdirSync(planDir()).sort()).toEqual(['.gitignore', 'Account.json']); // no temp files left
   });
 
+  it('writes under the folder name the host gives as seedPlanDir', async () => {
+    const pf = createNodeProjectFiles({ seedPlanDir: '.my-plans' });
+    expect(await writeSeedPlanFile(pf, root, '00Dxx', 'Account', records, logger)).toBe(true);
+    expect(fs.readdirSync(path.join(fs.realpathSync(root), '.my-plans')).sort()).toEqual([
+      '.gitignore',
+      'Account.json'
+    ]);
+    expect(fs.existsSync(path.join(root, '.seed-plan'))).toBe(false);
+  });
+
+  it('writes nothing and does not throw when the host gives no seedPlanDir', async () => {
+    const pf = createNodeProjectFiles({ seedPlanDir: undefined });
+    expect(await writeSeedPlanFile(pf, root, '00Dxx', 'Account', records, logger)).toBe(false);
+    expect(fs.readdirSync(root)).toEqual([]);
+    expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('seedPlanDir'));
+  });
+
+  it.each([
+    ['empty', ''],
+    ['a dot', '.'],
+    ['two dots', '..'],
+    ['a forward slash', 'a/b'],
+    ['a backslash', 'a\\b'],
+    ['a NUL', 'a\0b'],
+    ['a colon', 'C:plans'],
+    ['a stream marker', 'plans:stream'],
+    ['leading whitespace', ' plans'],
+    ['trailing whitespace', 'plans ']
+  ])('writes nothing and does not throw when seedPlanDir is %s', async (_name, seedPlanDir) => {
+    const pf = createNodeProjectFiles({ seedPlanDir });
+    expect(await writeSeedPlanFile(pf, root, '00Dxx', 'Account', records, logger)).toBe(false);
+    expect(fs.readdirSync(root)).toEqual([]);
+    expect(fs.readdirSync(outside)).toEqual([]);
+    expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('seedPlanDir'));
+  });
+
   it('runs writes for one project one at a time', async () => {
     let active = 0;
     let maxActive = 0;
@@ -288,11 +324,67 @@ describe('writeSeedPlanFile .gitignore', () => {
     });
   });
 
-  it('does not rewrite .gitignore on later writes', async () => {
-    await writeSeedPlanFile(projectFiles, root, '00Dxx', 'Account', records, logger);
-    fs.writeFileSync(gitignore(), 'custom\n');
-    await writeSeedPlanFile(projectFiles, root, '00Dxx', 'Lead', records, logger);
-    expect(fs.readFileSync(gitignore(), 'utf8')).toBe('custom\n');
+  describe('an existing .gitignore', () => {
+    const planFile = () => path.join(path.dirname(gitignore()), 'Account.json');
+    const seedDir = () => fs.mkdirSync(path.dirname(gitignore()), { recursive: true });
+    const spied = (overrides: Parameters<typeof createNodeProjectFiles>[0] = {}) => {
+      const pf = createNodeProjectFiles(overrides);
+      const writeFile = jest.fn(pf.writeFile!);
+      return { pf: { ...pf, writeFile }, writeFile };
+    };
+
+    it('is left alone when it already has the expected content', async () => {
+      seedDir();
+      fs.writeFileSync(gitignore(), '*\n');
+      const { pf, writeFile } = spied();
+      expect(await writeSeedPlanFile(pf, root, '00Dxx', 'Account', records, logger)).toBe(true);
+      expect(writeFile).not.toHaveBeenCalledWith(gitignore(), expect.anything(), expect.anything());
+      expect(writeFile).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      ['empty (interrupted exclusive create)', ''],
+      ['negated by the user', '!*\n'],
+      ['edited by the user', 'custom\n']
+    ])('is rewritten with the expected content when it is %s', async (_name, content) => {
+      seedDir();
+      fs.writeFileSync(gitignore(), content);
+      expect(await writeSeedPlanFile(projectFiles, root, '00Dxx', 'Account', records, logger)).toBe(true);
+      expect(fs.readFileSync(gitignore(), 'utf8')).toBe('*\n');
+      expect(fs.existsSync(planFile())).toBe(true);
+    });
+
+    it('is rewritten when the host cannot read it back', async () => {
+      seedDir();
+      fs.writeFileSync(gitignore(), '!*\n');
+      const { readFile: _r, ...noRead } = projectFiles;
+      await writeSeedPlanFile(noRead, root, '00Dxx', 'Account', records, logger);
+      expect(fs.readFileSync(gitignore(), 'utf8')).toBe('*\n');
+    });
+
+    it('is not written through when it is a symlink: warns and writes no plan', async () => {
+      seedDir();
+      fs.writeFileSync(gitignore(), '*\n');
+      const { pf, writeFile } = spied({
+        statPath: async p => {
+          const s = await projectFiles.statPath!(p);
+          return p === gitignore() && s ? { ...s, isFile: false, isSymbolicLink: true } : s;
+        }
+      });
+      expect(await writeSeedPlanFile(pf, root, '00Dxx', 'Account', records, logger)).toBe(false);
+      expect(writeFile).not.toHaveBeenCalled();
+      expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('.gitignore'));
+      expect(fs.existsSync(planFile())).toBe(false);
+    });
+
+    it('is not written through when it is a directory: warns and writes no plan', async () => {
+      fs.mkdirSync(gitignore(), { recursive: true });
+      const { pf, writeFile } = spied();
+      expect(await writeSeedPlanFile(pf, root, '00Dxx', 'Account', records, logger)).toBe(false);
+      expect(writeFile).not.toHaveBeenCalled();
+      expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('.gitignore'));
+      expect(fs.existsSync(planFile())).toBe(false);
+    });
   });
 
   it('does not write the plan when the .gitignore cannot be written', async () => {
@@ -315,6 +407,7 @@ describe('writeSeedPlanFile with Windows-style paths', () => {
     const projectFiles: IProjectFiles = {
       getSourcePaths: async () => ({ fsPaths: [] }),
       listPermissionSets: async () => [],
+      seedPlanDir: '.seed-plan',
       statPath: async p =>
         dirs.has(p)
           ? { isFile: false, isDirectory: true, isSymbolicLink: false, size: 0 }

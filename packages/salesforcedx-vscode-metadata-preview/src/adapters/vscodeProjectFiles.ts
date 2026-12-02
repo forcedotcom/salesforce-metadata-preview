@@ -4,6 +4,7 @@ import * as fs from 'fs';
 import * as vscode from 'vscode';
 import type { IProjectFiles, ILogger, ProjectFileStat } from '@salesforce/metadata-preview-core';
 import { DEFAULT_PROJECT_SOURCE } from '../constants/constants';
+import { SEED_PLAN_DIR } from '../seedPlanPath';
 
 /** One fold rule for every path compare: case-insensitive on win32 and darwin, exact elsewhere. */
 const foldCase = (p: string, platform: NodeJS.Platform = process.platform): string =>
@@ -216,6 +217,16 @@ const LIST_FILES_CONCURRENCY = 8;
 
 const DIR_MODE = 0o700;
 const FILE_MODE = 0o600;
+
+/**
+ * Open flags for the temp file: create new (like `wx`) and never follow a symlink at the final
+ * path. `O_NOFOLLOW` is undefined on Windows (and absent from test fs mocks): plain `wx` there,
+ * and the re-verify before the rename is the only guard.
+ */
+const tempFileFlags = (): string | number => {
+  const noFollow = fs.constants?.O_NOFOLLOW;
+  return noFollow === undefined ? 'wx' : fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | noFollow;
+};
 const RENAME_RETRY_DELAY_MS = 50;
 /** Rename errors worth one retry (Windows locks; AV scanners and indexers often show as EACCES). */
 const RENAME_RETRY_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
@@ -421,6 +432,9 @@ export class VSCodeProjectFiles implements IProjectFiles {
     return out;
   }
 
+  /** Folder under the project root that holds the seed plan files. */
+  readonly seedPlanDir = SEED_PLAN_DIR;
+
   /** The project root (see {@link getProjectRoot}); `.seed-plan/` goes here. */
   async getProjectRoot(): Promise<string | undefined> {
     return getProjectRoot();
@@ -434,10 +448,14 @@ export class VSCodeProjectFiles implements IProjectFiles {
    * parent dir is never a symlink; a symlink or non-regular file at the final path is
    * never overwritten; missing folders are created one level at a time below the root
    * (never recursive, so nothing outside the root is created), 0o700, and files 0o600
-   * (unless `forceModes` is false). The parent is re-verified right before the rename
-   * to narrow the TOCTOU window. With `exclusive` the file is created with `wx` (no
-   * temp, no rename) and an existing file rejects with EEXIST. Refusals throw and log a
-   * warning (no file contents).
+   * (unless `forceModes` is false). The parent is re-verified after the temp write and
+   * right before the rename; if it was swapped for a symlink in between, the temp file is
+   * removed and the write rejects (the temp is opened with `O_NOFOLLOW` where the OS has
+   * it). With `exclusive` the file is created with `wx` (no temp, no rename) and an
+   * existing file rejects with EEXIST. Refusals throw and log a warning (no file contents).
+   *
+   * This replaces ANY regular file under the project root. The "only overwrite a file we
+   * generated" guard is not here: callers (the seed plan writer in core) own it.
    */
   async writeFile(filePath: string, content: string, options?: { exclusive?: boolean }): Promise<void> {
     const target = path.resolve(filePath);
@@ -459,13 +477,13 @@ export class VSCodeProjectFiles implements IProjectFiles {
     }
     const temp = path.join(dir, `.${path.basename(target)}.${randomBytes(6).toString('hex')}.tmp`);
     try {
-      await fs.promises.writeFile(temp, content, { encoding: 'utf-8', flag: 'wx', mode: fileMode });
+      await fs.promises.writeFile(temp, content, { encoding: 'utf-8', flag: tempFileFlags(), mode: fileMode });
       // Never follow or replace a symlink (or directory) at the final path.
       const existing = await this.lstatOrUndefined(target);
       if (existing && (existing.isSymbolicLink() || !existing.isFile())) {
         this.refuse('final-path-not-regular-file', target, 'exists and is not a regular file');
       }
-      // Re-verify the parent immediately before the rename (TOCTOU narrowing).
+      // Re-verify the parent after the temp write: a swap to a symlink fails here and the finally removes the temp.
       await this.verifyDir(dir, root, realRoot, target, 'parent-dir-before-rename');
       await this.renameWithRetry(temp, target);
     } finally {

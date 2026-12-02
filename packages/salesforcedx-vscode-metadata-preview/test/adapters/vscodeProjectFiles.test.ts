@@ -1292,6 +1292,10 @@ describe('VSCodeProjectFiles', () => {
     });
   });
 
+  it('tells the SDK the seed plan folder name through seedPlanDir', () => {
+    expect(new VSCodeProjectFiles().seedPlanDir).toBe('.seed-plan');
+  });
+
   describe('getProjectRoot', () => {
     it('is the first workspace folder (never above the workspace)', async () => {
       (vscode.workspace as any).workspaceFolders = [{ uri: { fsPath: WORKSPACE } }, { uri: { fsPath: '/other' } }];

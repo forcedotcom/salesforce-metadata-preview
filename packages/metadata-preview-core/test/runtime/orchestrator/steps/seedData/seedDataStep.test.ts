@@ -96,7 +96,7 @@ describe('SeedDataStep', () => {
         getProjectRoot: async () => root
       }),
       results: new Map(),
-      connection: { query } as unknown as Connection,
+      connection: { query, getUsername: () => '00Dxx0000000001AAA!preview' } as unknown as Connection,
       record: record(rec),
       ...overrides
     }) as unknown as SetupContext;
@@ -152,6 +152,23 @@ describe('SeedDataStep', () => {
       expect(result.success).toBe(true);
       expect(mockWrite).not.toHaveBeenCalled();
     });
+
+    it("seeds when the connection is the record's preview org", async () => {
+      const result = await new SeedDataStep().execute(createContext());
+      expect(mockWrite).toHaveBeenCalledTimes(1);
+      expect(result.data).toMatchObject({ outcome: 'succeeded' });
+    });
+
+    it.each(['preview@example.com', '00Dxx0000000002AAA!preview'])(
+      "refuses to seed when the connection username is %s, not the record's preview id",
+      async username => {
+        const connection = { query, getUsername: () => username } as unknown as Connection;
+        const result = await new SeedDataStep().execute(createContext({ connection }));
+        expect(result.data).toMatchObject({ outcome: 'skipped', inserted: 0 });
+        expect(mockScan).not.toHaveBeenCalled();
+        expect(mockWrite).not.toHaveBeenCalled();
+      }
+    );
 
     it('uses the default cap of 200 objects, or the configured one', async () => {
       await new SeedDataStep().execute(createContext());
@@ -473,6 +490,75 @@ describe('SeedDataStep', () => {
       }
     });
 
+    it('keeps the 5 minute timeout when config.timeout is undefined', () => {
+      const step = new SeedDataStep({ timeout: undefined });
+      expect((step as unknown as { config: { timeout: number } }).config.timeout).toBe(5 * 60 * 1000);
+    });
+
+    describe('timeout after rows were inserted', () => {
+      const hangAfterTwoRows = () =>
+        mockWrite.mockImplementation(async (_c, _p, _o, _r, options: WriteOptions) => {
+          await options.onObjectWritten?.({
+            object: 'Car__c',
+            inserted: 2,
+            failed: 0,
+            ids: ['a01', 'a02'],
+            records: [
+              { id: 'a01', values: { Name: 'one' } },
+              { id: 'a02', values: { Name: 'two' } }
+            ]
+          });
+          return new Promise(() => undefined);
+        });
+
+      it('reports rows inserted before the timeout', async () => {
+        jest.useFakeTimers();
+        try {
+          hangAfterTwoRows();
+          const pending = new SeedDataStep().execute(createContext());
+          await jest.advanceTimersByTimeAsync(5 * 60 * 1000 + 10);
+          const result = await pending;
+          expect(result.data).toMatchObject({ outcome: 'failed', inserted: 2, succeeded: 2 });
+          expect(result.message).toContain('Seeding stopped early: 2 record(s) inserted');
+        } finally {
+          jest.useRealTimers();
+        }
+      });
+
+      it('writes the plan for an object inserted before the timeout', async () => {
+        jest.useFakeTimers();
+        try {
+          hangAfterTwoRows();
+          const pending = new SeedDataStep().execute(createContext());
+          await jest.advanceTimersByTimeAsync(5 * 60 * 1000 + 10);
+          await pending;
+          const plan = fs.readFileSync(path.join(root, '.seed-plan', 'Car__c.json'), 'utf8');
+          expect(plan).toContain('a01');
+          expect(plan).toContain('a02');
+        } finally {
+          jest.useRealTimers();
+        }
+      });
+
+      it('keeps tallies separate for two runs on one step instance', async () => {
+        jest.useFakeTimers();
+        try {
+          hangAfterTwoRows();
+          const step = new SeedDataStep();
+          const first = step.execute(createContext());
+          await jest.advanceTimersByTimeAsync(5 * 60 * 1000 + 10);
+          expect((await first).data).toMatchObject({ inserted: 2 });
+          // Second run: the writer inserts nothing and hangs.
+          mockWrite.mockImplementation(() => new Promise(() => undefined));
+          const second = step.execute(createContext());
+          await jest.advanceTimersByTimeAsync(5 * 60 * 1000 + 10);
+          expect((await second).data).toMatchObject({ outcome: 'failed', inserted: 0, succeeded: 0 });
+        } finally {
+          jest.useRealTimers();
+        }
+      });
+    });
+
     it('gives two contexts independent signals', async () => {
       const signals: AbortSignal[] = [];
       mockWrite.mockImplementation(async (_c, _p, _o, _r, options: WriteOptions) => {
@@ -579,7 +665,9 @@ describe('SeedDataStep', () => {
     });
     const describe = jest.fn().mockRejectedValue(new Error('down'));
     const result = await new SeedDataStep().execute(
-      createContext({ connection: { query, describe } as unknown as Connection })
+      createContext({
+        connection: { query, describe, getUsername: () => '00Dxx0000000001AAA!preview' } as unknown as Connection
+      })
     );
     expect(result.data).toMatchObject({ outcome: 'failed' });
   });
