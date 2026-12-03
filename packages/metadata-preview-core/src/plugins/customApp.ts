@@ -44,10 +44,17 @@ export class CustomAppMetadata implements PreviewPlugin {
     // falls through to the DurableId path — a working (if suboptimal) preview
     // beats a thrown error.
     if (await this.isUiBundleApp(orgContext, filePath, projectFiles)) {
-      const startUrl = await this.resolveUiBundleStartUrl(orgContext, appName);
-      if (startUrl) {
-        orgContext.logger.info('Generated UIBundle preview URL from AppMenuItem.StartUrl', { appName, startUrl });
-        return startUrl;
+      try {
+        const startUrl = await this.resolveUiBundleStartUrl(orgContext, appName);
+        if (startUrl) {
+          orgContext.logger.info('Generated UIBundle preview URL from AppMenuItem.StartUrl', { appName, startUrl });
+          return startUrl;
+        }
+      } catch (err) {
+        orgContext.logger.warn(err instanceof Error ? err.message : String(err), { appName });
+        throw new Error(
+          `App '${appName}' not found in org. The app may not be deployed or your project does not have the necessary permission sets to view the app.`
+        );
       }
       orgContext.logger.warn(
         'UIBundle app but no AppMenuItem.StartUrl resolved — falling back to /lightning/app/<DurableId>',
@@ -58,7 +65,9 @@ export class CustomAppMetadata implements PreviewPlugin {
     const durableId = await this.getAppDefinitionDurableId(orgContext, appName);
     if (!durableId) {
       orgContext.logger.error('App not found in org', { appName });
-      throw new Error(`App '${appName}' not found in org`);
+      throw new Error(
+        `App '${appName}' not found in org. The app may not be deployed or your project does not have the necessary permission sets to view the app.`
+      );
     }
 
     const previewUrl = `/lightning/app/${durableId}`;
@@ -109,11 +118,19 @@ export class CustomAppMetadata implements PreviewPlugin {
    * Core computes the fully-resolved cross-host `/app/c__<name>` URL; return it
    * verbatim (constructing it host-side is brittle and breaks on non
    * salesforce.com hosts like `*.wb.crm.dev`). Returns undefined on no row / no
-   * StartUrl / query error so the caller can fall back.
+   * StartUrl / AppMenuItem query error so the caller can fall back. Throws if the
+   * app has no AppDefinition (not deployed / no access) — that is not a fallback case.
    */
   private async resolveUiBundleStartUrl(orgContext: PluginOrgContext, appName: string): Promise<string | undefined> {
+    const escapedAppName = escapeSoql(appName);
+    const accessResult = await orgContext.querySingleRecord<AppDefinitionRecord>(
+      `SELECT DurableId FROM AppDefinition WHERE DeveloperName = '${escapedAppName}'`,
+      { tooling: false }
+    );
+    if (!accessResult?.DurableId) {
+      throw new Error(`AppDefinition not found for app '${appName}'`);
+    }
     try {
-      const escapedAppName = escapeSoql(appName);
       const result = await orgContext.querySingleRecord<AppMenuItemRecord>(
         `SELECT StartUrl FROM AppMenuItem WHERE Name = '${escapedAppName}' LIMIT 1`,
         { tooling: false }
