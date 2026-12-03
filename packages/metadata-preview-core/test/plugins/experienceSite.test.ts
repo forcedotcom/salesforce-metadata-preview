@@ -19,7 +19,8 @@ describe('ExperienceSiteMetadata', () => {
       description: 'Preview Experience Cloud sites at their live site URL',
       author: 'Salesforce',
       filePatterns: ['**/*.site-meta.xml', '**/*.network-meta.xml'],
-      assignPermsets: false
+      assignPermsets: false,
+      useFrontdoor: false
     });
   });
 
@@ -104,6 +105,66 @@ describe('ExperienceSiteMetadata', () => {
       await expect(plugin.getMetadataUIURL(orgUtils, '/p/sites/a.site-meta.xml')).rejects.toThrow(
         /^Site 'a' not found in org$/
       );
+    });
+  });
+
+  describe('picassoSite resolution', () => {
+    const NETWORK_XML = '<Network><site>reactexternalapp</site><picassoSite>reactexternalapp1</picassoSite></Network>';
+    const SITE_Q = (n: string) => `SELECT Id FROM Site WHERE Name = '${n}'`;
+
+    it('prefers the picassoSite from the sibling network file for a site file', async () => {
+      orgUtils.querySingleRecord = jest
+        .fn()
+        .mockResolvedValueOnce({ Id: '0DMpicasso' })
+        .mockResolvedValueOnce({ SecureUrl: 'https://x.site.com/reactexternalapp' });
+      const readFile = jest.fn().mockResolvedValue(NETWORK_XML);
+
+      const url = await plugin.getMetadataUIURL(orgUtils, '/p/sites/reactexternalapp.site-meta.xml', { readFile });
+
+      expect(readFile).toHaveBeenCalledWith('/p/networks/reactexternalapp.network-meta.xml');
+      expect(url).toBe('https://x.site.com/reactexternalapp');
+      expect(orgUtils.querySingleRecord).toHaveBeenNthCalledWith(1, SITE_Q('reactexternalapp1'), { tooling: false });
+    });
+
+    it('prefers the picassoSite when previewing the network file', async () => {
+      orgUtils.querySingleRecord = jest
+        .fn()
+        .mockResolvedValueOnce({ Id: '0DMpicasso' })
+        .mockResolvedValueOnce({ SecureUrl: 'https://s' });
+
+      await plugin.getMetadataUIURL(orgUtils, '/p/networks/reactexternalapp.network-meta.xml', {
+        readFile: jest.fn().mockResolvedValue(NETWORK_XML)
+      });
+
+      expect(orgUtils.querySingleRecord).toHaveBeenNthCalledWith(1, SITE_Q('reactexternalapp1'), { tooling: false });
+    });
+
+    it('falls back to the site itself when the picassoSite is not in the org', async () => {
+      orgUtils.querySingleRecord = jest
+        .fn()
+        .mockResolvedValueOnce(undefined)
+        .mockResolvedValueOnce({ Id: '0DMsite' })
+        .mockResolvedValueOnce({ SecureUrl: 'https://x.site.com/legacy' });
+
+      const url = await plugin.getMetadataUIURL(orgUtils, '/p/sites/reactexternalapp.site-meta.xml', {
+        readFile: jest.fn().mockResolvedValue(NETWORK_XML)
+      });
+
+      expect(url).toBe('https://x.site.com/legacy');
+      expect(orgUtils.querySingleRecord).toHaveBeenNthCalledWith(2, SITE_Q('reactexternalapp'), { tooling: false });
+    });
+
+    it('uses the site itself when the network file is unreadable', async () => {
+      orgUtils.querySingleRecord = jest
+        .fn()
+        .mockResolvedValueOnce({ Id: '0DMsite' })
+        .mockResolvedValueOnce({ SecureUrl: 'https://s' });
+
+      await plugin.getMetadataUIURL(orgUtils, '/p/sites/reactexternalapp.site-meta.xml', {
+        readFile: jest.fn().mockRejectedValue(new Error('ENOENT'))
+      });
+
+      expect(orgUtils.querySingleRecord).toHaveBeenNthCalledWith(1, SITE_Q('reactexternalapp'), { tooling: false });
     });
   });
 

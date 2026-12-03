@@ -426,6 +426,37 @@ describe('PreviewEngine', () => {
     expect(result.fixable).toBe(true);
   });
 
+  it('preview opens the plugin URL as-is, without minting a frontdoor, when the plugin sets useFrontdoor: false', async () => {
+    const siteUrl = 'https://x.my.site.com/site';
+    const plugin = {
+      metadata: { id: 'p', assignPermsets: false, useFrontdoor: false },
+      getMetadataUIURL: jest.fn().mockResolvedValue(siteUrl)
+    } as any;
+    MockedPluginManager.prototype.findPluginForFile = jest.fn().mockReturnValue(plugin);
+    MockedOrchestrator.prototype.setupPreviewOrg = jest.fn().mockResolvedValue({
+      ok: true,
+      handle: {
+        connection: {} as Connection,
+        record: { orgId: 'org', username: 'u', recordId: 'rec', instanceUrl: 'i' },
+        stagePlanner: { reportFinal: jest.fn() }
+      }
+    });
+    const getFrontdoorUrl = jest.fn();
+    MockedOrgUtilsImpl.prototype.getFrontdoorUrl = getFrontdoorUrl;
+
+    const engine = new PreviewEngine({
+      storage: createStorage(),
+      projectFiles: createProjectFiles(),
+      getSourceConnection: async () => ({}) as Connection,
+      ui: createUI()
+    });
+
+    const result = await engine.preview({ filePath: '/foo.site-meta.xml' });
+
+    expect(getFrontdoorUrl).not.toHaveBeenCalled();
+    expect(result).toEqual({ status: 'ok', frontdoorUrl: siteUrl, orgId: 'org' });
+  });
+
   it('preview happy path returns {status: "ok", frontdoorUrl} after orchestrator setup', async () => {
     const plugin = {
       metadata: { id: 'p', assignPermsets: true },
@@ -1127,6 +1158,33 @@ describe('PreviewEngine', () => {
   });
 
   describe('resolveAppUrl', () => {
+    it('returns only appUrl, without minting a frontdoor, when the plugin sets useFrontdoor: false', async () => {
+      const siteUrl = 'https://x.my.site.com/site';
+      const plugin = {
+        metadata: { id: 'p', assignPermsets: false, useFrontdoor: false },
+        getMetadataUIURL: jest.fn().mockResolvedValue(siteUrl)
+      } as any;
+      MockedPluginManager.prototype.findPluginForFile = jest.fn().mockReturnValue(plugin);
+      MockedOrgManager.prototype.getExistingPreviewOrg = jest.fn().mockResolvedValue({
+        handle: { connection: {} as Connection, record: RECORD },
+        sourceConnection: {} as Connection
+      });
+      const getFrontdoorUrl = jest.fn();
+      MockedOrgUtilsImpl.prototype.getFrontdoorUrl = getFrontdoorUrl;
+
+      const engine = new PreviewEngine({
+        storage: createStorage(),
+        projectFiles: createProjectFiles(),
+        getSourceConnection: async () => ({}) as Connection,
+        ui: createUI()
+      });
+
+      const result = await engine.resolveAppUrl({ filePath: '/foo.site-meta.xml' });
+
+      expect(getFrontdoorUrl).not.toHaveBeenCalled();
+      expect(result).toEqual({ status: 'ok', appUrl: siteUrl });
+    });
+
     it('REUSES an existing org (never creates), resolves the stable url, and mints a frontdoor', async () => {
       const plugin = {
         metadata: { id: 'p', assignPermsets: true },

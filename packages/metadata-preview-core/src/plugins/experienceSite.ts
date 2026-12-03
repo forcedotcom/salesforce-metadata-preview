@@ -28,7 +28,10 @@ export class ExperienceSiteMetadata implements PreviewPlugin {
     description: 'Preview Experience Cloud sites at their live site URL',
     author: 'Salesforce',
     filePatterns: ['**/*.site-meta.xml', '**/*.network-meta.xml'],
-    assignPermsets: false
+    assignPermsets: false,
+    // The site domain is a separate auth realm from the org's admin session, so a
+    // frontdoor cannot sign into it and would land on a login page instead.
+    useFrontdoor: false
   };
 
   async getMetadataUIURL(
@@ -45,10 +48,22 @@ export class ExperienceSiteMetadata implements PreviewPlugin {
     // Correlate on the site DeveloperName (the stable key the template ships),
     // NOT `urlPathPrefix`: templates can carry conflicting prefixes and the org
     // may rename the deployed path, so the org-resolved URL is authoritative.
-    const site = await orgContext.querySingleRecord<SiteRecord>(
-      `SELECT Id FROM Site WHERE Name = '${escapeSoql(siteName)}'`,
-      { tooling: false }
-    );
+    // A network with a `picassoSite` is served by that separate (digital experience)
+    // site; the CustomSite's own URL is a legacy login-gated entry point.
+    const picassoSiteName = await this.resolvePicassoSiteName(orgContext, filePath, siteName, projectFiles);
+    let site: SiteRecord | undefined;
+    if (picassoSiteName && picassoSiteName !== siteName) {
+      site = await orgContext.querySingleRecord<SiteRecord>(
+        `SELECT Id FROM Site WHERE Name = '${escapeSoql(picassoSiteName)}'`,
+        { tooling: false }
+      );
+    }
+    if (!site?.Id) {
+      site = await orgContext.querySingleRecord<SiteRecord>(
+        `SELECT Id FROM Site WHERE Name = '${escapeSoql(siteName)}'`,
+        { tooling: false }
+      );
+    }
     if (!site?.Id) {
       orgContext.logger.error('Site not found in org', { siteName });
       // A network file name is only a best guess for the site DeveloperName
@@ -73,6 +88,34 @@ export class ExperienceSiteMetadata implements PreviewPlugin {
 
     orgContext.logger.info('Generated Experience Site preview URL', { siteName, siteUrl });
     return siteUrl;
+  }
+
+  /**
+   * Reads `<picassoSite>` from the network file (the file itself, or the sibling
+   * `networks/<site>.network-meta.xml` for a site file). Undefined when absent or unreadable.
+   */
+  private async resolvePicassoSiteName(
+    orgContext: PluginOrgContext,
+    filePath: string,
+    siteName: string,
+    projectFiles?: PluginProjectFiles
+  ): Promise<string | undefined> {
+    if (!projectFiles?.readFile) {
+      return undefined;
+    }
+    const networkPath = filePath.endsWith(NETWORK_SUFFIX)
+      ? filePath
+      : path.resolve(path.dirname(filePath), '..', 'networks', `${siteName}${NETWORK_SUFFIX}`);
+    try {
+      const xml = await projectFiles.readFile(networkPath);
+      return /<picassoSite>([^<]+)<\/picassoSite>/.exec(xml)?.[1]?.trim() || undefined;
+    } catch (err) {
+      orgContext.logger.debug('Could not read network file for picassoSite', {
+        networkPath,
+        error: err instanceof Error ? err.message : String(err)
+      });
+      return undefined;
+    }
   }
 
   /**
