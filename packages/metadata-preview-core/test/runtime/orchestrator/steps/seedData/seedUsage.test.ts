@@ -1,10 +1,19 @@
-import { createNodeProjectFiles, createNodeProjectFilesNoList } from '../../../../helpers/nodeProjectFiles';
-import { mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { createNodeProjectFiles } from '../../../../helpers/nodeProjectFiles';
+import {
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  writeFileSync
+} from 'node:fs';
 import { trySymlink } from '../../../../helpers/symlink';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { XMLValidator } from 'fast-xml-parser';
-import { ComponentSet } from '@salesforce/source-deploy-retrieve';
+import { ComponentSet, VirtualTreeContainer } from '@salesforce/source-deploy-retrieve';
 import {
   EXTRACTORS,
   ExtractContext,
@@ -13,12 +22,52 @@ import {
 } from '../../../../../src/runtime/orchestrator/steps/seedData/seedUsageExtractors';
 import {
   BLOCKED_STANDARD_OBJECTS,
+  createLimiter,
+  dropOrphanMeta,
+  isObjectFile,
+  LARGE_FILE_WARN_BYTES,
   MAX_FILE_BYTES,
   MAX_SCAN_FILES,
+  resolveDir,
+  SCAN_TIME_BUDGET_MS,
   scanProjectUsage,
   seedObjectKind,
   UNSEEDABLE_STANDARD_OBJECTS
 } from '../../../../../src/runtime/orchestrator/steps/seedData/seedUsage';
+
+describe('createLimiter', () => {
+  it('hands a freed slot to the next waiter, so a caller arriving in the gap waits', async () => {
+    const limit = createLimiter(1);
+    let started = 0;
+    let releaseFirst!: () => void;
+    let releaseRest!: () => void;
+    const first = new Promise<void>(r => (releaseFirst = r));
+    const rest = new Promise<void>(r => (releaseRest = r));
+    const a = limit(() => {
+      started++;
+      return first;
+    });
+    const b = limit(() => {
+      started++;
+      return rest;
+    }); // waits for a's slot
+    let c: Promise<void> | undefined;
+    // Registered after the limiter awaits `first`, so it runs after a's slot frees and before b resumes.
+    void first.then(() => {
+      c = limit(() => {
+        started++;
+        return rest;
+      });
+    });
+    releaseFirst();
+    await a;
+    await new Promise(r => setImmediate(r));
+    expect(started).toBe(2);
+    releaseRest();
+    await Promise.all([b, c]);
+    expect(started).toBe(3);
+  });
+});
 
 describe('seedObjectKind', () => {
   it('excludes mixed-case blocked names (as returned by describe.name) and keeps custom case-insensitive', () => {
@@ -126,11 +175,7 @@ describe('seedObjectKind', () => {
 
 const NS = 'xmlns="http://soap.sforce.com/2006/04/metadata"';
 
-// The same scans must give the same usage whether or not the host provides listFiles.
-describe.each([
-  ['with listFiles', createNodeProjectFiles],
-  ['without listFiles', createNodeProjectFilesNoList]
-])('scanProjectUsage (%s)', (_label, make) => {
+describe.each([['with listFiles', createNodeProjectFiles]])('scanProjectUsage (%s)', (_label, make) => {
   let root: string;
   const write = (rel: string, body: string): void => {
     const path = join(root, 'force-app/main/default', rel);
@@ -319,47 +364,101 @@ describe('scanProjectUsage loading', () => {
     expect(peak).toBe(16);
   });
 
-  it('skips an oversize file with a warning', async () => {
-    write(
-      'force-app/classes/Big.cls',
-      'public class Big { void f(){ List<Account> a = [SELECT Name FROM Account]; } }'
-    );
-    write('force-app/classes/Big.cls-meta.xml', `<ApexClass ${NS}><apiVersion>62.0</apiVersion></ApexClass>`);
-    const base = createNodeProjectFiles();
-    const statPath = async (p: string) => ({
-      ...(await base.statPath!(p))!,
-      size: p.endsWith('.cls') ? 5 * 1024 * 1024 : 10
+  describe('file size cap', () => {
+    const sized = (clsSize: number) => {
+      const base = createNodeProjectFiles();
+      return createNodeProjectFiles({
+        statPath: async (p: string) => ({ ...(await base.statPath!(p))!, size: p.endsWith('.cls') ? clsSize : 10 })
+      });
+    };
+    const writeClass = (name: string, object: string): void => {
+      write(
+        `force-app/classes/${name}.cls`,
+        `public class ${name} { void f(){ List<${object}> a = [SELECT Name FROM ${object}]; } }`
+      );
+      write(`force-app/classes/${name}.cls-meta.xml`, `<ApexClass ${NS}><apiVersion>62.0</apiVersion></ApexClass>`);
+    };
+
+    it('caps one file at 5 MiB and warns from 2 MiB', () => {
+      expect(MAX_FILE_BYTES).toBe(5 * 1024 * 1024);
+      expect(LARGE_FILE_WARN_BYTES).toBe(2 * 1024 * 1024);
     });
-    const l = logger();
-    const usage = await scanProjectUsage([join(root, 'force-app')], createNodeProjectFiles({ statPath }), l);
-    expect(usage.standardObjects).not.toContain('account');
-    expect(l.warn).toHaveBeenCalledWith(expect.stringContaining('exceeds'));
+
+    it('skips a file over the cap: no refs, one summary warn for the scan, no debug', async () => {
+      writeClass('Big', 'Account');
+      writeClass('Huge', 'Contact');
+      const l = logger();
+      const usage = await scanProjectUsage([join(root, 'force-app')], sized(MAX_FILE_BYTES + 1), l);
+      expect(usage.standardObjects).toEqual([]);
+      expect(l.warn).toHaveBeenCalledTimes(1);
+      expect(l.warn).toHaveBeenCalledWith(expect.stringMatching(/^Large files in seed usage scan \(2\): /));
+      expect(l.warn).toHaveBeenCalledWith(expect.stringMatching(/Big\.cls \(5242881 bytes, skipped\)/));
+      expect(l.warn).toHaveBeenCalledWith(expect.stringMatching(/Huge\.cls \(5242881 bytes, skipped\)/));
+      expect(l.debug).not.toHaveBeenCalled();
+    });
+
+    it('reads a file at the cap and lists it once, saying read', async () => {
+      writeClass('Mid', 'Account');
+      const l = logger();
+      const usage = await scanProjectUsage([join(root, 'force-app')], sized(MAX_FILE_BYTES), l);
+      expect(usage.standardObjects).toContain('account');
+      expect(l.warn).toHaveBeenCalledTimes(1);
+      expect(l.warn).toHaveBeenCalledWith(expect.stringMatching(/\(1\): .*Mid\.cls \(5242880 bytes, read\)/));
+    });
+
+    it('logs ONE warn listing every file over 2 MiB, read and skipped, with sizes', async () => {
+      writeClass('Three', 'Account');
+      writeClass('Six', 'Contact');
+      const base = createNodeProjectFiles();
+      const files = createNodeProjectFiles({
+        statPath: async (p: string) => ({
+          ...(await base.statPath!(p))!,
+          size: p.endsWith('Three.cls') ? 3 * 1024 * 1024 : p.endsWith('Six.cls') ? 6 * 1024 * 1024 : 10
+        })
+      });
+      const l = logger();
+      const usage = await scanProjectUsage([join(root, 'force-app')], files, l);
+      expect(usage.standardObjects).toEqual(['account']);
+      expect(l.warn).toHaveBeenCalledTimes(1);
+      const message = (l.warn as jest.Mock).mock.calls[0][0] as string;
+      expect(message).toMatch(/^Large files in seed usage scan \(2\): /);
+      expect(message).toMatch(/Three\.cls \(3145728 bytes, read\)/);
+      expect(message).toMatch(/Six\.cls \(6291456 bytes, skipped\)/);
+    });
+
+    it.each([[1024 * 1024], [LARGE_FILE_WARN_BYTES]])('reads a %i byte file without a warn', async size => {
+      writeClass('Small', 'Account');
+      const l = logger();
+      const usage = await scanProjectUsage([join(root, 'force-app')], sized(size), l);
+      expect(usage.standardObjects).toContain('account');
+      expect(l.warn).not.toHaveBeenCalled();
+    });
   });
 
-  it.each([
-    ['with listFiles', createNodeProjectFiles],
-    ['without listFiles', createNodeProjectFilesNoList]
-  ])('skips a symlink whose target exceeds the size cap (%s)', async (_label, make) => {
-    write(
-      'force-app/classes/Real.cls',
-      'public class Real { void f(){ List<Account> a = [SELECT Name FROM Account]; } }'
-    );
-    write('force-app/classes/Real.cls-meta.xml', `<ApexClass ${NS}><apiVersion>62.0</apiVersion></ApexClass>`);
-    // Inside the source root (so containment passes) but not a component itself.
-    const big = join(root, 'force-app/other/big.txt');
-    mkdirSync(dirname(big), { recursive: true });
-    writeFileSync(
-      big,
-      `public class Big { void f(){ List<Contact> a = [SELECT Name FROM Contact]; } }${' '.repeat(MAX_FILE_BYTES)}`
-    );
-    if (!trySymlink(big, join(root, 'force-app/classes/Link.cls'))) return;
-    write('force-app/classes/Link.cls-meta.xml', `<ApexClass ${NS}><apiVersion>62.0</apiVersion></ApexClass>`);
-    const l = logger();
-    const usage = await scanProjectUsage([join(root, 'force-app')], make(), l);
-    expect(usage.standardObjects).toContain('account');
-    expect(usage.standardObjects).not.toContain('contact');
-    expect(l.warn).toHaveBeenCalledWith(expect.stringContaining('exceeds'));
-  });
+  it.each([['with listFiles', createNodeProjectFiles]])(
+    'skips a symlink whose target exceeds the size cap (%s)',
+    async (_label, make) => {
+      write(
+        'force-app/classes/Real.cls',
+        'public class Real { void f(){ List<Account> a = [SELECT Name FROM Account]; } }'
+      );
+      write('force-app/classes/Real.cls-meta.xml', `<ApexClass ${NS}><apiVersion>62.0</apiVersion></ApexClass>`);
+      // Inside the source root (so containment passes) but not a component itself.
+      const big = join(root, 'force-app/other/big.txt');
+      mkdirSync(dirname(big), { recursive: true });
+      writeFileSync(
+        big,
+        `public class Big { void f(){ List<Contact> a = [SELECT Name FROM Contact]; } }${' '.repeat(MAX_FILE_BYTES)}`
+      );
+      if (!trySymlink(big, join(root, 'force-app/classes/Link.cls'))) return;
+      write('force-app/classes/Link.cls-meta.xml', `<ApexClass ${NS}><apiVersion>62.0</apiVersion></ApexClass>`);
+      const l = logger();
+      const usage = await scanProjectUsage([join(root, 'force-app')], make(), l);
+      expect(usage.standardObjects).toContain('account');
+      expect(usage.standardObjects).not.toContain('contact');
+      expect(l.warn).toHaveBeenCalledWith(expect.stringMatching(/Link\.cls.*skipped/));
+    }
+  );
 
   it.each([['realPath'], ['statPath'], ['isPathInside']] as const)(
     'fails closed: reads no file when the host has readFile but no %s',
@@ -380,7 +479,12 @@ describe('scanProjectUsage loading', () => {
       );
       expect(readFile).not.toHaveBeenCalled();
       expect(usage.standardObjects).toEqual([]);
-      expect(l.warn).toHaveBeenCalledWith(expect.stringContaining('statPath/realPath/isPathInside'));
+      // A host without isPathInside cannot list-and-group files at all; the other two fail the read guard.
+      expect(l.warn).toHaveBeenCalledWith(
+        expect.stringContaining(
+          missing === 'isPathInside' ? 'listFiles/isPathInside' : 'statPath/realPath/isPathInside'
+        )
+      );
     }
   );
 
@@ -397,8 +501,7 @@ describe('scanProjectUsage loading', () => {
                 .filter(f => statSync(f).isFile())
             )
         })
-    ],
-    ['without listFiles', () => createNodeProjectFilesNoList()]
+    ]
   ])('symlink containment (%s)', (_label, make) => {
     const apexMeta = `<ApexClass ${NS}><apiVersion>62.0</apiVersion></ApexClass>`;
     const cls = (object: string): string =>
@@ -492,6 +595,65 @@ describe('scanProjectUsage loading', () => {
     expect(usage.customObjects).toEqual(['car__c']);
     // Cut: sorted after 'junk', beyond the cap.
     expect(usage.standardObjects).not.toContain('lead');
+    expect(usage.truncated).toBe(true);
+  });
+
+  it('ranks only object, field and .object files first: a nested .../objects/foo/b.cls is cut', async () => {
+    const fieldRel = 'force-app/main/default/objects/Foo__c/fields/Bar__c.field-meta.xml';
+    write(fieldRel, `<CustomField ${NS}><fullName>Bar__c</fullName><type>Text</type><length>9</length></CustomField>`);
+    write(
+      'force-app/zzz/objects/foo/b.cls',
+      'public class B { void f(){ List<Contact> a = [SELECT Name FROM Contact]; } }'
+    );
+    write('force-app/zzz/objects/foo/b.cls-meta.xml', `<ApexClass ${NS}><apiVersion>62.0</apiVersion></ApexClass>`);
+    const junk = Array.from({ length: MAX_SCAN_FILES - 2 }, (_, i) =>
+      join(root, `force-app/junk/f${String(i).padStart(6, '0')}.txt`)
+    );
+    // MAX_SCAN_FILES + 1 files, so one is cut. The nested .cls pair sorts after the junk, so if it does not
+    // rank first it is the one cut; if it ranked first (any file under an objects/ folder), junk would be cut.
+    const listed = [
+      join(root, 'force-app/zzz/objects/foo/b.cls'),
+      join(root, 'force-app/zzz/objects/foo/b.cls-meta.xml'),
+      ...junk,
+      join(root, fieldRel)
+    ];
+    expect(listed.length).toBe(MAX_SCAN_FILES + 1);
+    const usage = await scanProjectUsage(
+      [join(root, 'force-app')],
+      createNodeProjectFiles({ listFiles: async () => listed }),
+      logger()
+    );
+    expect(usage.customObjects).toContain('foo__c');
+    expect(usage.standardObjects).not.toContain('contact');
+  });
+
+  it.each([['/'], ['\\']])('over the cap, cuts the same file whichever separator the host uses (%s)', async sep => {
+    const p = (...parts: string[]): string => parts.join(sep);
+    // '/' sorts before '0' but '\\' sorts after it, so a raw-string sort would cut a different file for backslashes.
+    // On the slashed form, `force-app/dir/x.txt` < `force-app/dir0y.txt`, so dir0y is the one cut.
+    const junk = Array.from({ length: MAX_SCAN_FILES - 1 }, (_, i) =>
+      p('force-app', 'aaa', `f${String(i).padStart(6, '0')}.txt`)
+    );
+    const kept = p('force-app', 'dir', 'x.txt');
+    const cut = p('force-app', 'dir0y.txt');
+    const listed = [cut, ...junk, kept];
+    expect(listed.length).toBe(MAX_SCAN_FILES + 1);
+    // isPathInside says no to every file, so each file that survives the cap is seen exactly once and nothing is scanned.
+    const seen = new Set<string>();
+    await scanProjectUsage(
+      ['force-app'],
+      createNodeProjectFiles({
+        listFiles: async () => listed,
+        isPathInside: (_root, file) => {
+          seen.add(file);
+          return false;
+        }
+      }),
+      logger()
+    );
+    expect(seen.size).toBe(MAX_SCAN_FILES);
+    expect(seen.has(kept)).toBe(true);
+    expect(seen.has(cut)).toBe(false);
   });
 
   it('still picks up Workflow field refs on the listFiles path (virtual tree reads empty contents)', async () => {
@@ -553,13 +715,31 @@ describe('scanProjectUsage loading', () => {
       delete EXTRACTORS.WorkflowAlert;
     });
 
+    // The default virtual tree holds empty files, so SDR cannot split a Workflow into its children. Give it the
+    // real contents here: two components (parent + child) then share one path, which is what this block tests.
+    beforeEach(() => {
+      jest.spyOn(VirtualTreeContainer, 'fromFilePaths').mockImplementation(files => {
+        const dirs = new Map<string, Array<string | { name: string; data: Buffer }>>();
+        const add = (dir: string, child: string | { name: string; data: Buffer }): void => {
+          const children = dirs.get(dir) ?? [];
+          if (
+            !children.some(
+              c => (typeof c === 'string' ? c : c.name) === (typeof child === 'string' ? child : child.name)
+            )
+          )
+            children.push(child);
+          dirs.set(dir, children);
+        };
+        for (const f of files) {
+          add(dirname(f), { name: basename(f), data: readFileSync(f) });
+          for (let d = dirname(f); dirname(d) !== d; d = dirname(d)) add(dirname(d), basename(d));
+        }
+        return new VirtualTreeContainer([...dirs].map(([dirPath, children]) => ({ dirPath, children })));
+      });
+    });
+
     const scan = (readFile: (p: string) => Promise<string>, signal?: AbortSignal) =>
-      scanProjectUsage(
-        [join(root, 'force-app')],
-        createNodeProjectFiles({ readFile, listFiles: undefined }),
-        undefined,
-        signal
-      );
+      scanProjectUsage([join(root, 'force-app')], createNodeProjectFiles({ readFile }), undefined, signal);
     const counted = () => {
       const base = createNodeProjectFiles();
       return jest.fn(base.readFile!);
@@ -646,7 +826,7 @@ describe('scanProjectUsage loading', () => {
     expect(usage.customObjects).toEqual(['car__c']);
   });
 
-  it('warns and falls back to the node-fs scan when listFiles rejects', async () => {
+  it('warns and returns an empty usage when listFiles rejects', async () => {
     write('force-app/objects/Car__c/Car__c.object-meta.xml', `<CustomObject ${NS}/>`);
     const listFiles = jest.fn(async () => {
       throw new Error('walk failed');
@@ -656,9 +836,41 @@ describe('scanProjectUsage loading', () => {
     const usage = await scanProjectUsage([join(root, 'force-app')], createNodeProjectFiles({ listFiles }), l);
     expect(listFiles).toHaveBeenCalledTimes(1);
     expect(l.warn).toHaveBeenCalledWith(expect.stringContaining('walk failed'));
-    // Default scan: SDR gets plain paths, not a virtual tree.
-    expect(spy.mock.calls[0][0]).not.toHaveProperty('tree');
-    expect(usage.customObjects).toEqual(['car__c']);
+    expect(spy).not.toHaveBeenCalled();
+    expect(usage.customObjects).toEqual([]);
+    expect(usage.standardObjects).toEqual([]);
+  });
+
+  it('warns and returns an empty usage, without throwing, when the host has no listFiles', async () => {
+    write('force-app/objects/Car__c/Car__c.object-meta.xml', `<CustomObject ${NS}/>`);
+    const spy = jest.spyOn(ComponentSet, 'fromSource');
+    const l = logger();
+    const usage = await scanProjectUsage(
+      [join(root, 'force-app')],
+      createNodeProjectFiles({ listFiles: undefined }),
+      l
+    );
+    expect(l.warn).toHaveBeenCalledWith(expect.stringContaining('listFiles'));
+    expect(spy).not.toHaveBeenCalled();
+    expect(usage.customObjects).toEqual([]);
+  });
+
+  it('returns early when the signal aborts while listFiles is running', async () => {
+    write('force-app/objects/Car__c/Car__c.object-meta.xml', `<CustomObject ${NS}/>`);
+    const ac = new AbortController();
+    const listFiles = jest.fn(async () => {
+      ac.abort();
+      return [join(root, 'force-app/objects/Car__c/Car__c.object-meta.xml')];
+    });
+    const spy = jest.spyOn(ComponentSet, 'fromSource');
+    const usage = await scanProjectUsage(
+      [join(root, 'force-app')],
+      createNodeProjectFiles({ listFiles }),
+      undefined,
+      ac.signal
+    );
+    expect(spy).not.toHaveBeenCalled();
+    expect(usage.customObjects).toEqual([]);
   });
 
   it('drops an orphan -meta.xml (content file filtered out) instead of losing the scan', async () => {
@@ -774,10 +986,13 @@ describe('scanProjectUsage loading', () => {
     jest.spyOn(ComponentSet, 'fromSource').mockImplementation(() => {
       throw new Error('boom');
     });
+    write('force-app/objects/Car__c/Car__c.object-meta.xml', `<CustomObject ${NS}/>`);
     const l = logger();
     const usage = await scanProjectUsage(
       [join(root, 'force-app')],
-      createNodeProjectFiles({ listFiles: undefined }),
+      createNodeProjectFiles({
+        listFiles: async () => [join(root, 'force-app/objects/Car__c/Car__c.object-meta.xml')]
+      }),
       l
     );
     expect(usage.customObjects).toEqual([]);
@@ -865,6 +1080,68 @@ describe('scanProjectUsage memory, abort and caps', () => {
       expect(reads).toBeLessThan(40);
     });
 
+    describe('time budget', () => {
+      const writeClasses = (n: number): void => {
+        for (let i = 0; i < n; i++) {
+          write(`force-app/classes/C${i}.cls`, `public class C${i} { void f(){ x = [SELECT Name FROM Obj${i}__c]; } }`);
+          write(`force-app/classes/C${i}.cls-meta.xml`, `<ApexClass ${NS}><apiVersion>62.0</apiVersion></ApexClass>`);
+        }
+      };
+      const fakeLogger = (): any => ({ debug: jest.fn(), info: jest.fn(), warn: jest.fn(), error: jest.fn() });
+      let now: number;
+      beforeEach(() => {
+        now = 1_000_000;
+        jest.spyOn(Date, 'now').mockImplementation(() => now);
+      });
+      afterEach(() => jest.restoreAllMocks());
+
+      it('stops reading, keeps what it has and warns once when the budget runs out', async () => {
+        writeClasses(300);
+        const base = createNodeProjectFiles();
+        let reads = 0;
+        // Each class read takes 1 s of wall clock.
+        const readFile = async (p: string): Promise<string> => {
+          reads++;
+          const text = await base.readFile!(p);
+          now += 1000;
+          return text;
+        };
+        const log = fakeLogger();
+        const usage = await scanProjectUsage([join(root, 'force-app')], createNodeProjectFiles({ readFile }), log);
+        expect(SCAN_TIME_BUDGET_MS).toBe(5_000);
+        // 5 s of budget at 1 s a read, plus the reads already in flight (MAX_CONCURRENT_READS).
+        expect(reads).toBeLessThan(5 + 16 + 1);
+        expect(usage.customObjects.length).toBeGreaterThan(0);
+        expect(usage.customObjects.length).toBeLessThan(300);
+        expect(log.warn).toHaveBeenCalledTimes(1);
+        expect(log.warn).toHaveBeenCalledWith(expect.stringMatching(/time budget.*of 300/));
+        expect(usage.truncated).toBe(true);
+      });
+
+      it('starts the budget after file listing: a slow listing does not cut the scan', async () => {
+        writeClasses(20);
+        const base = createNodeProjectFiles();
+        const listFiles = async (roots: string[], limit?: number): Promise<string[]> => {
+          now += 10 * SCAN_TIME_BUDGET_MS;
+          return base.listFiles!(roots, limit);
+        };
+        const log = fakeLogger();
+        const usage = await scanProjectUsage([join(root, 'force-app')], createNodeProjectFiles({ listFiles }), log);
+        expect(usage.customObjects).toHaveLength(20);
+        expect(usage.truncated).toBe(false);
+        expect(log.warn).not.toHaveBeenCalled();
+      });
+
+      it('scans everything and does not warn when under budget', async () => {
+        writeClasses(20);
+        const log = fakeLogger();
+        const usage = await scanProjectUsage([join(root, 'force-app')], createNodeProjectFiles(), log);
+        expect(usage.customObjects).toHaveLength(20);
+        expect(usage.truncated).toBe(false);
+        expect(log.warn).not.toHaveBeenCalled();
+      });
+    });
+
     it('counts how often source names each object, never from Profile or PermissionSet', async () => {
       write(
         'force-app/classes/C.cls',
@@ -903,4 +1180,77 @@ describe('scanProjectUsage memory, abort and caps', () => {
       ]);
     });
   }
+});
+
+// String fixtures only: these helpers must not depend on the platform's node:path.
+describe('seed scan path helpers (host-native paths, either separator)', () => {
+  describe('isObjectFile', () => {
+    it.each([
+      'force-app/main/default/objects/Foo__c/fields/Bar__c.field-meta.xml',
+      'C:\\p\\force-app\\objects\\Foo__c\\Foo__c.object-meta.xml',
+      'C:\\p/objects\\Foo__c\\fields/Bar__c.field-meta.xml',
+      'force-app/objects/Foo__c.object'
+    ])('ranks %s first', f => {
+      expect(isObjectFile(f)).toBe(true);
+    });
+
+    it.each([
+      'a/objects/foo/b.cls',
+      'a\\objects\\foo\\b.cls',
+      'force-app/lwc/objects/x/x.js',
+      'force-app/objects/Foo__c/Foo__c.object-meta.xml.bak',
+      'force-app/objects/Foo__c/listViews/All.listView-meta.xml'
+    ])('does not rank %s first', f => {
+      expect(isObjectFile(f)).toBe(false);
+    });
+  });
+
+  describe('dropOrphanMeta', () => {
+    it('keeps a -meta.xml whose content file is listed and drops one whose content file is gone (backslashes)', () => {
+      const files = [
+        'C:\\p\\classes\\Keep.cls',
+        'C:\\p\\classes\\Keep.cls-meta.xml',
+        'C:\\p\\classes\\Gone.cls-meta.xml'
+      ];
+      expect(dropOrphanMeta(files)).toEqual(files.slice(0, 2));
+    });
+
+    it('matches a content file and its meta file even when their separators differ', () => {
+      const files = ['C:\\p\\classes/Mix.cls', 'C:\\p\\classes\\Mix.cls-meta.xml'];
+      expect(dropOrphanMeta(files)).toEqual(files);
+    });
+
+    it('keeps a static resource whose content is a file or a folder, drops one with no content (backslashes)', () => {
+      const files = [
+        'C:\\p\\staticresources\\File.resource-meta.xml',
+        'C:\\p\\staticresources\\File.zip',
+        'C:\\p\\staticresources\\Dir.resource-meta.xml',
+        'C:\\p\\staticresources\\Dir\\inner\\a.txt',
+        'C:\\p\\staticresources\\None.resource-meta.xml'
+      ];
+      expect(dropOrphanMeta(files)).toEqual(files.slice(0, 4));
+    });
+
+    it('works with forward slashes too', () => {
+      const files = ['/p/classes/Keep.cls', '/p/classes/Keep.cls-meta.xml', '/p/classes/Gone.cls-meta.xml'];
+      expect(dropOrphanMeta(files)).toEqual(files.slice(0, 2));
+    });
+  });
+
+  describe('resolveDir', () => {
+    afterEach(() => jest.restoreAllMocks());
+
+    it('splits by sub-directory on either separator and hands the host its own paths back', () => {
+      jest.spyOn(ComponentSet, 'fromSource').mockImplementation(() => {
+        throw new Error('boom');
+      });
+      const warn = jest.fn();
+      const logger: any = { debug: jest.fn(), info: jest.fn(), warn, error: jest.fn() };
+      const files = ['C:\\p\\a\\x.txt', 'C:\\p/b/y.txt'];
+      expect(resolveDir('C:\\p', files, logger, new Error('first'))).toEqual([]);
+      // Each leaf directory is named exactly as the host spelled it: no normalizing, no platform separator.
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('Skipping C:\\p\\a '));
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('Skipping C:\\p/b '));
+    });
+  });
 });

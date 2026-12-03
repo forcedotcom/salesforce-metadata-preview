@@ -170,6 +170,30 @@ describe('writeSeedRecords', () => {
     expect(logger.warn).toHaveBeenCalledWith('Seed Car__c first error: bad value');
   });
 
+  it('scrubs secrets from the first error in the log', async () => {
+    const connection = {
+      sobject: () => ({
+        create: jest.fn(async (records: unknown[]) =>
+          records.map(() => ({ success: false, errors: [{ message: 'bad url https://x/?sid=SECRET123 end' }] }))
+        )
+      })
+    } as unknown as Connection;
+    const logger = createStubLogger();
+    const objects = [obj('Car__c')];
+    await writeSeedRecords(
+      connection,
+      planSeedOrder(objects),
+      new Map(objects.map(o => [o.name, o])),
+      new Map(Object.entries({ Car__c: rows('a') })),
+      options,
+      logger
+    );
+    const logged = (logger.warn as jest.Mock).mock.calls.map(c => String(c[0])).join('\n');
+    expect(logged).toContain('Seed Car__c first error:');
+    expect(logged).not.toContain('SECRET123');
+    expect(logged).toContain('sid=');
+  });
+
   it('saves in chunks of 200 with allOrNone off', async () => {
     const names = Array.from({ length: 450 }, (_, i) => `n${i}`);
     const { calls, results } = await run([obj('Car__c')], { Car__c: rows(...names) });
@@ -281,6 +305,8 @@ describe('writeSeedRecords', () => {
     );
     expect(calls).toHaveLength(1);
     expect(results[0].inserted).toBe(200);
+    // The 250 rows never sent count as failed, so inserted + failed adds up to the 450 generated.
+    expect(results[0].failed).toBe(250);
   });
 
   it('does nothing when already aborted', async () => {
@@ -598,6 +624,27 @@ describe('restricted picklist retries', () => {
       expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('X: nope'));
     });
 
+    it('does not log Linked when every update fails, and logs the count when some succeed', async () => {
+      const objects = cycle();
+      const link = async (updateImpl: Parameters<typeof withUpdate>[0]) => {
+        const { connection } = withUpdate(updateImpl);
+        const logger = createStubLogger();
+        await writeSeedRecords(
+          connection,
+          planSeedOrder(objects),
+          new Map(objects.map(o => [o.name, o])),
+          new Map(Object.entries({ A: rows('a1', 'a2', 'a3'), B: rows('b1') })),
+          options,
+          logger
+        );
+        return (logger.info as jest.Mock).mock.calls.map(c => String(c[0])).filter(m => m.startsWith('Linked'));
+      };
+      expect(await link(c => c.records.map(() => ({ success: false, errors: [{ message: 'nope' }] })))).toEqual([]);
+      expect(await link(c => c.records.map((_, i) => (i === 0 ? { success: true } : { success: false })))).toEqual([
+        'Linked 1 A.B__c row(s) to B'
+      ]);
+    });
+
     it('survives a thrown update', async () => {
       const { connection } = withUpdate(() => {
         throw new Error('boom');
@@ -719,18 +766,52 @@ describe('restricted picklist retries', () => {
       expect(results[0].failed).toBe(1);
     });
 
-    it('retries a thrown network error, then records it without throwing', async () => {
-      const err = Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' });
+    it.each([
+      ['ECONNRESET', 'read ECONNRESET'],
+      ['ETIMEDOUT', 'read ETIMEDOUT'],
+      [undefined, 'socket hang up'],
+      ['ERROR_HTTP_503', 'Service Unavailable']
+    ])('does not resend an insert that threw %s (%s), and records it without throwing', async (code, message) => {
+      const err = Object.assign(new Error(message), { code });
       const { connection, calls } = conn(() => err);
       const { results } = await go(connection, rows('1', '2'));
-      expect(calls).toHaveLength(2);
-      expect(results[0]).toMatchObject({ inserted: 0, failed: 2, firstErrorCode: 'ECONNRESET' });
+      expect(calls).toHaveLength(1);
+      expect(sleep).not.toHaveBeenCalled();
+      expect(results[0]).toMatchObject({ inserted: 0, failed: 2, ...(code && { firstErrorCode: code }) });
     });
 
-    it('recovers when a thrown error clears', async () => {
-      const { connection } = conn((_o, _r, n) => (n === 1 ? new Error('socket hang up') : [ok('a')]));
-      const { results } = await go(connection, rows('1'));
-      expect(results[0]).toMatchObject({ inserted: 1, failed: 0 });
+    it.each(['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN'])(
+      'resends an insert once when it threw %s (it never reached the org)',
+      async code => {
+        const err = Object.assign(new Error(`connect ${code}`), { code });
+        const { connection, calls } = conn((_o, _r, n) => (n === 1 ? err : [ok('a'), ok('b')]));
+        const { results } = await go(connection, rows('1', '2'));
+        expect(calls.map(c => c.op)).toEqual(['create', 'create']);
+        expect(results[0]).toMatchObject({ inserted: 2, failed: 0 });
+      }
+    );
+
+    it('logs a thrown insert as an unknown outcome, apart from a rejected row', async () => {
+      const thrown = conn(() => new Error('socket hang up'));
+      const a = await go(thrown.connection, rows('1', '2'));
+      expect(a.logger.warn).toHaveBeenCalledWith(expect.stringContaining('may exist in the org'));
+      expect(a.logger.warn).toHaveBeenCalledWith(expect.stringContaining('2 row(s)'));
+
+      const rejected = conn(() => [{ success: false, errors: [{ message: 'bad', statusCode: 'X' }] }]);
+      const b = await go(rejected.connection, rows('1'));
+      expect(b.logger.warn).not.toHaveBeenCalledWith(expect.stringContaining('may exist in the org'));
+    });
+
+    it('still retries an update that threw, and a rejected transient insert', async () => {
+      const upd = conn((_o, _r, n) => (n === 1 ? new Error('socket hang up') : [ok('id1')]));
+      const a = await go(upd.connection, rows('1'), { updateIds: new Map([['Car__c', ['id1']]]) });
+      expect(upd.calls.map(c => c.op)).toEqual(['update', 'update']);
+      expect(a.results[0]).toMatchObject({ updated: 1, failed: 0 });
+
+      const rej = conn((_o, _r, n) => (n === 1 ? [lock] : [ok('a')]));
+      const b = await go(rej.connection, rows('1'));
+      expect(rej.calls.map(c => c.op)).toEqual(['create', 'create']);
+      expect(b.results[0]).toMatchObject({ inserted: 1, failed: 0 });
     });
 
     it('stops retrying when aborted', async () => {
@@ -746,7 +827,6 @@ describe('restricted picklist retries', () => {
     it('classifies transient errors', () => {
       for (const [code, msg] of [
         ['UNABLE_TO_LOCK_ROW', 'x'],
-        ['REQUEST_LIMIT_EXCEEDED', 'x'],
         ['ETIMEDOUT', 'x'],
         ['ERROR_HTTP_503', 'x'],
         [undefined, 'Request timed out'],
@@ -755,6 +835,8 @@ describe('restricted picklist retries', () => {
         expect(isTransientError(code, msg)).toBe(true);
       for (const [code, msg] of [
         ['REQUIRED_FIELD_MISSING', 'missing'],
+        // An org-wide limit stops the run (LIMIT_CODES); it is never retried.
+        ['REQUEST_LIMIT_EXCEEDED', 'x'],
         ['ERROR_HTTP_404', 'nf'],
         [undefined, 'Apex trigger X caused an unexpected exception']
       ] as const)
@@ -798,6 +880,43 @@ describe('restricted picklist retries', () => {
         { op: 'create', rows: [{ Name: 'c' }] }
       ]);
       expect(results[0]).toMatchObject({ inserted: 1, updated: 2, failed: 0, ids: ['id1', 'id2', 'new0'] });
+      expect(results[0].records[0]).toEqual({ id: 'id1', values: { Name: 'a' } });
+    });
+
+    it('sends no record type or lookups on an update, but still sends them on an insert', async () => {
+      const Parent = obj('Parent');
+      const Car = obj('Car__c', [{ field: 'Main__c', target: 'Parent', required: true }], {
+        userReferences: ['Driver__c'],
+        recordTypeIds: ['012A', '012B']
+      });
+      const calls: Array<{ op: string; rows: Array<Record<string, unknown>> }> = [];
+      const connection = {
+        sobject: () => ({
+          update: jest.fn(async (recs: Array<Record<string, unknown>>) => {
+            calls.push({ op: 'update', rows: recs });
+            return recs.map(r => ({ success: true, id: r.Id }));
+          }),
+          create: jest.fn(async (recs: Array<Record<string, unknown>>) => {
+            calls.push({ op: 'create', rows: recs });
+            return recs.map((_r, i) => ({ success: true, id: `new${i}` }));
+          })
+        })
+      } as unknown as Connection;
+      const results = await writeSeedRecords(
+        connection,
+        planSeedOrder([Parent, Car]),
+        new Map([
+          ['Parent', Parent],
+          ['Car__c', Car]
+        ]),
+        new Map([['Car__c', rows('a', 'b')]]),
+        { ...options, knownIds: new Map([['Parent', ['P1']]]), updateIds: new Map([['Car__c', ['id1']]]) },
+        createStubLogger()
+      );
+      expect(calls).toEqual([
+        { op: 'update', rows: [{ Id: 'id1', Name: 'a' }] },
+        { op: 'create', rows: [{ Name: 'b', Driver__c: '005U', RecordTypeId: '012B', Main__c: 'P1' }] }
+      ]);
       expect(results[0].records[0]).toEqual({ id: 'id1', values: { Name: 'a' } });
     });
 
@@ -964,7 +1083,7 @@ describe('short result arrays, timeout and org limits', () => {
     expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('2 retried row(s) got no result'));
   });
 
-  it('timeout writes no plan: onObjectWritten is not called once aborted', async () => {
+  it('calls onObjectWritten for rows inserted before an abort', async () => {
     const ctl = new AbortController();
     const { connection } = connectionWith(async (_o, recs) => {
       ctl.abort();
@@ -982,7 +1101,8 @@ describe('short result arrays, timeout and org limits', () => {
       }
     );
     expect(results[0].inserted).toBe(1);
-    expect(onObjectWritten).not.toHaveBeenCalled();
+    expect(onObjectWritten).toHaveBeenCalledTimes(1);
+    expect(onObjectWritten).toHaveBeenCalledWith(expect.objectContaining({ object: 'A', inserted: 1 }));
   });
 
   it.each(['STORAGE_LIMIT_EXCEEDED', 'REQUEST_LIMIT_EXCEEDED'])(
@@ -1020,6 +1140,8 @@ describe('short result arrays, timeout and org limits', () => {
     const { results } = await write(connection, [obj('A')], { A: many });
     expect(calls).toHaveLength(1);
     expect(results[0].inserted).toBe(0);
+    // 200 failed in the sent chunk, 250 never sent: all 450 are counted.
+    expect(results[0].failed).toBe(450);
   });
 
   it('treats a thrown limit error as a limit and does not retry picklist rows', async () => {

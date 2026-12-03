@@ -11,7 +11,6 @@ const deleteAllMock = jest.fn();
 const hasValidPreviewOrgMock = jest.fn();
 
 jest.mock('@salesforce/metadata-preview-core', () => ({
-  SEED_PLAN_DIR: '.seed-plan',
   PreviewEngine: jest.fn().mockImplementation(() => ({
     preview: previewMock,
     findPlugin: findPluginMock,

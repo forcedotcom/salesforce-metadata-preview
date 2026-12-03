@@ -1,5 +1,7 @@
 import * as path from 'node:path';
-import { SEED_PLAN_DIR } from '@salesforce/metadata-preview-core';
+
+/** Folder under the project root that holds the seed plan files. Given to the SDK as `IProjectFiles.seedPlanDir`. */
+export const SEED_PLAN_DIR = '.seed-plan';
 
 /**
  * True only for a path inside `<projectRoot>/.seed-plan/` (the previewer writes

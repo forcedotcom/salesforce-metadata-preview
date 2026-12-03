@@ -2,8 +2,9 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import * as vscode from 'vscode';
-import { SEED_PLAN_DIR } from '@salesforce/metadata-preview-core';
+import { ILogger, readSeedPlanFile, writeSeedPlanFile } from '@salesforce/metadata-preview-core';
 import { VSCodeProjectFiles } from '../../src/adapters/vscodeProjectFiles';
+import { SEED_PLAN_DIR } from '../../src/seedPlanPath';
 
 /** Directory symlink (junction on Windows, which needs no privilege). False when the OS refuses (EPERM): the test then skips. */
 const tryLink = (target: string, link: string): boolean => {
@@ -113,6 +114,47 @@ describe('VSCodeProjectFiles.writeFile on a real temp dir', () => {
     await files.writeFile(target, '*\n', { exclusive: true });
     await expect(files.writeFile(target, 'other', { exclusive: true })).rejects.toMatchObject({ code: 'EEXIST' });
     expect(fs.readFileSync(target, 'utf8')).toBe('*\n');
+  });
+
+  describe('parent directory swapped for a symlink between the check and the temp write', () => {
+    afterEach(() => jest.restoreAllMocks());
+
+    it('removes the temp file, rejects, and leaves nothing outside the root', async () => {
+      const outside = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'vscode-pf-race-')));
+      try {
+        const dir = path.join(root, '.seed-plan');
+        const target = path.join(dir, 'Account.json');
+        const realWrite = fs.promises.writeFile.bind(fs.promises);
+        let linked = false;
+        // The directory check has passed; swap the folder for a link to `outside` just before the temp write.
+        jest.spyOn(fs.promises, 'writeFile').mockImplementation(async (file, ...rest) => {
+          if (!linked && String(file).endsWith('.tmp')) {
+            fs.renameSync(dir, `${dir}.real`);
+            linked = tryLink(outside, dir);
+            if (!linked) fs.renameSync(`${dir}.real`, dir); // OS refused the link: the test then skips
+          }
+          return realWrite(file, ...(rest as [any]));
+        });
+        const outcome = await new VSCodeProjectFiles().writeFile(target, 'x').then(
+          () => 'written',
+          () => 'rejected'
+        );
+        if (!linked) return;
+        expect(outcome).toBe('rejected');
+        expect(fs.readdirSync(outside)).toEqual([]);
+      } finally {
+        fs.rmSync(outside, { recursive: true, force: true });
+      }
+    });
+
+    // O_NOFOLLOW is undefined on Windows; there only the re-verify guards the write.
+    (fs.constants.O_NOFOLLOW === undefined ? it.skip : it)('opens the temp file with O_NOFOLLOW', async () => {
+      const spy = jest.spyOn(fs.promises, 'writeFile');
+      await new VSCodeProjectFiles().writeFile(path.join(root, 'a.json'), 'x');
+      const flag = spy.mock.calls.find(c => String(c[0]).endsWith('.tmp'))?.[2] as { flag: number };
+      expect(flag.flag & fs.constants.O_NOFOLLOW).toBe(fs.constants.O_NOFOLLOW);
+      expect(flag.flag & fs.constants.O_EXCL).toBe(fs.constants.O_EXCL);
+    });
   });
 
   it('refuses a path in a second workspace folder', async () => {
@@ -227,7 +269,7 @@ describe('VSCodeProjectFiles.deleteFile on a real temp dir', () => {
     expect(fs.readdirSync(path.join(root, '.seed-plan')).sort()).toEqual(['.gitignore', 'lead.json']);
   });
 
-  it("accepts a plan file in a folder named exactly like core's SEED_PLAN_DIR (guards against drift)", async () => {
+  it('accepts a plan file in the folder the host gives as seedPlanDir (guards against drift)', async () => {
     const dir = path.join(root, SEED_PLAN_DIR);
     fs.mkdirSync(dir, { recursive: true });
     fs.writeFileSync(path.join(dir, 'account.json'), '{}');
@@ -306,5 +348,48 @@ describe('VSCodeProjectFiles.deleteFile on a real temp dir', () => {
     } finally {
       spy.mockRestore();
     }
+  });
+});
+
+describe('core seed plan files through the real VS Code host', () => {
+  let root: string;
+  const logger = (): ILogger => {
+    const l: ILogger = {
+      debug: jest.fn(),
+      info: jest.fn(),
+      warn: jest.fn(),
+      error: jest.fn(),
+      child: () => l
+    };
+    return l;
+  };
+
+  beforeEach(() => {
+    root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'vscode-pf-plan-')));
+    (vscode.workspace as any).workspaceFolders = [{ uri: { fsPath: root } }];
+  });
+  afterEach(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  it('writes a seed plan through the real VS Code host', async () => {
+    const log = logger();
+    const files = new VSCodeProjectFiles();
+    const plan = {
+      object: 'Account',
+      orgId: '00D000000000001AAA',
+      fingerprint: 'abc',
+      records: [{ id: '001000000000001AAA', values: { Name: 'a' } }]
+    };
+
+    const ok = await writeSeedPlanFile(files, root, plan, log);
+    expect(ok).toBe(true);
+
+    expect(log.warn).not.toHaveBeenCalled();
+    expect(fs.existsSync(path.join(root, SEED_PLAN_DIR, 'account.json'))).toBe(true);
+    expect(fs.existsSync(path.join(root, SEED_PLAN_DIR, '.gitignore'))).toBe(true);
+    expect(await readSeedPlanFile(files, root, 'Account', log)).toMatchObject({
+      object: 'Account',
+      orgId: plan.orgId,
+      records: plan.records
+    });
   });
 });

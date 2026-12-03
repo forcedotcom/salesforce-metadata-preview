@@ -1,6 +1,6 @@
 import { Connection } from '@salesforce/core';
 import { ILogger } from '../../../../sdk/logger';
-import { messageOf } from '../../../utils/utils';
+import { messageOf, scrubSecrets } from '../../../utils/utils';
 import { SeedPlan } from './seedPlanner';
 import { SeedObject, SeedRecord, SeedReference } from './seedTypes';
 
@@ -25,7 +25,6 @@ const BASE_DELAY_MS = 500;
 /** Error codes that are worth another try. */
 const TRANSIENT_CODES = new Set([
   'UNABLE_TO_LOCK_ROW',
-  'REQUEST_LIMIT_EXCEEDED',
   'ECONNRESET',
   'ETIMEDOUT',
   'ECONNREFUSED',
@@ -38,7 +37,14 @@ const TRANSIENT_HTTP_RE = /^ERROR_HTTP_5\d\d$/;
 const TRANSIENT_TEXT_RE =
   /\b(?:ECONNRESET|ETIMEDOUT|ECONNREFUSED|EAI_AGAIN)\b|socket hang up|timed? ?out|UNABLE_TO_LOCK_ROW|REQUEST_LIMIT_EXCEEDED/i;
 
-/** True for failures that may succeed on a later try: row locks, API limits, timeouts, network errors, HTTP 5xx. */
+/** Thrown codes that mean the call never reached the org, so a thrown insert with one of them is safe to resend. */
+const CONNECT_TIME_CODES = new Set(['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN']);
+
+/**
+ * True for failures that may succeed on a later try: row locks, API limits, timeouts, network errors, HTTP 5xx.
+ * A rejected row is resent on this; a thrown insert is not (see {@link RowOutcome}), because the rows may exist,
+ * unless the call never connected ({@link CONNECT_TIME_CODES}).
+ */
 export const isTransientError = (code: string | undefined, message: string): boolean =>
   (code !== undefined && (TRANSIENT_CODES.has(code) || TRANSIENT_HTTP_RE.test(code))) ||
   TRANSIENT_TEXT_RE.test(message);
@@ -107,7 +113,10 @@ export interface WriteOptions {
   baseDelayMs?: number;
   /** Injectable for tests. */
   sleep?: (ms: number) => Promise<void>;
-  /** Called right after each object's writes finish (only when at least one row went in). */
+  /**
+   * Called right after each object's writes finish (only when at least one row was inserted or updated),
+   * also when the run was stopped part way, so rows already written reach the plan file.
+   */
   onObjectWritten?: (result: SeedWriteResult) => void | Promise<void>;
   /** Checked before each object and each chunk; on abort the writer stops and returns the partial results. */
   signal?: AbortSignal;
@@ -271,6 +280,16 @@ const isRewriteRetry = (o: { result?: SaveResultLike }, options: WriteOptions, c
       e.fields?.some(n => ctx.refs.some(ref => ref.field === n) || ctx.object.fields.some(f => f.name === n))
     ));
 
+/**
+ * The row for an update by stored id: no `RecordTypeId`, user lookup or planned lookup, so an update never
+ * rewrites the record's record type or relationships. The full row is kept for an insert (a stored id the
+ * org no longer has is inserted instead).
+ */
+function forUpdate(row: SeedRecord, ctx: RewriteContext): SeedRecord {
+  const skip = new Set(['RecordTypeId', ...(ctx.object.userReferences ?? []), ...ctx.refs.map(r => r.field)]);
+  return Object.fromEntries(Object.entries(row).filter(([name]) => !skip.has(name)));
+}
+
 /** The changed row to resend for a rejected row, or undefined when nothing can change. */
 function rewriteRow(
   row: SeedRecord,
@@ -300,11 +319,14 @@ type RowOutcome =
       limit?: string;
       /** The org returned no result for this row. */
       noResult?: boolean;
+      /** The insert call threw after it may have reached the org, so the rows may exist. Never resent. */
+      unknown?: boolean;
     };
 
 /**
  * One insert or update call with `allOrNone: false`, mapped to one outcome per sent
- * row. A thrown call fails every row with the thrown error; a row the org returned
+ * row. A thrown call fails every row with the thrown error (an insert that threw is
+ * tagged `unknown`: the rows may exist in the org, unless it failed to connect); a row the org returned
  * no result for fails too (so leftover rows are never dropped silently). Never throws.
  */
 async function save(
@@ -330,7 +352,8 @@ async function save(
   } catch (error) {
     const message = messageOf(error);
     const limit = limitCodeOfThrown(error);
-    return rows.map(() => ({ ok: false, code: codeOf(error), message, text: message, limit }));
+    const unknown = (op === 'insert' && !CONNECT_TIME_CODES.has(codeOf(error) ?? '')) || undefined;
+    return rows.map(() => ({ ok: false, code: codeOf(error), message, text: message, limit, unknown }));
   }
 }
 
@@ -350,8 +373,10 @@ async function save(
  *   A row rejected as REQUIRED_FIELD_MISSING or FIELD_FILTER_VALIDATION_EXCEPTION
  *   on named fields is changed (see `degrade`) and resent. All of these share the
  *   same retry budget.
- * - A row that failed with a transient error ({@link isTransientError}) is resent once
- *   ({@link WRITE_RETRIES}) after a short wait.
+ * - A row the org rejected with a transient error ({@link isTransientError}), or an update call
+ *   that threw one, is resent once ({@link WRITE_RETRIES}) after a short wait. An insert call
+ *   that threw is never resent, because its rows may already exist. The one exception is a
+ *   connect-time failure (ECONNREFUSED, ENOTFOUND, EAI_AGAIN): the call never reached the org.
  * - Rows with a stored id (`updateIds`) are updated by id; the rest are inserted.
  *   Nothing is ever deleted. `knownIds` (kept rows) stay available as lookup targets.
  * - Every row failure is recorded in `failures` with its error code and message;
@@ -368,6 +393,8 @@ async function save(
  *
  * `options.signal` stops the run between objects, chunks and retries; the partial
  * results so far are returned (an in-flight insert call is not interrupted).
+ * `onObjectWritten` still fires for the object that was being written when the run stopped.
+ * A create call that throws counts all its rows as failed, though they may exist in the org.
  */
 export async function writeSeedRecords(
   connection: Connection,
@@ -475,23 +502,29 @@ export async function writeSeedRecords(
         );
       }
     }
+    // Rows never sent because a limit or an abort stopped the loop count as failed, like a skipped object's rows.
+    const unsent = rows.length - result.inserted - result.updated - result.failed;
+    if (unsent > 0) {
+      result.failed += unsent;
+      result.firstError ??= limit.hit ? `Skipped: ${limit.hit}` : 'Stopped before the row was sent';
+    }
 
     // Kept rows (not rewritten this run) stay available as lookup targets next to the written ones.
     // An id whose update failed is still a live record, so it stays; only updated ids are replaced
     // (they are back in `result.ids`).
     ids.set(name, [...(ids.get(name) ?? []).filter(id => !result.ids.includes(id)), ...result.ids]);
     results.push(result);
-    if (result.inserted + result.updated > 0 && !options.signal?.aborted) {
+    if (result.inserted + result.updated > 0) {
       try {
         await options.onObjectWritten?.(result);
       } catch (error) {
-        logger.warn(`Seed callback for ${name} failed: ${messageOf(error)}`);
+        logger.warn(`Seed callback for ${name} failed: ${scrubSecrets(messageOf(error))}`);
       }
     }
     logger.info(
       `Seeded ${name}: ${result.inserted} inserted, ${result.updated > 0 ? `${result.updated} updated, ` : ''}${result.failed} failed`
     );
-    if (result.firstError) logger.warn(`Seed ${name} first error: ${result.firstError}`);
+    if (result.firstError) logger.warn(`Seed ${name} first error: ${scrubSecrets(result.firstError)}`);
   }
 
   if (limit.hit) logger.warn(`Seeding stopped: ${limit.hit}`);
@@ -501,12 +534,14 @@ export async function writeSeedRecords(
 
 /**
  * Save one chunk of rows (insert, or update by stored id) and report each row once.
- * Only rejected rows are resent, so nothing is created twice:
+ * Only rows the org reported as not saved (or whose call never connected) are resent. That keeps
+ * duplicates unlikely; it cannot rule them out (for example a response lost after the org committed):
  * - a rejected row that can be changed (restricted picklist, duplicate, or a degradable
  *   required-field or filter error) is resent up to {@link MAX_PICKLIST_RETRIES} times
  *   with the change applied (see {@link rewriteRow}); a row that cannot change is not resent;
  * - a transient failure ({@link isTransientError}) is retried up to {@link WRITE_RETRIES} time
- *   after `baseDelayMs`.
+ *   after `baseDelayMs`, except for an insert call that threw after it may have reached the org
+ *   (unknown outcome, never resent; a connect-time failure is resent).
  * An org-wide limit (`limit.hit`) or an abort stops retrying; rows still pending then fail
  * with their last error. Never throws.
  */
@@ -560,21 +595,31 @@ async function writeChunk(
       pending = resend;
       if (pending.length === 0) break;
     }
-    const sent = pending.map(r => (op === 'update' ? { Id: updateIds[r.index], ...r.values } : r.values));
+    const sent = pending.map(r =>
+      op === 'update' ? { Id: updateIds[r.index], ...forUpdate(r.values, ctx) } : r.values
+    );
     const outcomes = await save(connection, object.name, op, sent);
     const missing = outcomes.filter(o => !o.ok && o.noResult).length;
     if (missing > 0) logger.warn(`Seed ${object.name}: ${missing} ${first ? '' : 'retried '}row(s) got no result`);
+    const unknown = outcomes.filter(o => !o.ok && o.unknown).length;
+    if (unknown > 0)
+      logger.warn(
+        `Seed ${object.name}: insert call threw, ${unknown} ${first ? '' : 'retried '}row(s) may exist in the org and are not resent`
+      );
     const next: Pending[] = [];
     outcomes.forEach((o, i) => {
       const row = pending[i];
       if (o.ok) {
-        done.push({ index: row.index, report: () => report.accept(o.id, row.values) });
+        done.push({
+          index: row.index,
+          report: () => report.accept(o.id, op === 'update' ? forUpdate(row.values, ctx) : row.values)
+        });
         return;
       }
       if (o.limit) limit.hit ??= o.limit;
       if (!o.limit && isRewriteRetry(o, options, ctx) && row.rewriteTries < MAX_PICKLIST_RETRIES) {
         next.push({ ...row, rewriteTries: row.rewriteTries + 1, last: o });
-      } else if (!o.limit && row.transientTries < WRITE_RETRIES && isTransientError(o.code, o.message)) {
+      } else if (!o.limit && !o.unknown && row.transientTries < WRITE_RETRIES && isTransientError(o.code, o.message)) {
         next.push({ ...row, transientTries: row.transientTries + 1, last: o });
       } else {
         failWith(row.index, o);
@@ -615,14 +660,17 @@ async function linkDeferred(
         [ref.field]: self ? targets[i + 1] : targets[i % targets.length]
       }));
       let firstError: string | undefined;
+      let linkedHere = 0;
       for (let start = 0; start < rows.length; start += CHUNK_SIZE) {
         if (options.signal?.aborted) return;
         const chunk = rows.slice(start, start + CHUNK_SIZE);
         try {
           const saved = await update(connection, ref.object, chunk);
           for (const r of saved) {
-            if (r.success) result.linked = (result.linked ?? 0) + 1;
-            else {
+            if (r.success) {
+              result.linked = (result.linked ?? 0) + 1;
+              linkedHere++;
+            } else {
               result.linkFailed = (result.linkFailed ?? 0) + 1;
               firstError ??= errorText(r);
             }
@@ -632,8 +680,8 @@ async function linkDeferred(
           firstError ??= messageOf(error);
         }
       }
-      logger.info(`Linked ${ref.object}.${ref.field} to ${ref.target}`);
-      if (firstError) logger.warn(`Seed link ${ref.object}.${ref.field} first error: ${firstError}`);
+      if (linkedHere > 0) logger.info(`Linked ${linkedHere} ${ref.object}.${ref.field} row(s) to ${ref.target}`);
+      if (firstError) logger.warn(`Seed link ${ref.object}.${ref.field} first error: ${scrubSecrets(firstError)}`);
     }
   }
 }

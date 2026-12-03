@@ -11,6 +11,7 @@ const isPathInside = (root: string, file: string): boolean => {
 export const createNodeProjectFiles = (overrides: Partial<IProjectFiles> = {}): IProjectFiles => ({
   getSourcePaths: async () => ({ fsPaths: [] }),
   listPermissionSets: async () => [],
+  seedPlanDir: '.seed-plan',
   readFile: p => fs.promises.readFile(p, 'utf8'),
   writeFile: async (p, c) => {
     fs.mkdirSync(path.dirname(p), { recursive: true });
@@ -72,7 +73,3 @@ export const createNodeProjectFiles = (overrides: Partial<IProjectFiles> = {}): 
   },
   ...overrides
 });
-
-/** Same host without `listFiles`, so scans take the default node-fs path in SDR. */
-export const createNodeProjectFilesNoList = (overrides: Partial<IProjectFiles> = {}): IProjectFiles =>
-  createNodeProjectFiles({ listFiles: undefined, ...overrides });

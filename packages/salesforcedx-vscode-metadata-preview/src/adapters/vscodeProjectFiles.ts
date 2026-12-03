@@ -4,6 +4,7 @@ import * as fs from 'fs';
 import * as vscode from 'vscode';
 import type { IProjectFiles, ILogger, ProjectFileStat } from '@salesforce/metadata-preview-core';
 import { DEFAULT_PROJECT_SOURCE } from '../constants/constants';
+import { SEED_PLAN_DIR } from '../seedPlanPath';
 
 /** One fold rule for every path compare: case-insensitive on win32 and darwin, exact elsewhere. */
 const foldCase = (p: string, platform: NodeJS.Platform = process.platform): string =>
@@ -214,12 +215,22 @@ export function getPackageDirectories(
 /** Directories read in parallel per batch by {@link VSCodeProjectFiles.listFiles}. */
 const LIST_FILES_CONCURRENCY = 8;
 
-/** Folder of the seed plan files, the only one deleteFile accepts. Same value as core's SEED_PLAN_DIR (not imported: a value import of core breaks the suites that mock `fs`). */
-const SEED_PLAN_DIR = '.seed-plan';
 const DIR_MODE = 0o700;
 const FILE_MODE = 0o600;
+
+/**
+ * Open flags for the temp file: create new (like `wx`) and never follow a symlink at the final
+ * path. `O_NOFOLLOW` is undefined on Windows (and absent from test fs mocks): plain `wx` there,
+ * and the re-verify before the rename is the only guard.
+ */
+const tempFileFlags = (): string | number => {
+  const noFollow = fs.constants?.O_NOFOLLOW;
+  return noFollow === undefined ? 'wx' : fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | noFollow;
+};
+/** Rename tries in all; the wait before each retry doubles from the base delay (50, 100, 200, 400 ms). */
+const RENAME_ATTEMPTS = 5;
 const RENAME_RETRY_DELAY_MS = 50;
-/** Rename errors worth one retry (Windows locks; AV scanners and indexers often show as EACCES). */
+/** Rename errors worth a retry (Windows locks; AV scanners and indexers often show as EACCES). */
 const RENAME_RETRY_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
 
 /** Test seams: platform drives case folding; sleep is the rename-retry delay. */
@@ -229,6 +240,12 @@ export type VSCodeProjectFilesOptions = {
   forceModes?: boolean;
   sleep?: (ms: number) => Promise<void>;
 };
+
+/** Entries `listFiles` never lists: dependencies, tool caches, VCS data and static resources (vendored bundles, never usage signals). */
+const LIST_FILES_SKIPPED = new Set(['node_modules', '.git', '.sfdx', '.sf', 'staticresources']);
+
+/** Object definition files; the seed scan ranks the same names first when a tree is over its file cap. */
+const OBJECT_FILE_RE = /\.(?:object-meta\.xml|field-meta\.xml|object)$/;
 
 /**
  * VS Code host implementation of {@link IProjectFiles}.
@@ -354,8 +371,8 @@ export class VSCodeProjectFiles implements IProjectFiles {
   }
 
   /**
-   * Every file under the package roots (recursive, files only). `node_modules` and
-   * `.git` are skipped. Symlinks are followed only when their real path stays inside
+   * Every file under the package roots (recursive, files only). `node_modules`, `.git`,
+   * `.sfdx`, `.sf`, `staticresources` and `*.min.js` are skipped. Symlinks are followed only when their real path stays inside
    * the workspace root, and a visited-realpath set stops loops. Unreadable
    * directories are skipped (a failure other than ENOENT is logged). The walk goes level by
    * level: the directories of a level are read in batches of {@link LIST_FILES_CONCURRENCY}
@@ -366,7 +383,9 @@ export class VSCodeProjectFiles implements IProjectFiles {
    * Traversal order: breadth first, but object folders go first. Roots in the order given, then each
    * level's directories in discovery order; entries of a directory are sorted by name. Directories
    * named `objects`, their child folders and those folders' `fields` subfolders are walked to the
-   * end before any other pending directory, so object and field files survive a cap. When `limit`
+   * end before any other pending directory, so object and field files survive a cap. Only object files
+   * (`.object-meta.xml`, `.field-meta.xml`, `.object`) are listed from those folders right away; any other
+   * file there is listed after everything else, the same rule the seed scan ranks by. When `limit`
    * is given, the walk stops once `limit` files are collected, and the result is the first `limit`
    * files in that order.
    */
@@ -400,7 +419,7 @@ export class VSCodeProjectFiles implements IProjectFiles {
       const entries: Listing['entries'] = [];
       // Sorted by name: readdir order is OS- and FS-dependent, and the order decides which files survive a cap.
       for (const entry of [...dirents].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) {
-        if (entry.name === 'node_modules' || entry.name === '.git') continue;
+        if (LIST_FILES_SKIPPED.has(entry.name) || entry.name.endsWith('.min.js')) continue;
         const full = path.join(dir, entry.name);
         let isDir = entry.isDirectory();
         let isFile = entry.isFile();
@@ -423,6 +442,7 @@ export class VSCodeProjectFiles implements IProjectFiles {
     type Pending = { dir: string; objDepth?: number };
     const childDepth = (name: string, parent?: number): number | undefined =>
       name === 'objects' ? 0 : parent === 0 ? 1 : parent === 1 && name === 'fields' ? 2 : undefined;
+    const deferred: string[] = [];
     let objectLevel: Pending[] = [];
     let otherLevel: Pending[] = roots.map(dir => ({ dir }));
     while ((objectLevel.length > 0 || otherLevel.length > 0) && out.length < limit) {
@@ -440,15 +460,22 @@ export class VSCodeProjectFiles implements IProjectFiles {
             if (isDir) {
               const objDepth = childDepth(path.basename(full), batch[j].objDepth);
               (objDepth === undefined ? nextOthers : nextObjects).push({ dir: full, objDepth });
-            } else if (out.length < limit) out.push(full);
+            } else if (out.length < limit) {
+              if (batch[j].objDepth !== undefined && !OBJECT_FILE_RE.test(full)) deferred.push(full);
+              else out.push(full);
+            }
           }
         });
       }
       objectLevel = nextObjects;
       otherLevel = fromObjects ? [...otherLevel, ...nextOthers] : nextOthers;
     }
+    for (const f of deferred) if (out.length < limit) out.push(f);
     return out;
   }
+
+  /** Folder under the project root that holds the seed plan files. */
+  readonly seedPlanDir = SEED_PLAN_DIR;
 
   /** The project root (see {@link getProjectRoot}); `.seed-plan/` goes here. */
   async getProjectRoot(): Promise<string | undefined> {
@@ -463,10 +490,14 @@ export class VSCodeProjectFiles implements IProjectFiles {
    * parent dir is never a symlink; a symlink or non-regular file at the final path is
    * never overwritten; missing folders are created one level at a time below the root
    * (never recursive, so nothing outside the root is created), 0o700, and files 0o600
-   * (unless `forceModes` is false). The parent is re-verified right before the rename
-   * to narrow the TOCTOU window. With `exclusive` the file is created with `wx` (no
-   * temp, no rename) and an existing file rejects with EEXIST. Refusals throw and log a
-   * warning (no file contents).
+   * (unless `forceModes` is false). The parent is re-verified after the temp write and
+   * right before the rename; if it was swapped for a symlink in between, the temp file is
+   * removed and the write rejects (the temp is opened with `O_NOFOLLOW` where the OS has
+   * it). With `exclusive` the file is created with `wx` (no temp, no rename) and an
+   * existing file rejects with EEXIST. Refusals throw and log a warning (no file contents).
+   *
+   * This replaces ANY regular file under the project root. The "only overwrite a file we
+   * generated" guard is not here: callers (the seed plan writer in core) own it.
    */
   async writeFile(filePath: string, content: string, options?: { exclusive?: boolean }): Promise<void> {
     const target = path.resolve(filePath);
@@ -488,13 +519,13 @@ export class VSCodeProjectFiles implements IProjectFiles {
     }
     const temp = path.join(dir, `.${path.basename(target)}.${randomBytes(6).toString('hex')}.tmp`);
     try {
-      await fs.promises.writeFile(temp, content, { encoding: 'utf-8', flag: 'wx', mode: fileMode });
+      await fs.promises.writeFile(temp, content, { encoding: 'utf-8', flag: tempFileFlags(), mode: fileMode });
       // Never follow or replace a symlink (or directory) at the final path.
       const existing = await this.lstatOrUndefined(target);
       if (existing && (existing.isSymbolicLink() || !existing.isFile())) {
         this.refuse('final-path-not-regular-file', target, 'exists and is not a regular file');
       }
-      // Re-verify the parent immediately before the rename (TOCTOU narrowing).
+      // Re-verify the parent after the temp write: a swap to a symlink fails here and the finally removes the temp.
       await this.verifyDir(dir, root, realRoot, target, 'parent-dir-before-rename');
       await this.renameWithRetry(temp, target);
     } finally {
@@ -650,16 +681,18 @@ export class VSCodeProjectFiles implements IProjectFiles {
     }
   }
 
-  /** rename over an existing file can fail EPERM/EBUSY on Windows: retry once. */
+  /** rename over an existing file can fail EPERM/EBUSY on Windows: retry a few times with a growing wait. */
   private async renameWithRetry(temp: string, target: string): Promise<void> {
-    try {
-      await fs.promises.rename(temp, target);
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException)?.code;
-      if (!code || !RENAME_RETRY_CODES.has(code)) throw error;
-      this.logger?.warn(`rename onto ${target} failed (${code}); retrying once.`);
-      await this.sleep(RENAME_RETRY_DELAY_MS);
-      await fs.promises.rename(temp, target);
+    for (let attempt = 1; ; attempt++) {
+      try {
+        await fs.promises.rename(temp, target);
+        return;
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException)?.code;
+        if (!code || !RENAME_RETRY_CODES.has(code) || attempt >= RENAME_ATTEMPTS) throw error;
+        this.logger?.warn(`rename onto ${target} failed (${code}); retrying (${attempt}/${RENAME_ATTEMPTS - 1}).`);
+        await this.sleep(RENAME_RETRY_DELAY_MS * 2 ** (attempt - 1));
+      }
     }
   }
 

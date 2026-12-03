@@ -14,8 +14,30 @@ export interface FingerprintInput {
   validationRules?: readonly LocalValidationRule[];
 }
 
-/** CRLF -> LF, whitespace runs collapsed, trimmed. */
-const normalizeFormula = (formula: string): string => formula.replace(/\r\n/g, '\n').replace(/\s+/g, ' ').trim();
+/**
+ * CRLF -> LF, whitespace runs collapsed, trimmed. Text inside a string literal ('...' or "...",
+ * backslash escapes) is kept as written, so a rule that only changes spacing inside a literal
+ * changes the fingerprint.
+ */
+const normalizeFormula = (formula: string): string => {
+  const text = formula.replace(/\r\n/g, '\n');
+  let out = '';
+  let quote: string | undefined;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (quote) {
+      out += c;
+      if (c === '\\' && i + 1 < text.length) out += text[++i];
+      else if (c === quote) quote = undefined;
+    } else if (c === '"' || c === "'") {
+      quote = c;
+      out += c;
+    } else if (/\s/.test(c)) {
+      if (!out.endsWith(' ')) out += ' ';
+    } else out += c;
+  }
+  return out.trim();
+};
 
 /** JSON with object keys sorted at every level; arrays keep their order. undefined values are dropped. */
 export function stableStringify(value: unknown): string {

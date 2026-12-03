@@ -12,6 +12,8 @@ import { DEFAULT_MAX_OBJECTS, RECORDS_PER_OBJECT } from './seedTypes';
 import { scanProjectUsage } from './seedUsage';
 import { writeSeedRecords } from './seedWriter';
 
+type SeedTally = { inserted: number; failed: number; timedOut?: boolean };
+
 type SeedSettings = Required<Omit<SeedDataConfig, keyof BaseStepConfig>>;
 
 const DEFAULTS: SeedSettings = { maxObjects: DEFAULT_MAX_OBJECTS };
@@ -61,22 +63,32 @@ const defaultLocaleProvider: SeedLocaleProvider = () => 'en_US';
  * checked between phases (after scan, schema, project-root lookup, and before
  * writing) and passed to the writer, which stops between objects and chunks.
  * `onObjectWritten` still fires for chunks already inserted, so seed-plan files
- * stay accurate. With `timeout: 0` (no timeout) the signal never fires. Each
+ * list their ids; an object still being written when the timeout fires gets its
+ * plan file when its insert returns. On timeout the result reports the rows
+ * inserted so far (`onTimeout` marks the run, `handleError` reads the tally);
+ * `failed` is a lower bound, as objects with no inserted row never report.
+ * `context.signal` has no supplier yet (no orchestrator, engine or host sets it),
+ * so only the step timeout aborts today.
+ * With `timeout: 0` (no timeout) the signal never fires. Each
  * run has its own signal and shares no state with other runs on the same step instance, so a
  * newer run never aborts an older one. A run-wide cancel signal can be combined in via
  * `AbortSignal.any` without changing this step.
  *
  * Known and accepted: a timed-out or aborted seed run is left half done. Some
  * records are inserted and some seed plan files may be written. An insert call already in flight
- * is not interrupted.
+ * is not interrupted. A create call that throws counts all its rows as failed though they may
+ * exist in the org (handled later in the stack, PRs 80/81).
  */
 export class SeedDataStep extends BaseSetupStep {
   readonly name = StepName.SeedData;
 
+  /** Rows inserted so far, per run. The step instance is shared, so the tally is keyed by context. */
+  private readonly tallies = new WeakMap<SetupContext, SeedTally>();
+
   private readonly localeProvider: SeedLocaleProvider;
 
   constructor(config?: SeedDataConfig, deps: SeedDataStepDeps = {}) {
-    super('SeedDataStep', { timeout: SEED_TIMEOUT_MS, ...config });
+    super('SeedDataStep', { ...config, timeout: config?.timeout ?? SEED_TIMEOUT_MS });
     this.localeProvider = deps.localeProvider ?? defaultLocaleProvider;
   }
 
@@ -99,6 +111,19 @@ export class SeedDataStep extends BaseSetupStep {
     const config = this.mergeConfig<SeedDataConfig & SeedSettings>(DEFAULTS, context);
     const connection = context.connection!;
     const record = context.record!;
+
+    // The preview connection's username is the synthetic `<orgId>!preview`; a source or prod connection is not.
+    if (connection.getUsername() !== `${record.orgId}!preview`) {
+      log.warn('Not seeding: the connection is not this preview org');
+      return this.createBestEffortResult('skipped', 'Not a preview org connection', {
+        inserted: 0,
+        succeeded: 0,
+        failed: 0
+      });
+    }
+
+    const tally: SeedTally = { inserted: 0, failed: 0 };
+    this.tallies.set(context, tally);
 
     // The step's own timeout signal, plus the run-wide cancel signal when the host gives one.
     const abort = context.signal ? AbortSignal.any([signal, context.signal]) : signal;
@@ -200,6 +225,8 @@ export class SeedDataStep extends BaseSetupStep {
           regenerate: (object, row, fields) =>
             regeneratePicklists(retryFaker, object, row, fields, seenKeysByObject.get(object.name)),
           onObjectWritten: async written => {
+            tally.inserted += written.inserted;
+            tally.failed += written.failed;
             const seeded = byName.get(written.object);
             if (projectRoot && seeded)
               await writeSeedPlanFile(
@@ -255,10 +282,18 @@ export class SeedDataStep extends BaseSetupStep {
     });
   }
 
+  /** Marks the run as timed out so handleError reports the rows already inserted. */
+  protected onTimeout(context: SetupContext): void {
+    const tally = this.tallies.get(context);
+    if (tally) tally.timedOut = true;
+  }
+
   /** Never fails the run: the scrubbed reason goes to the log only and the step reports success. */
   protected handleError(error: unknown, context: SetupContext, duration: number): SetupStepResult {
     const reason = scrubSecrets(messageOf(error));
     this.log(context).warn(`Data seeding failed; continuing without sample data: ${reason} (${duration}ms)`);
+    const tally = this.tallies.get(context);
+    if (tally?.timedOut) return this.stopped(this.log(context), tally.inserted, tally.failed);
     return this.createBestEffortResult('failed', 'Data seeding failed', { succeeded: 0, failed: 0 });
   }
 }

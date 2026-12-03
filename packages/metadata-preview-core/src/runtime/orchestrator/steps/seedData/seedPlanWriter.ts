@@ -1,11 +1,9 @@
 import { ILogger } from '../../../../sdk/logger';
-import { messageOf } from '../../../utils/utils';
+import { messageOf, scrubSecrets } from '../../../utils/utils';
 import { IProjectFiles, ProjectFileStat } from '../../../../sdk/projectFiles';
 import { SEED_SCHEMA_VERSION } from './seedFingerprint';
-import { SeedRecord } from './seedTypes';
+import { RECORDS_PER_OBJECT, SeedRecord } from './seedTypes';
 
-/** Folder in the user's project root that holds the seed plan files. */
-export const SEED_PLAN_DIR = '.seed-plan';
 /** Content of the folder's own `.gitignore`: ignore everything, itself included, so plans are never committed. */
 const GITIGNORE_CONTENT = '*\n';
 /** Top-level marker that says a file was written by the previewer and may be rewritten. */
@@ -19,6 +17,18 @@ const MAX_EXISTING_BYTES = 10 * 1024 * 1024;
 const ORG_ID_RE = /^00D(?:[a-zA-Z0-9]{12}|[a-zA-Z0-9]{15})$/;
 /** A 15 or 18 character Salesforce record id. */
 const RECORD_ID_RE = /^(?:[a-zA-Z0-9]{15}|[a-zA-Z0-9]{18})$/;
+
+/**
+ * A stored plan keeps at most this many records; the rest are dropped with one warning. Bounds what a
+ * hand-edited or foreign plan can make the step generate and update (ten times the usual set).
+ */
+export const MAX_STORED_RECORDS = RECORDS_PER_OBJECT * 10;
+/** Text of a file that does not parse but still has the plan tag: a plan cut short or damaged. */
+const TAG_TEXT_RE = new RegExp(`"${SEED_PLAN_TAG}"\\s*:\\s*true`);
+
+/** A single plain folder name: not empty, `.` or `..`, no separators, NUL or `:` (drive or stream), no edge whitespace. */
+const isValidPlanDirName = (name: string): boolean =>
+  name !== '' && name !== '.' && name !== '..' && !/[\\/\0:]/.test(name) && name.trim() === name;
 
 export const isValidObjectApiName = (name: string): boolean => OBJECT_NAME_RE.test(name);
 
@@ -68,8 +78,9 @@ const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'obj
 const str = (v: unknown): string | undefined => (typeof v === 'string' && v !== '' ? v : undefined);
 
 /**
- * Why a stored plan is corrupted, or undefined when it is fine: an org id that is present but
- * invalid. A bad record id does not corrupt the plan; the reader drops just that record.
+ * Why a stored plan is corrupted, or undefined when it is fine: an org id that is missing or
+ * invalid (a plan with no org id cannot be matched to an org, so it is never trusted). A bad
+ * record id does not corrupt the plan; the reader drops just that record.
  *
  * Known limits, on purpose: ids are only format-checked, never looked up in the org (no org
  * reads), so a record deleted in the org later is not detected; a lookup to it or an update by
@@ -79,7 +90,8 @@ const str = (v: unknown): string | undefined => (typeof v === 'string' && v !== 
  */
 function corruptionOf(plan: Record<string, unknown>): string | undefined {
   const orgId = str(plan.orgId);
-  return orgId !== undefined && !ORG_ID_RE.test(orgId) ? 'its org id is not valid' : undefined;
+  if (orgId === undefined) return 'it has no org id';
+  return ORG_ID_RE.test(orgId) ? undefined : 'its org id is not valid';
 }
 
 /** The path with every backslash turned into a forward slash, for separator checks and comparisons. */
@@ -94,58 +106,86 @@ const joinPath = (dir: string, name: string): string => {
   return /[\\/]$/.test(dir) ? dir + name : dir + sep + name;
 };
 
-/** Case-insensitive file systems (win32, darwin) may report a path in a different case. */
-const foldCase = (p: string): string =>
-  process.platform === 'win32' || process.platform === 'darwin' ? p.toLowerCase() : p;
-/** Same path, ignoring separator style (and case where the file system ignores it). */
-const samePath = (a: string, b: string): boolean => foldCase(slashed(a)) === foldCase(slashed(b));
-
 /**
- * Make sure `<dir>/.gitignore` (`*`) exists so seed files are never committed. Runs on
- * every write, so a folder that already exists without one gets it too. Created
- * exclusively: an existing file is never overwritten, and losing a race (EEXIST) is fine.
- * Returns false when it cannot be written.
+ * Make sure `<dir>/.gitignore` has exactly `*` so seed files are never committed. Runs on
+ * every write, so a folder that already exists without one gets it too. Absent: created
+ * exclusively (losing a race, EEXIST, is fine). A regular file with other content (empty
+ * after an interrupted create, `!*`, user edits) is rewritten: leaving it would let a stray
+ * `!*` publish the plan files. A symlink or non-regular entry is never written through.
+ * Returns false when it cannot be made right.
  */
-async function ensureGitignore(projectFiles: IProjectFiles, dir: string): Promise<boolean> {
-  const { writeFile, statPath } = projectFiles;
-  if (!writeFile || !statPath) return false;
+async function ensureGitignore(
+  projectFiles: IProjectFiles,
+  dir: string,
+  planDirName: string,
+  logger: ILogger
+): Promise<boolean> {
+  if (!projectFiles.writeFile || !projectFiles.statPath) return false;
   const file = joinPath(dir, '.gitignore');
-  if (await statPath(file)) return true;
+  const existing = await projectFiles.statPath(file);
+  if (existing) {
+    if (existing.isSymbolicLink || !existing.isFile) {
+      logger.warn(`Not writing seed plan files: ${planDirName}/.gitignore is not a regular file`);
+      return false;
+    }
+    const current = await projectFiles.readFile?.(file).catch(() => undefined);
+    // A CRLF copy of the same line is already right: keep the file's own line endings.
+    if (current?.replace(/\r\n/g, '\n') !== GITIGNORE_CONTENT) await projectFiles.writeFile(file, GITIGNORE_CONTENT);
+    return true;
+  }
   try {
-    await writeFile(file, GITIGNORE_CONTENT, { exclusive: true });
+    await projectFiles.writeFile(file, GITIGNORE_CONTENT, { exclusive: true });
   } catch (error) {
-    if ((error as NodeJS.ErrnoException)?.code !== 'EEXIST') throw error;
+    if ((error as { code?: string })?.code !== 'EEXIST') throw error;
   }
   return true;
 }
 
-/** The parsed content when the file is JSON and carries the previewer's tag; otherwise undefined. */
-async function readOurFile(
-  projectFiles: IProjectFiles,
-  file: string,
-  size: number
-): Promise<Record<string, unknown> | undefined> {
-  if (size > MAX_EXISTING_BYTES || !projectFiles.readFile) return undefined;
+/** What reading an existing plan target found. */
+type OurFile =
+  | { kind: 'plan'; content: Record<string, unknown> }
+  /** Tagged but not valid JSON (cut short, damaged): treated as a corrupted plan. */
+  | { kind: 'damaged' }
+  /** Not ours, or not readable: left alone. `why` completes "Not <verb> <file>: ...". */
+  | { kind: 'refused'; why: string };
+
+/**
+ * Classify an existing target. A leading BOM (Notepad and some editors add one) is ignored. A file
+ * that is JSON with the plan tag is a plan; one that does not parse but still shows the tag is
+ * damaged; anything else is not ours.
+ */
+async function readOurFile(projectFiles: IProjectFiles, file: string, size: number): Promise<OurFile> {
+  if (size > MAX_EXISTING_BYTES) return { kind: 'refused', why: 'it is larger than the plan size limit' };
+  if (!projectFiles.readFile) return { kind: 'refused', why: 'the host cannot read files' };
+  let text: string;
   try {
-    const parsed: unknown = JSON.parse(await projectFiles.readFile(file, { maxBytes: MAX_EXISTING_BYTES }));
-    return typeof parsed === 'object' &&
-      parsed !== null &&
-      !Array.isArray(parsed) &&
-      (parsed as Record<string, unknown>)[SEED_PLAN_TAG] === true
-      ? (parsed as Record<string, unknown>)
-      : undefined;
+    text = (await projectFiles.readFile(file, { maxBytes: MAX_EXISTING_BYTES })).replace(/^\uFEFF/, '');
+  } catch (error) {
+    return { kind: 'refused', why: `it could not be read (${scrubSecrets(messageOf(error))})` };
+  }
+  try {
+    const parsed: unknown = JSON.parse(text);
+    return isRecord(parsed) && parsed[SEED_PLAN_TAG] === true
+      ? { kind: 'plan', content: parsed }
+      : { kind: 'refused', why: 'it was not generated by the previewer' };
   } catch {
-    return undefined;
+    return TAG_TEXT_RE.test(text)
+      ? { kind: 'damaged' }
+      : { kind: 'refused', why: 'it was not generated by the previewer' };
   }
 }
 
 interface PlanLocation {
+  /** The host's plan folder name (`seedPlanDir`). */
+  planDirName: string;
   dir: string;
   target: string;
   /** Stat of the target, when it exists. */
   existing?: ProjectFileStat;
   /** Parsed content of the existing tagged file (read once, here). */
   content?: Record<string, unknown>;
+  /** The existing target carries the tag but is not valid JSON; it counts as corrupted. */
+  damaged?: boolean;
 }
 
 /**
@@ -161,34 +201,42 @@ async function locatePlan(
   logger: ILogger,
   verb: string
 ): Promise<PlanLocation | undefined> {
-  const { statPath, realPath } = projectFiles;
   // A host without these cannot be guarded safely: skip rather than guess.
-  if (!statPath || !realPath) return undefined;
+  if (!projectFiles.statPath || !projectFiles.realPath || !projectFiles.isPathInside) return undefined;
+  const planDirName = projectFiles.seedPlanDir;
+  if (planDirName === undefined || !isValidPlanDirName(planDirName)) {
+    logger.warn(`Not ${verb} seed plan files: the host gave no valid seedPlanDir (one plain folder name)`);
+    return undefined;
+  }
   if (!isValidObjectApiName(object)) {
     logger.warn(`Not ${verb} a seed plan file: "${object}" is not a valid object API name`);
     return undefined;
   }
-  const rootStat = await statPath(projectRoot);
+  const rootStat = await projectFiles.statPath(projectRoot);
   if (!rootStat?.isDirectory && !rootStat?.isSymbolicLink) {
     logger.warn(`Not ${verb} a seed plan file: the project root does not exist`);
     return undefined;
   }
-  const realRoot = await realPath(projectRoot);
+  const realRoot = await projectFiles.realPath(projectRoot);
   // A root that is a symlink to a file passes the check above; the real path must be a folder.
-  if (!(await statPath(realRoot))?.isDirectory) {
+  if (!(await projectFiles.statPath(realRoot))?.isDirectory) {
     logger.warn(`Not ${verb} a seed plan file: the project root is not a folder`);
     return undefined;
   }
-  const dir = joinPath(realRoot, SEED_PLAN_DIR);
+  const dir = joinPath(realRoot, planDirName);
 
-  const dirStat = await statPath(dir);
+  const dirStat = await projectFiles.statPath(dir);
   if (dirStat?.isSymbolicLink || (dirStat && !dirStat.isDirectory)) {
-    logger.warn(`Not ${verb} seed plan files: ${SEED_PLAN_DIR} is not a plain folder`);
+    logger.warn(`Not ${verb} seed plan files: ${planDirName} is not a plain folder`);
     return undefined;
   }
-  if (dirStat && !samePath(await realPath(dir), dir)) {
-    logger.warn(`Not ${verb} seed plan files: ${SEED_PLAN_DIR} resolves outside the project`);
-    return undefined;
+  // The host decides path equality (it knows the file system's case rule): inside both ways means same path.
+  if (dirStat) {
+    const realDir = await projectFiles.realPath(dir);
+    if (!(projectFiles.isPathInside(dir, realDir) && projectFiles.isPathInside(realDir, dir))) {
+      logger.warn(`Not ${verb} seed plan files: ${planDirName} resolves outside the project`);
+      return undefined;
+    }
   }
 
   // The name check above keeps `<object>.json` a single plain segment directly inside `dir`.
@@ -196,20 +244,23 @@ async function locatePlan(
   const fileName = `${object.toLowerCase()}.json`;
   const target = joinPath(dir, fileName);
 
-  const existing: ProjectFileStat | undefined = dirStat ? await statPath(target) : undefined;
+  const existing: ProjectFileStat | undefined = dirStat ? await projectFiles.statPath(target) : undefined;
   let content: Record<string, unknown> | undefined;
+  let damaged = false;
   if (existing) {
     if (existing.isSymbolicLink || !existing.isFile) {
-      logger.warn(`Not ${verb} ${SEED_PLAN_DIR}/${fileName}: it is not a regular file`);
+      logger.warn(`Not ${verb} ${planDirName}/${fileName}: it is not a regular file`);
       return undefined;
     }
-    content = await readOurFile(projectFiles, target, existing.size);
-    if (!content) {
-      logger.warn(`Not ${verb} ${SEED_PLAN_DIR}/${fileName}: it was not generated by the previewer`);
+    const ours = await readOurFile(projectFiles, target, existing.size);
+    if (ours.kind === 'refused') {
+      logger.warn(`Not ${verb} ${planDirName}/${fileName}: ${ours.why}`);
       return undefined;
     }
+    if (ours.kind === 'plan') content = ours.content;
+    else damaged = true;
   }
-  return { dir, target, existing, content };
+  return { planDirName, dir, target, existing, content, damaged };
 }
 
 /**
@@ -233,14 +284,16 @@ async function locatePlan(
  * `statPath`/`realPath` before the write:
  *
  * - the object name must be a plain API name (no separators, `..`, absolute paths);
+ * - the host must provide `isPathInside` (it owns the case rule); without it nothing is written;
  * - the resolved target must sit directly inside `<projectRoot>/.seed-plan/`;
  * - `.seed-plan` and the target are never symlinks (checked with lstat), and the
  *   real path of `.seed-plan` must stay under the real project root;
  * - an existing target is updated only if it parses as JSON and has the tag;
  *   anything else is left alone with a warning;
- * - `.seed-plan/.gitignore` (content `*`) is written on every write when it is missing
- *   (exclusive create, so an existing file is never overwritten and a lost race is
- *   fine); if ours cannot be written the plan is not written;
+ * - `.seed-plan/.gitignore` always ends up with the content `*`: created exclusively when
+ *   missing (a lost race is fine), rewritten when it is a regular file with other content,
+ *   never written through when it is a symlink or not a regular file; if it cannot be made
+ *   right the plan is not written;
  * - writes for one project run one at a time (an in-process queue), never overlapping;
  * - the host creates missing folders and should write atomically (temp + rename).
  *
@@ -253,15 +306,17 @@ export function writeSeedPlanFile(
   logger: ILogger
 ): Promise<boolean> {
   // One write at a time per project: the checks and the host write of one plan never overlap another's.
-  const previous = writeQueues.get(projectRoot) ?? Promise.resolve();
+  // Keyed by the root with one separator and no trailing one, so `C:\p`, `C:/p` and `C:/p/` share a queue.
+  const key = projectRoot.replace(/[\\/]+/g, '/').replace(/\/$/, '');
+  const previous = writeQueues.get(key) ?? Promise.resolve();
   const run = previous.then(() => writeOne(projectFiles, projectRoot, plan, logger));
   const tail = run.then(
     () => undefined,
     () => undefined
   );
-  writeQueues.set(projectRoot, tail);
+  writeQueues.set(key, tail);
   void tail.then(() => {
-    if (writeQueues.get(projectRoot) === tail) writeQueues.delete(projectRoot);
+    if (writeQueues.get(key) === tail) writeQueues.delete(key);
   });
   return run;
 }
@@ -276,20 +331,23 @@ async function writeOne(
   logger: ILogger
 ): Promise<boolean> {
   try {
-    const { writeFile } = projectFiles;
-    if (!writeFile || plan.records.length === 0) return false;
+    if (!projectFiles.writeFile || plan.records.length === 0) return false;
     const location = await locatePlan(projectFiles, projectRoot, plan.object, logger, 'writing');
     if (!location) return false;
-    if (!(await ensureGitignore(projectFiles, location.dir))) return false;
+    if (!(await ensureGitignore(projectFiles, location.dir, location.planDirName, logger))) return false;
 
     const deferred = plan.deferredReferences ?? [];
     // A corrupted file is replaced from scratch: nothing of it (not even unknown keys) is carried over.
     // It is deleted first, so if the write below fails or hangs no stale plan is left behind. A host
     // without `deleteFile` falls back to the full overwrite of the next successful write.
     // `location.target` already passed the plan guards, so this only ever deletes a plan file.
-    const corrupted = location.content ? corruptionOf(location.content) : undefined;
+    const corrupted = location.damaged
+      ? 'it is not valid JSON'
+      : location.content
+        ? corruptionOf(location.content)
+        : undefined;
     if (corrupted) {
-      logger.warn(`Replacing corrupted plan ${SEED_PLAN_DIR}/${plan.object.toLowerCase()}.json: ${corrupted}`);
+      logger.warn(`Replacing corrupted plan ${location.planDirName}/${plan.object.toLowerCase()}.json: ${corrupted}`);
       await projectFiles.deleteFile?.(location.target);
     }
     const body: Record<string, unknown> = corrupted ? {} : { ...location.content };
@@ -301,10 +359,10 @@ async function writeOne(
     body.records = plan.records.map(r => ({ id: r.id, values: sortKeys(r.values) as SeedRecord }));
     if (deferred.length > 0) body.deferredReferences = deferred.map(({ field, target }) => ({ field, target }));
     else delete body.deferredReferences;
-    await writeFile(location.target, `${JSON.stringify(body, null, 2)}\n`);
+    await projectFiles.writeFile(location.target, `${JSON.stringify(body, null, 2)}\n`);
     return true;
   } catch (error) {
-    logger.warn(`Could not write seed plan file for ${plan.object}: ${messageOf(error)}`);
+    logger.warn(`Could not write seed plan file for ${plan.object}: ${scrubSecrets(messageOf(error))}`);
     return false;
   }
 }
@@ -318,41 +376,79 @@ export interface StoredSeedPlan {
   records: SeedPlanRecord[];
 }
 
+/** What the reader can check a stored plan against. Each part is optional; what is given is enforced. */
+export interface SeedPlanReadChecks {
+  /** The object's record id prefix (three characters). Records with another prefix are dropped. */
+  keyPrefix?: string;
+  /** The object's field API names (any case). Keys of a record's `values` outside this set are dropped. */
+  fieldNames?: Iterable<string>;
+}
+
 /**
  * Read `<projectRoot>/.seed-plan/<Object>.json` with the same guards as the
  * writer (name, containment, symlinks, size cap, tag). Undefined when there is no
- * usable plan: missing, refused, unreadable, not JSON, or corrupted (an org id that is present but
- * invalid; one warning). A record without a valid 15 or 18 character id, a non-object record
- * and a record without an object `values` are dropped; one warning gives the count dropped for a bad id.
- * Never throws.
+ * usable plan: missing, refused, unreadable, or corrupted (invalid JSON with the tag, or a
+ * missing or invalid org id; one warning). A plan is data from disk, so it is trusted only as far as it
+ * is checked: a record without a valid 15 or 18 character id (or, with `checks.keyPrefix`, with
+ * another prefix), a non-object record and a record without an object `values` are dropped;
+ * `values` keys outside `checks.fieldNames` are dropped; at most `MAX_STORED_RECORDS` records
+ * are kept. Each kind of drop gives one warning with the count. Whether the plan belongs to the
+ * current org is the caller's decision (it gets `orgId`). Never throws.
  */
 export async function readSeedPlanFile(
   projectFiles: IProjectFiles,
   projectRoot: string,
   object: string,
-  logger: ILogger
+  logger: ILogger,
+  checks: SeedPlanReadChecks = {}
 ): Promise<StoredSeedPlan | undefined> {
   try {
     if (!projectFiles.readFile) return undefined;
     const location = await locatePlan(projectFiles, projectRoot, object, logger, 'reading');
     if (!location?.existing) return undefined;
     const parsed = location.content;
-    if (!parsed) return undefined;
-    const corrupted = corruptionOf(parsed);
+    const fileLabel = `${location.planDirName}/${object.toLowerCase()}.json`;
+    const corrupted = location.damaged ? 'it is not valid JSON' : parsed ? corruptionOf(parsed) : undefined;
     if (corrupted) {
-      logger.warn(`Ignoring corrupted plan ${SEED_PLAN_DIR}/${object.toLowerCase()}.json: ${corrupted}`);
+      logger.warn(`Ignoring corrupted plan ${fileLabel}: ${corrupted}`);
       return undefined;
     }
+    if (!parsed) return undefined;
     const orgId = str(parsed.orgId);
+    const allowedFields = checks.fieldNames ? new Set([...checks.fieldNames].map(f => f.toLowerCase())) : undefined;
     const records: SeedPlanRecord[] = [];
     let badIds = 0;
+    let wrongPrefix = 0;
+    let droppedKeys = 0;
+    let overCap = 0;
     for (const r of Array.isArray(parsed.records) ? (parsed.records as unknown[]) : []) {
       if (!isRecord(r)) continue;
-      if (!RECORD_ID_RE.test(str(r.id) ?? '')) badIds++;
-      else if (isRecord(r.values)) records.push({ id: r.id as string, values: r.values });
+      const id = str(r.id) ?? '';
+      if (!RECORD_ID_RE.test(id)) badIds++;
+      else if (checks.keyPrefix && !id.startsWith(checks.keyPrefix)) wrongPrefix++;
+      else if (isRecord(r.values)) {
+        if (records.length >= MAX_STORED_RECORDS) {
+          overCap++;
+          continue;
+        }
+        const values = allowedFields
+          ? Object.fromEntries(
+              Object.entries(r.values).filter(([key]) => {
+                const keep = allowedFields.has(key.toLowerCase());
+                if (!keep) droppedKeys++;
+                return keep;
+              })
+            )
+          : r.values;
+        records.push({ id, values });
+      }
     }
-    if (badIds > 0)
-      logger.warn(`Dropped ${badIds} record(s) with an invalid id from ${SEED_PLAN_DIR}/${object.toLowerCase()}.json`);
+    if (badIds > 0) logger.warn(`Dropped ${badIds} record(s) with an invalid id from ${fileLabel}`);
+    if (wrongPrefix > 0)
+      logger.warn(`Dropped ${wrongPrefix} record(s) from ${fileLabel}: the id is not a ${object} id (prefix)`);
+    if (droppedKeys > 0) logger.warn(`Dropped ${droppedKeys} value(s) from ${fileLabel}: not a field of ${object}`);
+    if (overCap > 0)
+      logger.warn(`Dropped ${overCap} record(s) from ${fileLabel}: more than ${MAX_STORED_RECORDS} are never kept`);
     return {
       version: typeof parsed.version === 'number' ? parsed.version : undefined,
       object,
@@ -361,7 +457,7 @@ export async function readSeedPlanFile(
       records
     };
   } catch (error) {
-    logger.warn(`Could not read seed plan file for ${object}: ${messageOf(error)}`);
+    logger.warn(`Could not read seed plan file for ${object}: ${scrubSecrets(messageOf(error))}`);
     return undefined;
   }
 }

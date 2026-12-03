@@ -1,13 +1,3 @@
-/**
- * Host-implemented access to the project's files. Hosts tell the engine what to
- * deploy and which permission sets to assign, and optionally how to read, write,
- * stat and list files. Non-Node hosts (e.g. a server streaming from a blob store)
- * implement it without faking a full filesystem.
- *
- * Required: `getSourcePaths`, `listPermissionSets`.
- * Optional: `readFile`, `writeFile`, `statPath`, `realPath`, `listFiles`, `getProjectRoot`, `isPathInside`. The SDK
- * degrades when one is absent (skips the step or falls back) and never fails on it.
- */
 /** Result of {@link IProjectFiles.statPath}. Describes the entry itself (symlinks are not followed). */
 export interface ProjectFileStat {
   isFile: boolean;
@@ -24,7 +14,7 @@ export interface ProjectFileStat {
  * implement it without faking a full filesystem.
  *
  * Required: `getSourcePaths`, `listPermissionSets`.
- * Optional: `readFile`, `writeFile`, `statPath`, `realPath`, `listFiles`, `isPathInside`. The SDK
+ * Optional: `readFile`, `writeFile`, `statPath`, `realPath`, `listFiles`, `isPathInside`, `seedPlanDir`. The SDK
  * degrades when one is absent (skips the step or falls back) and never fails on it.
  */
 export interface IProjectFiles {
@@ -60,7 +50,9 @@ export interface IProjectFiles {
    * should make the write atomic (temp file + rename). Used for the seed-plan
    * files. Optional: when absent, the SDK skips the write. Rejects on failure.
    * Hosts must confine writes to the workspace and refuse symlinks; the SDK's
-   * own path guards are not a substitute for the host's.
+   * own path guards are not a substitute for the host's. A host write is generic
+   * and may replace any regular file: the "only overwrite a file we generated"
+   * guard is the caller's (the seed-plan writer owns it), not the host's.
    *
    * `options.exclusive`: create the file only if it does not exist (like open flag
    * `wx`) and reject with `code: 'EEXIST'` otherwise. Optional: a host that ignores
@@ -100,9 +92,8 @@ export interface IProjectFiles {
    * vary between runs. The seed scan passes `MAX_SCAN_FILES + 1`, so exceeding the cap is
    * still detectable.
    *
-   * Optional: when absent, the SDK falls back to SDR's default node-fs scan. A
-   * rejection is logged and also falls back. Note SDR still reads `.forceignore`
-   * through node fs.
+   * Optional: when absent, the seed scan finds nothing (best-effort). A rejection is
+   * logged and also finds nothing. Note SDR still reads `.forceignore` through node fs.
    */
   listFiles?(roots: string[], limit?: number): Promise<string[]>;
   /**
@@ -113,12 +104,21 @@ export interface IProjectFiles {
    */
   getProjectRoot?(): Promise<string | undefined>;
   /**
+   * Name of the folder (directly under the project root) that holds the seed-plan
+   * files. The host owns it so it can recognise those files itself (e.g. to ignore
+   * them in its own change tracking). The SDK has no default: when absent, or not a
+   * single plain folder name (empty, `.`, `..`, or containing `/`, `\`, NUL or `:`, or
+   * with leading or trailing whitespace), the SDK writes no seed-plan files and logs
+   * a warning.
+   */
+  seedPlanDir?: string;
+  /**
    * True when `file` is `root` or lies under it. The host decides, because containment
    * rules are file-system specific (separators, drive letters, case folding). Both
    * arguments are host-native paths. Used by the seed scan to keep reads inside the
    * source roots and to group listed files by root.
    *
-   * Optional: when absent, the seed scan reads no files and uses SDR's default node-fs scan.
+   * Optional: when absent, the seed scan finds nothing.
    */
   isPathInside?(root: string, file: string): boolean;
 }
