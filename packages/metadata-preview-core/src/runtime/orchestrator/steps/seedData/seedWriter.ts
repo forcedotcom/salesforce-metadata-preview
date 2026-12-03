@@ -79,6 +79,11 @@ export interface SeedWriteResult {
   records: InsertedRecord[];
   /** Every failed row, with its error code and message. */
   failures: SeedRowFailure[];
+  /**
+   * Stored ids whose record no longer exists in the org and that were replaced by a fresh insert this run.
+   * Their new ids are in `ids` and `records`; the old ones must leave the plan. Absent when none.
+   */
+  replacedIds?: string[];
   /** First failure text, for the log. */
   firstError?: string;
   firstErrorCode?: string;
@@ -92,6 +97,12 @@ export interface SeedWriteResult {
   linked?: number;
   /** Failed row UPDATES in the second pass (same unit as `linked`). Not counted in `failed`. */
   linkFailed?: number;
+  /**
+   * Set when the second pass ran for this object: the deferred lookups that are not fully set (an update
+   * failed, or the target has no ids). Empty when all are. Absent when the pass did not run (nothing to
+   * link, or the run was stopped), so a caller keeps whatever it stored.
+   */
+  pendingLinks?: Array<{ field: string; target: string }>;
 }
 
 export interface WriteOptions {
@@ -114,10 +125,23 @@ export interface WriteOptions {
   /** Injectable for tests. */
   sleep?: (ms: number) => Promise<void>;
   /**
+   * Objects to leave out of this run, object -> reason. Read before each object, so
+   * entries added while the run is going (by `onObjectFailed`) take effect for the
+   * objects still to come. Objects already written are never affected.
+   */
+  skip?: ReadonlyMap<string, string>;
+  /** Called after an object that had failed rows; `pending` are the objects still to come, in order. */
+  onObjectFailed?: (result: SeedWriteResult, pending: readonly string[]) => void;
+  /**
    * Called right after each object's writes finish (only when at least one row was inserted or updated),
    * also when the run was stopped part way, so rows already written reach the plan file.
    */
   onObjectWritten?: (result: SeedWriteResult) => void | Promise<void>;
+  /**
+   * Objects whose kept rows (not written this run) still need their deferred lookups set, e.g. after a
+   * resume top-up or a failed link in an earlier run. They are linked in the second pass next to the written objects.
+   */
+  relink?: ReadonlySet<string>;
   /** Checked before each object and each chunk; on abort the writer stops and returns the partial results. */
   signal?: AbortSignal;
   /**
@@ -137,6 +161,11 @@ const DUPLICATE_ERROR = 'DUPLICATE_VALUE';
 const REQUIRED_MISSING = 'REQUIRED_FIELD_MISSING';
 const FILTER_ERROR = 'FIELD_FILTER_VALIDATION_EXCEPTION';
 const DEGRADE_CODES = [REQUIRED_MISSING, FILTER_ERROR];
+/**
+ * An update by a stored id that fails with one of these means the record is gone (deleted, or an id the org
+ * does not know): the row is inserted fresh and the plan gets the new id.
+ */
+const DEAD_ID_CODES = new Set(['ENTITY_IS_DELETED', 'INVALID_CROSS_REFERENCE_KEY']);
 /** Org-wide limits: more writes would fail the same way (or, for the daily request limit, can't succeed). */
 const LIMIT_CODES = ['STORAGE_LIMIT_EXCEEDED', 'REQUEST_LIMIT_EXCEEDED', 'TOTAL_REQUESTS_LIMIT_EXCEEDED'];
 const NO_RESULT = 'no result returned';
@@ -250,7 +279,8 @@ async function update(
   return Array.isArray(res) ? (res as SaveResultLike[]) : [res as SaveResultLike];
 }
 
-const codeOf = (error: unknown): string | undefined => {
+/** The error code of a thrown error: `errorCode`, `code`, or a custom `name`. */
+export const codeOf = (error: unknown): string | undefined => {
   const e = error as { errorCode?: unknown; code?: unknown; name?: unknown } | undefined;
   for (const c of [e?.errorCode, e?.code]) if (typeof c === 'string' && c) return c;
   return typeof e?.name === 'string' && e.name !== 'Error' ? e.name : undefined;
@@ -414,6 +444,10 @@ export async function writeSeedRecords(
   for (const name of plan.order) {
     if (options.signal?.aborted) break;
     const object = objects.get(name);
+    if (options.skip?.has(name)) {
+      logger.info(`Skipping ${name}: ${options.skip.get(name)}`);
+      continue;
+    }
     const generated = records.get(name) ?? [];
     if (!object || generated.length === 0) continue;
 
@@ -427,8 +461,12 @@ export async function writeSeedRecords(
       failures: []
     };
     const updateIds = options.updateIds?.get(name) ?? [];
+    // Rows whose stored id is dead (see DEAD_ID_CODES), by row index: they are inserted instead of updated.
+    const dead = new Map<number, string>();
+    // Stored ids whose fresh insert went through: the plan drops these ids.
+    const replaced: string[] = [];
     const fail = (index: number, failure: { code?: string; message: string }, text = failure.message): void => {
-      const id = updateIds[index];
+      const id = dead.has(index) ? undefined : updateIds[index];
       result.failed++;
       result.failures.push({
         index,
@@ -478,7 +516,7 @@ export async function writeSeedRecords(
     }
 
     for (const op of ['update', 'insert'] as const) {
-      const todo = rows.filter(r => (op === 'update') === (updateIds[r.index] !== undefined));
+      const todo = rows.filter(r => (op === 'update') === (updateIds[r.index] !== undefined && !dead.has(r.index)));
       for (let start = 0; start < todo.length; start += CHUNK_SIZE) {
         if (options.signal?.aborted || limit.hit) break;
         await writeChunk(
@@ -489,13 +527,20 @@ export async function writeSeedRecords(
           updateIds,
           options,
           {
-            accept: (id, values) => {
-              if (op === 'insert') result.inserted++;
-              else result.updated++;
+            accept: (id, values, index) => {
+              if (op === 'insert') {
+                result.inserted++;
+                const gone = dead.get(index);
+                if (gone) replaced.push(gone);
+              } else result.updated++;
               result.ids.push(id);
               result.records.push({ id, values });
             },
-            fail
+            fail: (index, failure, text) => {
+              const gone = updateIds[index];
+              if (op === 'update' && gone && failure.code && DEAD_ID_CODES.has(failure.code)) dead.set(index, gone);
+              else fail(index, failure, text);
+            }
           },
           limit,
           logger
@@ -509,16 +554,30 @@ export async function writeSeedRecords(
       result.firstError ??= limit.hit ? `Skipped: ${limit.hit}` : 'Stopped before the row was sent';
     }
 
+    if (replaced.length > 0) {
+      result.replacedIds = replaced;
+      logger.info(`Seed ${name}: ${replaced.length} stored record(s) no longer exist in the org; inserted new ones`);
+    }
     // Kept rows (not rewritten this run) stay available as lookup targets next to the written ones.
-    // An id whose update failed is still a live record, so it stays; only updated ids are replaced
-    // (they are back in `result.ids`).
-    ids.set(name, [...(ids.get(name) ?? []).filter(id => !result.ids.includes(id)), ...result.ids]);
+    // An id whose update failed for another reason is still a live record, so it stays; updated ids are
+    // replaced (they are back in `result.ids`), and so are dead ids that a fresh insert replaced.
+    ids.set(name, [
+      ...(ids.get(name) ?? []).filter(id => !result.ids.includes(id) && !replaced.includes(id)),
+      ...result.ids
+    ]);
     results.push(result);
     if (result.inserted + result.updated > 0) {
       try {
         await options.onObjectWritten?.(result);
       } catch (error) {
         logger.warn(`Seed callback for ${name} failed: ${scrubSecrets(messageOf(error))}`);
+      }
+    }
+    if (result.failed > 0) {
+      try {
+        options.onObjectFailed?.(result, plan.order.slice(plan.order.indexOf(name) + 1));
+      } catch (error) {
+        logger.warn(`Seed failure hook for ${name} failed: ${scrubSecrets(messageOf(error))}`);
       }
     }
     logger.info(
@@ -553,7 +612,7 @@ async function writeChunk(
   updateIds: readonly string[],
   options: WriteOptions,
   report: {
-    accept: (id: string, values: SeedRecord) => void;
+    accept: (id: string, values: SeedRecord, index: number) => void;
     fail: (index: number, failure: { code?: string; message: string }, text?: string) => void;
   },
   limit: { hit?: string },
@@ -612,7 +671,7 @@ async function writeChunk(
       if (o.ok) {
         done.push({
           index: row.index,
-          report: () => report.accept(o.id, op === 'update' ? forUpdate(row.values, ctx) : row.values)
+          report: () => report.accept(o.id, op === 'update' ? forUpdate(row.values, ctx) : row.values, row.index)
         });
         return;
       }
@@ -632,11 +691,14 @@ async function writeChunk(
 
 /**
  * Second pass: set the optional lookups the planner deferred (they closed a cycle). Runs after all
- * inserts. Each created record gets a target id picked from `ids` by name, rotating over the target's
- * ids; a self lookup chains record i to record i+1 and leaves the last record unset (no wrap-around,
- * so no record points at itself and the chain has no cycle). Best-effort: a missing target is skipped silently,
- * update failures are logged and counted in `linkFailed` (never in `failed`), and nothing throws.
- * Only rows written this run are updated, in chunks of {@link CHUNK_SIZE}, and the run stops on abort.
+ * inserts, for each object written this run and each object in `options.relink`. Every row of the object
+ * is updated, kept rows (`knownIds`, earlier runs) as well as the ones written now, so a resume or a retry
+ * leaves no row unlinked; setting the same value again is harmless. Each row gets a target id picked from
+ * `ids` by name, rotating over the target's ids; a self lookup chains row i to row i+1 and leaves the last
+ * row unset (no wrap-around, so no row points at itself and the chain has no cycle). Writes only: no
+ * records are read. Best-effort: update failures are logged and counted in `linkFailed` (never in
+ * `failed`), and nothing throws. Lookups that did not fully link are listed in `pendingLinks` so the
+ * caller can keep them for the next run. Updates go in chunks of {@link CHUNK_SIZE}; the run stops on abort.
  */
 async function linkDeferred(
   connection: Connection,
@@ -646,21 +708,33 @@ async function linkDeferred(
   options: WriteOptions,
   logger: ILogger
 ): Promise<void> {
-  for (const result of results) {
-    // Only rows written this run are updated; kept rows (knownIds) are left as they are.
-    const own = result.ids;
-    for (const ref of plan.deferred.filter(d => d.object === result.object)) {
+  for (const name of options.relink ?? []) {
+    if (!results.some(r => r.object === name) && plan.deferred.some(d => d.object === name))
+      results.push({ object: name, inserted: 0, updated: 0, failed: 0, ids: [], records: [], failures: [] });
+  }
+  for (const result of [...results]) {
+    const all = ids.get(result.object) ?? [];
+    const refs = plan.deferred.filter(d => d.object === result.object);
+    if (all.length === 0 || refs.length === 0) continue;
+    const pending: Array<{ field: string; target: string }> = [];
+    for (const ref of refs) {
       if (options.signal?.aborted) return;
       const self = ref.target === ref.object;
-      const targets = self ? own : (ids.get(ref.target) ?? []);
-      if (own.length === 0 || targets.length === 0 || (self && targets.length < 2)) continue;
+      const targets = self ? all : (ids.get(ref.target) ?? []);
+      // One row cannot point at another row of its own.
+      if (self && all.length < 2) continue;
+      if (targets.length === 0) {
+        pending.push({ field: ref.field, target: ref.target });
+        continue;
+      }
       // Self lookup: a chain i -> i+1; the last row has nothing to point at and is not updated.
-      const rows = (self ? own.slice(0, -1) : own).map((id, i) => ({
+      const rows = (self ? all.slice(0, -1) : all).map((id, i) => ({
         Id: id,
         [ref.field]: self ? targets[i + 1] : targets[i % targets.length]
       }));
       let firstError: string | undefined;
       let linkedHere = 0;
+      let refFailed = false;
       for (let start = 0; start < rows.length; start += CHUNK_SIZE) {
         if (options.signal?.aborted) return;
         const chunk = rows.slice(start, start + CHUNK_SIZE);
@@ -672,16 +746,20 @@ async function linkDeferred(
               linkedHere++;
             } else {
               result.linkFailed = (result.linkFailed ?? 0) + 1;
+              refFailed = true;
               firstError ??= errorText(r);
             }
           }
         } catch (error) {
           result.linkFailed = (result.linkFailed ?? 0) + chunk.length;
+          refFailed = true;
           firstError ??= messageOf(error);
         }
       }
+      if (refFailed) pending.push({ field: ref.field, target: ref.target });
       if (linkedHere > 0) logger.info(`Linked ${linkedHere} ${ref.object}.${ref.field} row(s) to ${ref.target}`);
       if (firstError) logger.warn(`Seed link ${ref.object}.${ref.field} first error: ${scrubSecrets(firstError)}`);
     }
+    result.pendingLinks = pending;
   }
 }

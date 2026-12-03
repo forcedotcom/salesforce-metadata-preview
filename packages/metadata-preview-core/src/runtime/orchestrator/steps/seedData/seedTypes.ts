@@ -85,3 +85,9 @@ export const RECORDS_PER_OBJECT = 6;
  * objects) are exempt from it; they count toward the describe budget.
  */
 export const DEFAULT_MAX_OBJECTS = 200;
+
+/** An object left out of a run, with the reason (for logs). */
+export interface SkippedObject {
+  object: string;
+  reason: string;
+}

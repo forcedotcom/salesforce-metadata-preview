@@ -55,6 +55,16 @@
           "group": "navigation@1"
         }
       ]
+    },
+    "configuration": {
+      "title": "Salesforce Metadata Previewer",
+      "properties": {
+        "salesforce.metadataPreview.seedDataEnabled": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "Add sample records to the preview org after a deploy, so the previewed pages have data to show. Turn off to skip seeding."
+        }
+      }
     }
   },
   "scripts": {

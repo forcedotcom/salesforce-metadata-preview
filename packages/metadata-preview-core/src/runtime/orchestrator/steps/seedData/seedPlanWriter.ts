@@ -27,7 +27,7 @@ export const MAX_STORED_RECORDS = RECORDS_PER_OBJECT * 10;
 const TAG_TEXT_RE = new RegExp(`"${SEED_PLAN_TAG}"\\s*:\\s*true`);
 
 /** A single plain folder name: not empty, `.` or `..`, no separators, NUL or `:` (drive or stream), no edge whitespace. */
-const isValidPlanDirName = (name: string): boolean =>
+export const isValidPlanDirName = (name: string): boolean =>
   name !== '' && name !== '.' && name !== '..' && !/[\\/\0:]/.test(name) && name.trim() === name;
 
 export const isValidObjectApiName = (name: string): boolean => OBJECT_NAME_RE.test(name);
@@ -38,7 +38,10 @@ export interface SeedPlanRecord {
   values: SeedRecord;
 }
 
-/** An optional lookup set in a second pass, by name only (no ids). */
+/**
+ * An optional lookup set in a second pass, by name only (no ids). In a plan file the list is what is still
+ * to be set: all of them when the rows are written, then only the ones that did not link (none when all did).
+ */
 export interface SeedPlanDeferredReference {
   field: string;
   target: string;
@@ -57,7 +60,18 @@ export interface SeedPlanFile {
 }
 
 /** What the caller supplies for one object's plan; the tag and version are added on write. */
-export type SeedPlanInput = Omit<SeedPlanFile, typeof SEED_PLAN_TAG | 'version' | 'deferredReferences'> & {
+export type SeedPlanInput = Omit<
+  SeedPlanFile,
+  typeof SEED_PLAN_TAG | 'version' | 'deferredReferences' | 'fingerprint'
+> & {
+  /** Absent while the plan is in progress (see `inProgress`); the final write adds it. */
+  fingerprint?: string;
+  /**
+   * True from before the rows go in (the pending marker: no records, no fingerprint) until every row
+   * went in. The final write adds the fingerprint and drops the flag in one go, so a plan with records
+   * and no flag is a complete one. A same-org plan left in progress is topped up by the next run.
+   */
+  inProgress?: boolean;
   deferredReferences?: ReadonlyArray<SeedPlanDeferredReference>;
 };
 
@@ -101,7 +115,7 @@ const isWindowsPath = (p: string): boolean => /^(?:[A-Za-z]:\/|\/\/)/.test(slash
 /** Separator used by a path: backslash for a Windows-style path (even with mixed separators), else forward slash. */
 const sepOf = (p: string): string => (p.includes('\\') && (!p.includes('/') || isWindowsPath(p)) ? '\\' : '/');
 /** Join a folder and one child name (host-agnostic, no node deps). */
-const joinPath = (dir: string, name: string): string => {
+export const joinPath = (dir: string, name: string): string => {
   const sep = sepOf(dir);
   return /[\\/]$/.test(dir) ? dir + name : dir + sep + name;
 };
@@ -114,7 +128,7 @@ const joinPath = (dir: string, name: string): string => {
  * `!*` publish the plan files. A symlink or non-regular entry is never written through.
  * Returns false when it cannot be made right.
  */
-async function ensureGitignore(
+export async function ensureGitignore(
   projectFiles: IProjectFiles,
   dir: string,
   planDirName: string,
@@ -266,13 +280,13 @@ async function locatePlan(
 /**
  * Write (or update in place) `<projectRoot>/.seed-plan/<ObjectApiName>.json` after an
  * object's records were inserted. Returns true when the file was written.
- * Nothing is written for an object with zero records; the caller passes only
- * successfully inserted rows. Field keys in each record are sorted.
+ * Nothing is written for an object with zero records, except the pending marker (`inProgress`, written
+ * before the rows go in); the caller passes only successfully inserted rows. Field keys in each record are sorted.
  *
  * Update semantics: when a tagged file already exists, its parsed JSON is the
  * base. Unknown top-level keys are kept (existing key order is preserved, new
  * keys are appended). The known fields (`version`, `object`, `orgId`,
- * `fingerprint`, `records`) take the current run's values, and
+ * `fingerprint`, `inProgress`, `records`) take the current run's values, and
  * `deferredReferences` is set when non-empty and removed when empty. `records`
  * is replaced as given; the caller merges same-org records beforehand. A corrupted
  * existing file (see `corruptionOf`) is not merged: it is deleted (when the host has
@@ -331,7 +345,7 @@ async function writeOne(
   logger: ILogger
 ): Promise<boolean> {
   try {
-    if (!projectFiles.writeFile || plan.records.length === 0) return false;
+    if (!projectFiles.writeFile || (plan.records.length === 0 && !plan.inProgress)) return false;
     const location = await locatePlan(projectFiles, projectRoot, plan.object, logger, 'writing');
     if (!location) return false;
     if (!(await ensureGitignore(projectFiles, location.dir, location.planDirName, logger))) return false;
@@ -355,7 +369,10 @@ async function writeOne(
     body.version = SEED_SCHEMA_VERSION;
     body.object = plan.object;
     body.orgId = plan.orgId;
-    body.fingerprint = plan.fingerprint;
+    if (plan.fingerprint === undefined) delete body.fingerprint;
+    else body.fingerprint = plan.fingerprint;
+    if (plan.inProgress) body.inProgress = true;
+    else delete body.inProgress;
     body.records = plan.records.map(r => ({ id: r.id, values: sortKeys(r.values) as SeedRecord }));
     if (deferred.length > 0) body.deferredReferences = deferred.map(({ field, target }) => ({ field, target }));
     else delete body.deferredReferences;
@@ -367,13 +384,56 @@ async function writeOne(
   }
 }
 
+/**
+ * Delete the plan files of objects the project no longer uses. `used` is every object name the project
+ * scan found (any case); a plan file whose object is not in it is stale. Best effort and never throws.
+ * Needs `listFiles`, `deleteFile` and the plan guards; each candidate goes through `locatePlan`, so only a
+ * regular, tagged plan file directly inside the plan folder is ever deleted. The rows stay in the org.
+ * Returns the number of files deleted.
+ */
+export async function removeStaleSeedPlans(
+  projectFiles: IProjectFiles,
+  projectRoot: string,
+  used: Iterable<string>,
+  logger: ILogger
+): Promise<number> {
+  try {
+    const planDirName = projectFiles.seedPlanDir;
+    if (!projectFiles.listFiles || !projectFiles.deleteFile) return 0;
+    if (planDirName === undefined || !isValidPlanDirName(planDirName)) return 0;
+    const keep = new Set([...used].map(name => name.toLowerCase()));
+    const prefix = `${slashed(joinPath(projectRoot, planDirName))}/`;
+    let removed = 0;
+    for (const file of await projectFiles.listFiles([joinPath(projectRoot, planDirName)])) {
+      const rest = slashed(file).startsWith(prefix) ? slashed(file).slice(prefix.length) : undefined;
+      if (!rest || rest.includes('/') || !rest.endsWith('.json')) continue;
+      const object = rest.slice(0, -'.json'.length);
+      if (!isValidObjectApiName(object) || keep.has(object.toLowerCase())) continue;
+      const location = await locatePlan(projectFiles, projectRoot, object, logger, 'removing');
+      // Only an existing plan of ours: a missing file, a damaged one or a foreign one stays as it is.
+      if (!location?.existing || !location.content) continue;
+      await projectFiles.deleteFile(location.target);
+      removed++;
+      logger.info(`Removed the seed plan for ${object}: the project no longer uses it`);
+    }
+    return removed;
+  } catch (error) {
+    logger.warn(`Could not remove stale seed plan files: ${scrubSecrets(messageOf(error))}`);
+    return 0;
+  }
+}
+
 /** A stored plan as read back. Fields written by older or hand-edited files may be missing. */
 export interface StoredSeedPlan {
   version?: number;
   object: string;
   orgId?: string;
   fingerprint?: string;
+  /** True when the run that wrote this plan did not finish the object (see `SeedPlanInput.inProgress`). False when absent. */
+  inProgress?: boolean;
   records: SeedPlanRecord[];
+  /** Lookups still to set on this object's rows (not yet linked, or a link failed). Empty for older files. */
+  deferredReferences?: SeedPlanDeferredReference[];
 }
 
 /** What the reader can check a stored plan against. Each part is optional; what is given is enforced. */
@@ -449,12 +509,20 @@ export async function readSeedPlanFile(
     if (droppedKeys > 0) logger.warn(`Dropped ${droppedKeys} value(s) from ${fileLabel}: not a field of ${object}`);
     if (overCap > 0)
       logger.warn(`Dropped ${overCap} record(s) from ${fileLabel}: more than ${MAX_STORED_RECORDS} are never kept`);
+    const deferredReferences: SeedPlanDeferredReference[] = [];
+    for (const d of Array.isArray(parsed.deferredReferences) ? (parsed.deferredReferences as unknown[]) : []) {
+      const field = isRecord(d) ? str(d.field) : undefined;
+      const target = isRecord(d) ? str(d.target) : undefined;
+      if (field && target) deferredReferences.push({ field, target });
+    }
     return {
       version: typeof parsed.version === 'number' ? parsed.version : undefined,
       object,
       orgId,
       fingerprint: str(parsed.fingerprint),
-      records
+      inProgress: parsed.inProgress === true ? true : undefined,
+      records,
+      deferredReferences
     };
   } catch (error) {
     logger.warn(`Could not read seed plan file for ${object}: ${scrubSecrets(messageOf(error))}`);

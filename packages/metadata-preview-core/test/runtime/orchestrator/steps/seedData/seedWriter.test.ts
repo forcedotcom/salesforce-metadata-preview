@@ -653,6 +653,84 @@ describe('restricted picklist retries', () => {
       expect(results.find(r => r.object === 'A')).toMatchObject({ linkFailed: 1, failed: 0 });
     });
 
+    it('lists the lookups that did not fully link as pendingLinks, and none when all linked', async () => {
+      const ok = withUpdate();
+      const done = await go(ok.connection, cycle(), { A: rows('a1'), B: rows('b1') });
+      expect(done.find(r => r.object === 'A')!.pendingLinks).toEqual([]);
+      const bad = withUpdate(c => c.records.map(() => ({ success: false, errors: [{ message: 'nope' }] })));
+      const failed = await go(bad.connection, cycle(), { A: rows('a1'), B: rows('b1') });
+      expect(failed.find(r => r.object === 'A')!.pendingLinks).toEqual([{ field: 'B__c', target: 'B' }]);
+      const noTarget = await go(withUpdate().connection, cycle(), { A: rows('a1') });
+      expect(noTarget[0].pendingLinks).toEqual([{ field: 'B__c', target: 'B' }]);
+    });
+
+    it('sets the lookup on kept rows too after a top-up', async () => {
+      const { connection, updates } = withUpdate();
+      const results = await go(
+        connection,
+        cycle(),
+        { A: rows('a1'), B: rows('b1') },
+        {
+          ...options,
+          knownIds: new Map([['A', ['ka1', 'ka2']]])
+        }
+      );
+      const [a, b] = [results.find(r => r.object === 'A')!, results.find(r => r.object === 'B')!];
+      expect(updates[0].records).toEqual(['ka1', 'ka2', a.ids[0]].map(Id => ({ Id, B__c: b.ids[0] })));
+      expect(a).toMatchObject({ linked: 3, pendingLinks: [] });
+    });
+
+    it('chains a self lookup across kept and new rows', async () => {
+      const A = obj('A', [{ field: 'Parent__c', target: 'A', required: false }]);
+      const { connection, updates } = withUpdate();
+      const [r] = await go(connection, [A], { A: rows('a1') }, { ...options, knownIds: new Map([['A', ['ka1']]]) });
+      expect(updates[0].records).toEqual([{ Id: 'ka1', Parent__c: r.ids[0] }]);
+    });
+
+    it('links the kept rows of an object in `relink` even when it wrote nothing this run', async () => {
+      const { connection, updates } = withUpdate();
+      const results = await go(
+        connection,
+        cycle(),
+        { B: rows('b1') },
+        {
+          ...options,
+          knownIds: new Map([['A', ['ka1', 'ka2']]]),
+          relink: new Set(['A'])
+        }
+      );
+      const [a, b] = [results.find(r => r.object === 'A')!, results.find(r => r.object === 'B')!];
+      expect(updates).toHaveLength(1);
+      expect(updates[0]).toEqual({
+        object: 'A',
+        records: ['ka1', 'ka2'].map(Id => ({ Id, B__c: b.ids[0] }))
+      });
+      expect(a).toMatchObject({ inserted: 0, updated: 0, failed: 0, linked: 2, pendingLinks: [] });
+    });
+
+    it('does not link an object that wrote nothing and is not in `relink`', async () => {
+      const { connection, updates } = withUpdate();
+      await go(connection, cycle(), { B: rows('b1') }, { ...options, knownIds: new Map([['A', ['ka1']]]) });
+      expect(updates).toHaveLength(0);
+    });
+
+    it('leaves pendingLinks unset when the run is stopped before linking', async () => {
+      const ctl = new AbortController();
+      ctl.abort();
+      const results = await go(
+        withUpdate().connection,
+        cycle(),
+        { B: rows('b1') },
+        {
+          ...options,
+          signal: ctl.signal,
+          knownIds: new Map([['A', ['ka1']]]),
+          relink: new Set(['A'])
+        }
+      );
+      expect(results.every(r => r.pendingLinks === undefined)).toBe(true);
+    });
+
     it('chunks updates at 200 and stops on abort', async () => {
       const ctl = new AbortController();
       const { connection, updates } = withUpdate(c => {
@@ -924,7 +1002,7 @@ describe('restricted picklist retries', () => {
       const connection = {
         sobject: () => ({
           update: jest.fn(async () => [
-            { success: false, errors: [{ message: 'gone', statusCode: 'ENTITY_IS_DELETED' }] },
+            { success: false, errors: [{ message: 'locked', statusCode: 'ENTITY_IS_LOCKED' }] },
             { success: true, id: 'id2' }
           ])
         })
@@ -938,9 +1016,153 @@ describe('restricted picklist retries', () => {
         createStubLogger()
       );
       expect(results[0].failures).toEqual([
-        { index: 0, op: 'update', id: 'id1', code: 'ENTITY_IS_DELETED', message: 'gone' }
+        { index: 0, op: 'update', id: 'id1', code: 'ENTITY_IS_LOCKED', message: 'locked' }
       ]);
       expect(results[0]).toMatchObject({ updated: 1, failed: 1 });
+      expect(results[0].replacedIds).toBeUndefined();
+    });
+
+    describe('a stored id whose record is gone', () => {
+      const run = async (
+        code: string,
+        createResult: (rows: Array<Record<string, unknown>>) => Array<Record<string, unknown>> = recs =>
+          recs.map((_r, i) => ({ success: true, id: `new${i}` }))
+      ) => {
+        const calls: Array<{ op: string; rows: Array<Record<string, unknown>> }> = [];
+        const connection = {
+          sobject: () => ({
+            update: jest.fn(async (recs: Array<Record<string, unknown>>) => {
+              calls.push({ op: 'update', rows: recs });
+              return recs.map(r =>
+                r.Id === 'id1'
+                  ? { success: false, errors: [{ message: 'gone', statusCode: code }] }
+                  : { success: true, id: r.Id }
+              );
+            }),
+            create: jest.fn(async (recs: Array<Record<string, unknown>>) => {
+              calls.push({ op: 'create', rows: recs });
+              return createResult(recs);
+            })
+          })
+        } as unknown as Connection;
+        const logger = createStubLogger();
+        const results = await writeSeedRecords(
+          connection,
+          planSeedOrder([obj('Car__c')]),
+          new Map([['Car__c', obj('Car__c')]]),
+          new Map([['Car__c', rows('a', 'b')]]),
+          { ...options, updateIds: new Map([['Car__c', ['id1', 'id2']]]), sleep: async () => undefined },
+          logger
+        );
+        return { calls, results, logger };
+      };
+
+      it.each(['ENTITY_IS_DELETED', 'INVALID_CROSS_REFERENCE_KEY'])(
+        'inserts a fresh row for %s and reports the dead id as replaced',
+        async code => {
+          const { calls, results } = await run(code);
+          expect(calls).toEqual([
+            {
+              op: 'update',
+              rows: [
+                { Id: 'id1', Name: 'a' },
+                { Id: 'id2', Name: 'b' }
+              ]
+            },
+            { op: 'create', rows: [{ Name: 'a' }] }
+          ]);
+          expect(results[0]).toMatchObject({
+            inserted: 1,
+            updated: 1,
+            failed: 0,
+            ids: ['id2', 'new0'],
+            replacedIds: ['id1']
+          });
+          expect(results[0].failures).toEqual([]);
+        }
+      );
+
+      it('builds the full insert row (record type, user and planned lookups) for a dead id', async () => {
+        const Parent = obj('Parent');
+        const Car = obj('Car__c', [{ field: 'Main__c', target: 'Parent', required: true }], {
+          userReferences: ['Driver__c'],
+          recordTypeIds: ['012A']
+        });
+        const calls: Array<{ op: string; rows: Array<Record<string, unknown>> }> = [];
+        const connection = {
+          sobject: () => ({
+            update: jest.fn(async (recs: Array<Record<string, unknown>>) => {
+              calls.push({ op: 'update', rows: recs });
+              return [{ success: false, errors: [{ message: 'gone', statusCode: 'ENTITY_IS_DELETED' }] }];
+            }),
+            create: jest.fn(async (recs: Array<Record<string, unknown>>) => {
+              calls.push({ op: 'create', rows: recs });
+              return recs.map((_r, i) => ({ success: true, id: `new${i}` }));
+            })
+          })
+        } as unknown as Connection;
+        await writeSeedRecords(
+          connection,
+          planSeedOrder([Parent, Car]),
+          new Map([
+            ['Parent', Parent],
+            ['Car__c', Car]
+          ]),
+          new Map([['Car__c', rows('a')]]),
+          { ...options, knownIds: new Map([['Parent', ['P1']]]), updateIds: new Map([['Car__c', ['id1']]]) },
+          createStubLogger()
+        );
+        expect(calls).toEqual([
+          { op: 'update', rows: [{ Id: 'id1', Name: 'a' }] },
+          { op: 'create', rows: [{ Name: 'a', Driver__c: '005U', RecordTypeId: '012A', Main__c: 'P1' }] }
+        ]);
+      });
+
+      it('keeps the dead id and counts one insert failure when the fresh insert fails', async () => {
+        const { results } = await run('ENTITY_IS_DELETED', recs =>
+          recs.map(() => ({ success: false, errors: [{ message: 'bad', statusCode: 'X' }] }))
+        );
+        expect(results[0].replacedIds).toBeUndefined();
+        expect(results[0]).toMatchObject({ inserted: 0, updated: 1, failed: 1 });
+        expect(results[0].failures).toEqual([{ index: 0, op: 'insert', code: 'X', message: 'bad' }]);
+      });
+
+      it('gives children the new id, never the dead one', async () => {
+        const Parent = obj('Parent');
+        const Child = obj('Child', [{ field: 'Main__c', target: 'Parent', required: true }]);
+        const creates: Array<Array<Record<string, unknown>>> = [];
+        const connection = {
+          sobject: (name: string) => ({
+            update: jest.fn(async () => [
+              { success: false, errors: [{ message: 'gone', statusCode: 'ENTITY_IS_DELETED' }] }
+            ]),
+            create: jest.fn(async (recs: Array<Record<string, unknown>>) => {
+              if (name === 'Child') creates.push(recs);
+              return recs.map(() => ({ success: true, id: name === 'Parent' ? 'P-new' : 'c0' }));
+            })
+          })
+        } as unknown as Connection;
+        await writeSeedRecords(
+          connection,
+          planSeedOrder([Parent, Child]),
+          new Map([
+            ['Parent', Parent],
+            ['Child', Child]
+          ]),
+          new Map([
+            ['Parent', rows('p1')],
+            ['Child', rows('c1')]
+          ]),
+          {
+            ...options,
+            knownIds: new Map([['Parent', ['P-old']]]),
+            updateIds: new Map([['Parent', ['P-old']]]),
+            sleep: async () => undefined
+          },
+          createStubLogger()
+        );
+        expect(creates[0]).toEqual([{ Name: 'c1', Main__c: 'P-new' }]);
+      });
     });
 
     it('keeps a parent whose update failed as a lookup target for its children', async () => {
@@ -994,6 +1216,51 @@ describe('restricted picklist retries', () => {
         }
       );
       expect(calls[0].records).toEqual([{ Name: 'c1', Main__c: 'P-known' }]);
+    });
+  });
+
+  describe('skip and failure hooks', () => {
+    it('skips objects in the skip map, including ones added by onObjectFailed', async () => {
+      const A = obj('A');
+      const B = obj('B', [{ field: 'A__c', target: 'A', required: false }]);
+      const C = obj('C', [{ field: 'B__c', target: 'B', required: false }]);
+      const skip = new Map<string, string>();
+      const { calls, results } = await run(
+        [A, B, C],
+        { A: rows('bad'), B: rows('b'), C: rows('c') },
+        {
+          ...options,
+          skip,
+          onObjectFailed: (r, pending) => {
+            if (r.object === 'A') for (const p of pending) skip.set(p, 'shared-failure');
+          }
+        }
+      );
+      expect(calls.map(c => c.object)).toEqual(['A']);
+      expect(results.map(r => r.object)).toEqual(['A']);
+    });
+
+    it('does not call onObjectFailed for a clean object and survives a throwing hook', async () => {
+      const hook = jest.fn(() => {
+        throw new Error('boom');
+      });
+      const { logger, results } = await run([obj('A')], { A: rows('bad') }, { ...options, onObjectFailed: hook });
+      expect(hook).toHaveBeenCalledWith(expect.objectContaining({ object: 'A' }), []);
+      expect(results[0].failed).toBe(1);
+      expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('failure hook for A failed: boom'));
+      const hook2 = jest.fn();
+      await run([obj('A')], { A: rows('ok') }, { ...options, onObjectFailed: hook2 });
+      expect(hook2).not.toHaveBeenCalled();
+    });
+
+    it('scrubs secrets from the error of a throwing failure hook', async () => {
+      const hook = jest.fn(() => {
+        throw new Error('hook failed https://x/?sid=SECRET123 end');
+      });
+      const { logger } = await run([obj('A')], { A: rows('bad') }, { ...options, onObjectFailed: hook });
+      const logged = (logger.warn as jest.Mock).mock.calls.map(c => String(c[0])).join('\n');
+      expect(logged).toContain('failure hook for A failed');
+      expect(logged).not.toContain('SECRET123');
     });
   });
 });

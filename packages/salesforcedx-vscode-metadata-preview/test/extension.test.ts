@@ -347,6 +347,47 @@ describe('extension', () => {
     expect(channel.dispose).toHaveBeenCalledTimes(1);
   });
 
+  describe('seedDataEnabled setting', () => {
+    const setup = (): void => {
+      (vscode.window.createOutputChannel as jest.Mock).mockReturnValue({
+        appendLine: jest.fn(),
+        show: jest.fn(),
+        dispose: jest.fn()
+      });
+      (vscode.workspace as any).workspaceFolders = undefined;
+      (vscode.window as any).activeTextEditor = { document: { uri: { fsPath: '/workspace/x.cls' } } };
+    };
+
+    it('passes seedData: { enabled: false } to the first run and the retry when the setting is false', async () => {
+      setup();
+      (vscode.workspace.getConfiguration as jest.Mock).mockReturnValue({
+        get: jest.fn((key: string, defaultValue?: unknown) => (key === 'seedDataEnabled' ? false : defaultValue))
+      });
+      previewMock.mockResolvedValueOnce({ status: 'failed', reason: 'boom', retryable: true });
+
+      activate(createContext());
+      await getPreviewHandler()();
+      expect(previewMock).toHaveBeenLastCalledWith({ filePath: '/workspace/x.cls', seedData: { enabled: false } });
+
+      previewMock.mockResolvedValueOnce({ status: 'ok', frontdoorUrl: 'https://x/secur/frontdoor.jsp' });
+      (createdPanels[0].showError.mock.calls[0][1] as () => void)();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(previewMock).toHaveBeenCalledTimes(2);
+      expect(previewMock).toHaveBeenLastCalledWith({ filePath: '/workspace/x.cls', seedData: { enabled: false } });
+    });
+
+    it('passes seedData: { enabled: true } when the setting is unset', async () => {
+      setup();
+      previewMock.mockResolvedValue({ status: 'ok', frontdoorUrl: 'https://x.salesforce.com/secur/frontdoor.jsp' });
+
+      activate(createContext());
+      await getPreviewHandler()();
+
+      expect(previewMock).toHaveBeenCalledWith({ filePath: '/workspace/x.cls', seedData: { enabled: true } });
+    });
+  });
+
   it('preview command opens simpleBrowser when engine returns a frontdoor URL', async () => {
     const channel = { appendLine: jest.fn(), show: jest.fn(), dispose: jest.fn() };
     (vscode.window.createOutputChannel as jest.Mock).mockReturnValue(channel);
@@ -363,7 +404,7 @@ describe('extension', () => {
     activate(createContext());
     await getPreviewHandler()();
 
-    expect(previewMock).toHaveBeenCalledWith({ filePath: '/workspace/x.cls' });
+    expect(previewMock).toHaveBeenCalledWith({ filePath: '/workspace/x.cls', seedData: { enabled: true } });
     // The loading panel opens and is wired into the UI service BEFORE preview runs.
     expect(panelCreateMock).toHaveBeenCalledTimes(1);
     const createOrder = panelCreateMock.mock.invocationCallOrder[0];
@@ -391,7 +432,7 @@ describe('extension', () => {
     activate(createContext());
     await getPreviewHandler()();
 
-    expect(previewMock).toHaveBeenCalledWith({ filePath: '/workspace/x.cls' });
+    expect(previewMock).toHaveBeenCalledWith({ filePath: '/workspace/x.cls', seedData: { enabled: true } });
     // The panel disposes so it never hangs; the toast path surfaces the message.
     expect(createdPanels[0].dispose).toHaveBeenCalledTimes(1);
     // simpleBrowser.show must NOT be called for non-ok results.
@@ -416,7 +457,7 @@ describe('extension', () => {
     activate(createContext());
     await getPreviewHandler()();
 
-    expect(previewMock).toHaveBeenCalledWith({ filePath: '/workspace/x.cls' });
+    expect(previewMock).toHaveBeenCalledWith({ filePath: '/workspace/x.cls', seedData: { enabled: true } });
     // The panel is NOT disposed on failure — it swaps in place to the error state.
     expect(createdPanels[0].dispose).not.toHaveBeenCalled();
     expect(createdPanels[0].showError).toHaveBeenCalledTimes(1);
@@ -652,7 +693,7 @@ describe('extension', () => {
 
         await getPreviewHandler()();
 
-        expect(previewMock).toHaveBeenCalledWith({ filePath: '/workspace/x.cls' });
+        expect(previewMock).toHaveBeenCalledWith({ filePath: '/workspace/x.cls', seedData: { enabled: true } });
         expect(createdPanels[0].dispose).toHaveBeenCalled();
         expect(vscode.commands.executeCommand).toHaveBeenCalledWith('simpleBrowser.show', OK.frontdoorUrl);
         expect(resetConversationMock).toHaveBeenCalledTimes(1);
@@ -833,7 +874,7 @@ describe('extension', () => {
     await Promise.resolve();
 
     expect(previewMock).toHaveBeenCalledTimes(2);
-    expect(previewMock).toHaveBeenLastCalledWith({ filePath: '/workspace/x.cls' });
+    expect(previewMock).toHaveBeenLastCalledWith({ filePath: '/workspace/x.cls', seedData: { enabled: true } });
     // Retry swaps the panel out of the error state back to the loading stepper
     // before the re-run; otherwise the error screen stays frozen the whole time.
     expect(createdPanels[0].showLoading).toHaveBeenCalledTimes(1);
@@ -1072,7 +1113,7 @@ describe('extension', () => {
     const result = await getPreviewHandler()();
 
     // The no-file branch now runs a real (home-page) preview with NO filePath.
-    expect(previewMock).toHaveBeenCalledWith({ filePath: undefined });
+    expect(previewMock).toHaveBeenCalledWith({ filePath: undefined, seedData: { enabled: true } });
     // It is NOT an error anymore.
     expect(vscode.window.showErrorMessage).not.toHaveBeenCalledWith('No file selected for preview');
     // The loading panel opens for the home preview just like a file preview.

@@ -4,6 +4,7 @@ import { decodeBase64 } from './decodeBase64';
 import { DEFAULT_MAX_OBJECTS, SeedField, SeedFieldKind, SeedObject, SeedReference } from './seedTypes';
 import { ProjectUsage, seedObjectKind } from './seedUsage';
 import { messageOf, scrubSecrets } from '../../../utils/utils';
+import { codeOf, isTransientError } from './seedWriter';
 
 /** The slice of a describe field result the seeder reads. */
 export interface DescribeFieldLike {
@@ -321,6 +322,77 @@ function requiredParents(describe: DescribeSObjectLike, present: ReadonlySet<str
   return out;
 }
 
+/** Wait before the one retry of a wave's transient failures. */
+export const DESCRIBE_RETRY_DELAY_MS = 5000;
+
+export interface BuildSeedObjectsOptions {
+  /** Injectable for tests. Must resolve early when the signal aborts. Default: a timer that the signal wakes. */
+  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  /** Wait before the one retry of a wave's transient failures. Default {@link DESCRIBE_RETRY_DELAY_MS}. */
+  retryDelayMs?: number;
+  /** Called for an object that is left out of this run because its describe failed or describing stopped, with why. */
+  onDescribeUnavailable?: (name: string, reason?: string) => void;
+}
+
+/** A timer that the signal wakes up early. */
+const sleepUnlessAborted = (ms: number, signal?: AbortSignal): Promise<void> =>
+  new Promise(resolve => {
+    if (signal?.aborted) return resolve();
+    const done = (): void => {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', done);
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    signal?.addEventListener('abort', done, { once: true });
+  });
+
+/** An expired or invalid session: nothing else in this run can work, so it is never retried. */
+const isAuthError = (error: unknown): boolean =>
+  /INVALID_SESSION_ID|INVALID_LOGIN|INVALID_AUTH_HEADER|SESSION_EXPIRED|session expired|invalid session/i.test(
+    `${codeOf(error) ?? ''} ${messageOf(error)}`
+  );
+
+/** Worth one more try: network errors, timeouts, limits, HTTP 5xx. Not-found and invalid-type errors are not. */
+const isTransientCall = (error: unknown): boolean => isTransientError(codeOf(error), messageOf(error));
+
+/**
+ * Run one call per name, all at once. Failures that may pass (see {@link isTransientCall}) are tried once
+ * more together after a single wait (abort-aware; skipped when aborted), not one wait per name. Other
+ * failures are final at once. `stop` says why no further wave should run: a session error, or every call
+ * of the wave failed twice.
+ */
+async function settleWave<T>(
+  names: string[],
+  run: (name: string) => Promise<T>,
+  options: BuildSeedObjectsOptions,
+  signal?: AbortSignal
+): Promise<{ results: PromiseSettledResult<T>[]; stop?: string }> {
+  const attempt = (list: string[]): Promise<PromiseSettledResult<T>[]> =>
+    Promise.allSettled(list.map(async n => run(n)));
+  const authStop = (rs: PromiseSettledResult<T>[]): string | undefined => {
+    const auth = rs.find(r => r.status === 'rejected' && isAuthError(r.reason)) as PromiseRejectedResult | undefined;
+    return auth && `session error: ${scrubSecrets(messageOf(auth.reason))}`;
+  };
+  const results = await attempt(names);
+  const first = authStop(results);
+  if (first) return { results, stop: first };
+  const retry = results.flatMap((r, i) => (r.status === 'rejected' && isTransientCall(r.reason) ? [i] : []));
+  if (retry.length === 0 || signal?.aborted) return { results };
+  await (options.sleep ?? sleepUnlessAborted)(options.retryDelayMs ?? DESCRIBE_RETRY_DELAY_MS, signal);
+  if (signal?.aborted) return { results };
+  const again = await attempt(retry.map(i => names[i]));
+  retry.forEach((i, k) => (results[i] = again[k]));
+  const stop = authStop(again);
+  if (stop) return { results, stop };
+  if (retry.length === names.length && again.every(r => r.status === 'rejected'))
+    return {
+      results,
+      stop: `every call of a wave failed twice: ${scrubSecrets(messageOf((again[0] as PromiseRejectedResult).reason))}`
+    };
+  return { results };
+}
+
 /**
  * Describe the objects on the preview org and return them as
  * {@link SeedObject}s, in waves of parallel describes.
@@ -329,8 +401,11 @@ function requiredParents(describe: DescribeSObjectLike, present: ReadonlySet<str
  * referenced standard objects) plus the required parents of whatever was
  * described (see {@link requiredParents} for the minimal pull: describe only,
  * required lookups only, no setup objects; exempt from the cap, counted in the describe budget). Never
- * enumerates org objects. An object describe cannot find is skipped: there is no local
- * fallback schema.
+ * enumerates org objects. Transient describe failures of a wave are retried once after
+ * {@link DESCRIBE_RETRY_DELAY_MS} (abort-aware); other failures, such as not-found, are not retried. An object
+ * whose describe fails is skipped and reported through `options.onDescribeUnavailable`: there is no local
+ * fallback schema. Breaker: after a session error, or when a whole wave fails twice, no further wave runs and
+ * the objects not yet described are reported the same way.
  * Objects the project defines keep every field; everything else keeps only the
  * fields the project references plus required and identity fields. Capped at
  * `maxObjects` in queue order: most-used objects first (`usage.objectUseCounts`, a missing entry is 0), then by name. Objects past the cap or not createable are
@@ -353,7 +428,8 @@ export async function buildSeedObjects(
   logger: ILogger,
   signal?: AbortSignal,
   /** Receives the names of objects left out because every record type was dropped. */
-  skippedForRecordTypes?: string[]
+  skippedForRecordTypes?: string[],
+  options: BuildSeedObjectsOptions = {}
 ): Promise<SeedObject[]> {
   // The cap comes from the host: anything but a whole number (NaN, 2.5, Infinity, undefined) uses the default.
   const maxObjects = Number.isInteger(requestedMaxObjects) ? requestedMaxObjects : DEFAULT_MAX_OBJECTS;
@@ -378,8 +454,9 @@ export async function buildSeedObjects(
   const budget = Math.ceil(maxObjects * DESCRIBE_BUDGET_FACTOR);
   let budgetHit = false;
 
+  let stopped = false;
   const drain = async (): Promise<void> => {
-    while (queue.length > 0) {
+    while (queue.length > 0 && !stopped) {
       if (signal?.aborted) {
         logger.warn('Seed describe stopped early: aborted');
         break;
@@ -403,15 +480,20 @@ export async function buildSeedObjects(
       if (wave.length === 0) break;
       queue = queue.filter(n => !wave.includes(n) && !tried.has(n));
       wave.forEach(n => tried.add(n));
-      const results = await Promise.allSettled(
-        wave.map(name => connection.describe(name) as unknown as Promise<DescribeSObjectLike>)
+      const { results, stop } = await settleWave(
+        wave,
+        async name => (await connection.describe(name)) as unknown as DescribeSObjectLike,
+        options,
+        signal
       );
       results.forEach((result, i) => {
         const name = wave[i];
         if (result.status === 'rejected') {
           // No local fallback schema: seeding runs after a successful deploy, so describe is the source of
           // truth, and a describe failure means the writes would fail too.
-          logger.warn(`Skipping ${name}: describe failed: ${scrubSecrets(messageOf(result.reason))}`);
+          const reason = scrubSecrets(messageOf(result.reason));
+          logger.warn(`Skipping ${name}: describe failed: ${reason}`);
+          options.onDescribeUnavailable?.(name, reason);
           return;
         }
         if (!result.value.createable) {
@@ -438,12 +520,21 @@ export async function buildSeedObjects(
           queue = [parent, ...queue.filter(n => n !== parent)];
         }
       });
+      if (stop) {
+        // Report what would have been described, by the same room rule as a wave: the cap still applies.
+        stopped = true;
+        let left = maxObjects - built();
+        const unreached = queue.filter(n => !tried.has(n) && (pulled.has(n) || left-- > 0));
+        logger.warn(`Stopped describing (${stop}); not described: ${unreached.join(', ') || 'none'}`);
+        for (const name of unreached) options.onDescribeUnavailable?.(name, stop);
+        queue = [];
+      }
     }
   };
   await drain();
   // A required polymorphic lookup whose chosen target was never described (failed, not createable, cut by
   // the budget) may have other `referenceTo` candidates: try those once so the child is not dropped needlessly.
-  if (!signal?.aborted) {
+  if (!signal?.aborted && !stopped) {
     const alternates = new Set<string>();
     const described = new Set(describes.keys());
     for (const d of describes.values()) {
@@ -495,18 +586,20 @@ export async function buildSeedObjects(
     }
     described.push(obj);
   }
-  return withRecordTypePicklists(connection, described, logger, signal, skippedForRecordTypes);
+  return withRecordTypePicklists(connection, described, logger, options, signal, skippedForRecordTypes);
 }
 
 /**
  * Narrow each object's picklists per record type from `layouts()`, in waves of
- * {@link DESCRIBE_CONCURRENCY}. A failed call warns and keeps the object-wide values. An object whose
+ * {@link DESCRIBE_CONCURRENCY}. A failed call warns and keeps the object-wide values; transient failures are
+ * retried and a session error or a wave that fails twice stops the remaining waves (same helper as describe). An object whose
  * custom record types are all dropped is left out, so the planner drops its required children too.
  */
 async function withRecordTypePicklists(
   connection: Connection,
   objects: SeedObject[],
   logger: ILogger,
+  options: BuildSeedObjectsOptions,
   signal?: AbortSignal,
   skippedNames?: string[]
 ): Promise<SeedObject[]> {
@@ -515,8 +608,11 @@ async function withRecordTypePicklists(
   for (let i = 0; i < withTypes.length && !signal?.aborted; i += DESCRIBE_CONCURRENCY) {
     const wave = withTypes.slice(i, i + DESCRIBE_CONCURRENCY);
     // An async wrapper turns a synchronous throw into a rejection too.
-    const results = await Promise.allSettled(
-      wave.map(async o => (await connection.sobject(o.name).layouts()) as unknown as DescribeLayoutsLike)
+    const { results, stop } = await settleWave(
+      wave.map(o => o.name),
+      async name => (await connection.sobject(name).layouts()) as unknown as DescribeLayoutsLike,
+      options,
+      signal
     );
     results.forEach((result, j) => {
       const obj = wave[j];
@@ -533,6 +629,10 @@ async function withRecordTypePicklists(
         skippedNames?.push(obj.name);
       }
     });
+    if (stop) {
+      logger.warn(`Stopped reading record type picklists (${stop}); keeping all values for the rest`);
+      break;
+    }
   }
   return objects.filter(o => !skipped.has(o));
 }

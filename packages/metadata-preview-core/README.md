@@ -45,6 +45,12 @@ The runtime classes (`OrgManager`, `PreviewOrchestrator`, the steps, `OrgUtilsIm
 - Plan files list the records the step created, so a later run can reuse them. They live in `<projectRoot>/.seed-plan/`. The SDK writes only there, and never deletes org records.
 - A plan the step cannot trust (no org id, invalid JSON) is ignored and replaced on the next write. Plan ids are only format-checked: a record deleted in the org later is not detected.
 - An update of a kept record sends only the generated field values, not its record type or lookups.
+- On the next preview the step reads each object's plan. Same org and same schema: the kept records are reused and nothing is inserted. Schema changed: the kept records are updated by id. Another org or no usable plan: new records are inserted. An interrupted run is finished on the next preview.
+- Only one preview seeds a project at a time. A second one is skipped with "Another preview is seeding this project". The host's `writeFile` must honor `{ exclusive: true }`, and `deleteFile` is needed to clear a stale lock.
+- Plan files of objects the project no longer uses are deleted (needs `listFiles` and `deleteFile`). The rows stay in the org.
+- A describe that fails with a transient error is retried once. If every describe failed, the step reports `failed`. A skipped object makes an otherwise clean run `partial`.
+- A failure that names customer code (a trigger or flow) skips the other objects that share it.
+- Step messages and skip reasons are English only. Cancelling a seed from the host is not supported; only the 5 minute step timeout stops it.
 - Plan files need `getProjectRoot`, `writeFile`, `statPath` and `realPath`. If any is missing, no plan files are written.
 
 ## Seed data: scan and describe
@@ -64,7 +70,7 @@ The runtime classes (`OrgManager`, `PreviewOrchestrator`, the steps, `OrgUtilsIm
 Optional `IProjectFiles` members the seed scan uses. Without them the scan finds nothing and seeding does nothing (it is best-effort).
 
 - `listFiles?(roots, limit?)`: all file paths (recursive, files only) under the roots. Skip `node_modules`, `.git`, `.sfdx`, `.sf`, `staticresources` and `*.min.js`, stay inside the roots, and guard against symlink loops. Stop at `limit` in a stable order.
-- `isPathInside?(root, file)`: the host's path rule (separators, drive letters, case).
+- `isPathInside?(root, file)`: the host's path rule (separators, drive letters, case). The core has no OS logic of its own. Without it, no plan files are written and the scan finds nothing.
 - `readFile?`, `statPath?`, `realPath?`: read files inside the scanned roots. Large files are skipped.
 
 ## License

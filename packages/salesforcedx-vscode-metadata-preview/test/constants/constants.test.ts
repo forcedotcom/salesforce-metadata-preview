@@ -1,4 +1,9 @@
-import { CONFIG_SECTION, DEFAULT_PROJECT_SOURCE, FIX_WITH_VIBES_SETTING } from '../../src/constants/constants';
+import {
+  CONFIG_SECTION,
+  DEFAULT_PROJECT_SOURCE,
+  FIX_WITH_VIBES_SETTING,
+  SEED_DATA_SETTING
+} from '../../src/constants/constants';
 import packageJson from '../../package.json';
 
 describe('constants', () => {
@@ -23,8 +28,21 @@ describe('constants', () => {
       // internal user opts in by hand-editing settings.json. If the feature is
       // ever surfaced to users, re-declare the setting (boolean, default false)
       // and restore the manifest type/default assertions this test used to make.
-      const contributes = packageJson.contributes as { configuration?: unknown };
-      expect(contributes.configuration).toBeUndefined();
+      const contributes = packageJson.contributes as { configuration?: { properties: Record<string, unknown> } };
+      expect(contributes.configuration?.properties).not.toHaveProperty(fullKey);
+    });
+  });
+
+  describe('seed data setting wiring', () => {
+    const fullKey = `${CONFIG_SECTION}.${SEED_DATA_SETTING}`;
+
+    it('composes to the expected fully-qualified setting key', () => {
+      expect(fullKey).toBe('salesforce.metadataPreview.seedDataEnabled');
+    });
+
+    it('is declared in the manifest as a boolean that defaults to true', () => {
+      const contributes = packageJson.contributes as { configuration?: { properties: Record<string, unknown> } };
+      expect(contributes.configuration?.properties[fullKey]).toMatchObject({ type: 'boolean', default: true });
     });
   });
 });

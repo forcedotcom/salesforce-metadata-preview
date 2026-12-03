@@ -936,6 +936,24 @@ export function splitSelect(select: string): string[] {
   return fields;
 }
 
+/** The object a trigger source is declared on (`trigger X on Car__c`). */
+export const triggerObject = (source: string): string | undefined => source.match(APEX_TRIGGER_RE)?.[1];
+
+/** The start object of a record-triggered flow, from its metadata XML. Undefined for flows without one. */
+export function flowStartObject(xml: string, logger?: ILogger, label = 'flow'): string | undefined {
+  const root = parseXmlText(xml, label, logger);
+  return root === undefined ? undefined : textsAt(root, 'start', 'object')[0];
+}
+
+/** Labels of a flow (`<label>`, and `<processLabel>` when present), from its metadata XML. */
+export function flowLabels(xml: string, logger?: ILogger, label = 'flow'): string[] {
+  const root = parseXmlText(xml, label, logger);
+  return root === undefined ? [] : [...textsAt(root, 'label'), ...textsAt(root, 'processLabel')];
+}
+
+/** Flow labels compare lowercased with whitespace collapsed. */
+export const normalizeFlowLabel = (label: string): string => label.toLowerCase().replace(/\s+/g, ' ').trim();
+
 /** Apex heuristic: comments and ordinary string contents are masked first. Static and dynamic SOQL/SOSL select lists, triggers, sObject constructors, type tokens. Plain fields only. */
 export function scanApex(raw: string, use: Use): void {
   const masked = maskApex(raw);

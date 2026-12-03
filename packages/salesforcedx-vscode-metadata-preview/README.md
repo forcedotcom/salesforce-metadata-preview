@@ -54,6 +54,13 @@ Support comes from `@salesforce/metadata-preview-core` and currently includes:
   later without breaking a caller's type narrowing. Intended for cross-repo callers (e.g. Agentforce Vibes) to seed
   their preview-org state as "openable"; not a human-facing action.
 
+### Seed data
+
+- After a deploy the core adds sample records to the preview org. The setting `salesforce.metadataPreview.seedDataEnabled` (boolean, default `true`) turns it off. The host passes it as `seedData: { enabled }` on every `preview()` call; an absent option means on.
+- Plan files live in `<project root>/.seed-plan/`. The folder has its own `.gitignore` (`*`), so plans are not committed.
+- The extension ignores changes inside `.seed-plan/`, so a plan write does not mark the org dirty.
+- The core never writes outside `.seed-plan/`. It never deletes org records.
+
 ### Loading panel lifecycle
 
 Running `sf.metadata.preview` opens a dedicated **"Preview"** webview (`PreviewLoadingPanel`,

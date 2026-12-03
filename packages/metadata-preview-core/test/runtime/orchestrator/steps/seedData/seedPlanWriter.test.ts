@@ -7,6 +7,7 @@ import {
   isValidObjectApiName,
   MAX_STORED_RECORDS,
   readSeedPlanFile,
+  removeStaleSeedPlans,
   writeSeedPlanFile as writePlan
 } from '../../../../../src/runtime/orchestrator/steps/seedData/seedPlanWriter';
 import { IProjectFiles } from '../../../../../src/sdk/projectFiles';
@@ -26,7 +27,7 @@ const writeSeedPlanFile = (
   object: string,
   recs: Array<{ id: string; values: Record<string, unknown> }>,
   log: ReturnType<typeof createStubLogger>,
-  extra: Partial<Pick<SeedPlanInput, 'fingerprint' | 'deferredReferences'>> = {}
+  extra: Partial<Pick<SeedPlanInput, 'fingerprint' | 'deferredReferences' | 'inProgress'>> = {}
 ) => writePlan(pf, root, { orgId, object, fingerprint: 'fp1', records: recs, ...extra }, log);
 
 describe('writeSeedPlanFile', () => {
@@ -389,6 +390,42 @@ describe('writeSeedPlanFile', () => {
   it('writes no plan for zero records', async () => {
     expect(await writeSeedPlanFile(projectFiles, root, '00Dxx', 'Account', [], logger)).toBe(false);
     expect(fs.existsSync(path.join(root, '.seed-plan'))).toBe(false);
+  });
+
+  const inProgress = { fingerprint: undefined, inProgress: true };
+
+  it('writes the pending marker: inProgress, no records and no fingerprint', async () => {
+    expect(await writeSeedPlanFile(projectFiles, root, '00Dxx', 'Account', [], logger, inProgress)).toBe(true);
+    const body = read('account.json');
+    expect(body).toMatchObject({ orgId: '00Dxx', records: [], inProgress: true });
+    expect(body).not.toHaveProperty('fingerprint');
+  });
+
+  it('writes no marker for zero records unless the plan is inProgress', async () => {
+    expect(await writeSeedPlanFile(projectFiles, root, '00Dxx', 'Account', [], logger, { fingerprint: 'fp1' })).toBe(
+      false
+    );
+  });
+
+  it('drops the old fingerprint when the pending marker replaces a finished plan', async () => {
+    await write('Account');
+    expect(read('account.json').fingerprint).toBe('fp1');
+    expect(read('account.json')).not.toHaveProperty('inProgress');
+    await writeSeedPlanFile(projectFiles, root, '00Dyy', 'Account', [], logger, inProgress);
+    const body = read('account.json');
+    expect(body).toMatchObject({ orgId: '00Dyy', records: [], inProgress: true });
+    expect(body).not.toHaveProperty('fingerprint');
+  });
+
+  it('keeps inProgress with the records that went in, then the final write adds the fingerprint and drops it', async () => {
+    await writeSeedPlanFile(projectFiles, root, '00Dxx', 'Account', records.slice(0, 1), logger, inProgress);
+    expect(read('account.json')).toMatchObject({ inProgress: true, records: [{ id: records[0].id }] });
+    expect(read('account.json')).not.toHaveProperty('fingerprint');
+    await writeSeedPlanFile(projectFiles, root, '00Dxx', 'Account', records, logger);
+    const body = read('account.json');
+    expect(body.fingerprint).toBe('fp1');
+    expect(body).not.toHaveProperty('inProgress');
+    expect(body.records).toHaveLength(2);
   });
 });
 
@@ -905,8 +942,53 @@ describe('readSeedPlanFile', () => {
       records: [
         { id: ID_A, values: { Industry: 'Tech', Name: 'Acme' } },
         { id: ID_B, values: { Name: 'Globex' } }
-      ]
+      ],
+      deferredReferences: []
     });
+  });
+
+  it('reads inProgress as true only for a boolean true', async () => {
+    fs.mkdirSync(dir());
+    for (const [file, value] of [
+      ['account', true],
+      ['lead', false],
+      ['case', 'true'],
+      ['task', 1]
+    ] as const)
+      fs.writeFileSync(
+        path.join(dir(), `${file}.json`),
+        JSON.stringify({ [SEED_PLAN_TAG]: true, orgId: ORG, records: [], inProgress: value })
+      );
+    fs.writeFileSync(
+      path.join(dir(), 'event.json'),
+      JSON.stringify({ [SEED_PLAN_TAG]: true, orgId: ORG, records: [] })
+    );
+    const flag = async (name: string) => (await readSeedPlanFile(projectFiles, root, name, logger))?.inProgress;
+    expect(await flag('Account')).toBe(true);
+    for (const name of ['Lead', 'Case', 'Task', 'Event']) expect(await flag(name)).toBeFalsy();
+  });
+
+  it('reads the deferred references, drops malformed ones, and gives none for a file without the field', async () => {
+    fs.mkdirSync(dir());
+    fs.writeFileSync(
+      path.join(dir(), 'account.json'),
+      JSON.stringify({
+        [SEED_PLAN_TAG]: true,
+        orgId: ORG,
+        records: [],
+        deferredReferences: [{ field: 'Parent__c', target: 'Account' }, { field: 'Bad' }, 'x', { target: 'T' }]
+      })
+    );
+    expect((await readSeedPlanFile(projectFiles, root, 'Account', logger))?.deferredReferences).toEqual([
+      { field: 'Parent__c', target: 'Account' }
+    ]);
+    fs.writeFileSync(path.join(dir(), 'lead.json'), JSON.stringify({ [SEED_PLAN_TAG]: true, orgId: ORG, records: [] }));
+    expect((await readSeedPlanFile(projectFiles, root, 'Lead', logger))?.deferredReferences).toEqual([]);
+    fs.writeFileSync(
+      path.join(dir(), 'case.json'),
+      JSON.stringify({ [SEED_PLAN_TAG]: true, orgId: ORG, records: [], deferredReferences: 'nope' })
+    );
+    expect((await readSeedPlanFile(projectFiles, root, 'Case', logger))?.deferredReferences).toEqual([]);
   });
 
   it('returns undefined when there is no folder or file, and creates nothing', async () => {
@@ -958,7 +1040,8 @@ describe('readSeedPlanFile', () => {
       object: 'Account',
       orgId: ORG,
       fingerprint: undefined,
-      records: [{ id: ID_A, values: { A: 1 } }]
+      records: [{ id: ID_A, values: { A: 1 } }],
+      deferredReferences: []
     });
     fs.writeFileSync(path.join(dir(), 'lead.json'), JSON.stringify({ [SEED_PLAN_TAG]: true, orgId: ORG }));
     expect((await readSeedPlanFile(projectFiles, root, 'Lead', logger))?.records).toEqual([]);
@@ -1127,5 +1210,68 @@ describe('readSeedPlanFile', () => {
   it('reads a plan written under a differently cased object name', async () => {
     await writeSeedPlanFile(projectFiles, root, ORG, 'Account', stored, logger);
     expect((await readSeedPlanFile(projectFiles, root, 'ACCOUNT', logger))?.records).toHaveLength(2);
+  });
+});
+
+describe('removeStaleSeedPlans', () => {
+  let root: string;
+  const logger = createStubLogger();
+  const dir = () => path.join(root, '.seed-plan');
+  const plan = (object: string) =>
+    JSON.stringify({ [SEED_PLAN_TAG]: true, version: 1, object, orgId: '00Dxx0000000001AAA', records: [] });
+  const put = (name: string, content: string) => {
+    fs.mkdirSync(dir(), { recursive: true });
+    fs.writeFileSync(path.join(dir(), name), content);
+  };
+  const exists = (name: string) => fs.existsSync(path.join(dir(), name));
+  const del = { deleteFile: async (p: string) => fs.rmSync(p, { force: true }) };
+  const pf = createNodeProjectFiles(del);
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    root = fs.mkdtempSync(path.join(tmpdir(), 'seed-plan-stale-'));
+  });
+  afterEach(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  it('deletes the plan of an object the project no longer uses and keeps the used ones (any case)', async () => {
+    put('car__c.json', plan('Car__c'));
+    put('gone__c.json', plan('Gone__c'));
+    put('account.json', plan('Account'));
+    expect(await removeStaleSeedPlans(pf, root, ['car__c', 'Account'], logger)).toBe(1);
+    expect(exists('gone__c.json')).toBe(false);
+    expect(exists('car__c.json')).toBe(true);
+    expect(exists('account.json')).toBe(true);
+  });
+
+  it('leaves files that are not our plans (foreign json, damaged json, the gitignore and lock)', async () => {
+    put('mine__c.json', '{"mine":true}');
+    put('broken__c.json', `{"${SEED_PLAN_TAG}": true, "records": [`);
+    put('.gitignore', '*\n');
+    put('.seed-lock.json', '{"startedAt":1}');
+    expect(await removeStaleSeedPlans(pf, root, [], logger)).toBe(0);
+    expect(fs.readdirSync(dir()).sort()).toEqual(['.gitignore', '.seed-lock.json', 'broken__c.json', 'mine__c.json']);
+  });
+
+  it('does nothing without listFiles, deleteFile or a valid seedPlanDir', async () => {
+    put('gone__c.json', plan('Gone__c'));
+    expect(await removeStaleSeedPlans(createNodeProjectFiles({ ...del, listFiles: undefined }), root, [], logger)).toBe(
+      0
+    );
+    expect(await removeStaleSeedPlans(createNodeProjectFiles({ deleteFile: undefined }), root, [], logger)).toBe(0);
+    expect(await removeStaleSeedPlans(createNodeProjectFiles({ ...del, seedPlanDir: '../x' }), root, [], logger)).toBe(
+      0
+    );
+    expect(exists('gone__c.json')).toBe(true);
+  });
+
+  it('never throws when listing fails', async () => {
+    const failing = createNodeProjectFiles({
+      ...del,
+      listFiles: async () => {
+        throw new Error('boom');
+      }
+    });
+    expect(await removeStaleSeedPlans(failing, root, [], logger)).toBe(0);
+    expect(logger.warn).toHaveBeenCalled();
   });
 });

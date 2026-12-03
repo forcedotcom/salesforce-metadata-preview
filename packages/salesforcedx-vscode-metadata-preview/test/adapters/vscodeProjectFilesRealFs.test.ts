@@ -2,9 +2,12 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import * as vscode from 'vscode';
-import { ILogger, readSeedPlanFile, writeSeedPlanFile } from '@salesforce/metadata-preview-core';
+import { ILogger, acquireSeedLock, readSeedPlanFile, writeSeedPlanFile } from '@salesforce/metadata-preview-core';
 import { VSCodeProjectFiles } from '../../src/adapters/vscodeProjectFiles';
 import { SEED_PLAN_DIR } from '../../src/seedPlanPath';
+
+/** The lock file name the core step uses (core does not export it). */
+const SEED_LOCK_FILE = '.seed-lock.json';
 
 /** Directory symlink (junction on Windows, which needs no privilege). False when the OS refuses (EPERM): the test then skips. */
 const tryLink = (target: string, link: string): boolean => {
@@ -277,6 +280,19 @@ describe('VSCodeProjectFiles.deleteFile on a real temp dir', () => {
     expect(fs.existsSync(path.join(dir, 'account.json'))).toBe(false);
   });
 
+  it("creates the seed lock exclusively and deletes only that file (the core step's lock file name)", async () => {
+    const lock = path.join(root, SEED_PLAN_DIR, SEED_LOCK_FILE);
+    fs.writeFileSync(plan(), '{}');
+    await files().writeFile(lock, '{"startedAt":1}', { exclusive: true });
+    await expect(files().writeFile(lock, '{"startedAt":2}', { exclusive: true })).rejects.toMatchObject({
+      code: 'EEXIST'
+    });
+    expect(fs.readFileSync(lock, 'utf8')).toBe('{"startedAt":1}');
+    await files().deleteFile(lock);
+    expect(fs.readdirSync(path.join(root, SEED_PLAN_DIR))).toEqual(['account.json']);
+    await expect(files().deleteFile(lock)).resolves.toBeUndefined();
+  });
+
   it('is not an error when the file or the .seed-plan folder is missing', async () => {
     await expect(files().deleteFile(plan())).resolves.toBeUndefined();
     fs.rmSync(path.join(root, '.seed-plan'), { recursive: true });
@@ -391,5 +407,45 @@ describe('core seed plan files through the real VS Code host', () => {
       orgId: plan.orgId,
       records: plan.records
     });
+  });
+
+  it('reads a BOM plan and applies the schema checks through the real VS Code host', async () => {
+    const log = logger();
+    const files = new VSCodeProjectFiles();
+    const dir = path.join(root, SEED_PLAN_DIR);
+    fs.mkdirSync(dir, { recursive: true });
+    const body = (orgId?: string) =>
+      JSON.stringify({
+        'preview-generated-seed-plan': true,
+        version: 1,
+        object: 'Account',
+        ...(orgId && { orgId }),
+        fingerprint: 'abc',
+        records: [
+          { id: '001000000000001AAA', values: { Name: 'a', Gone__c: 'x' } },
+          { id: '003000000000002AAA', values: { Name: 'b' } }
+        ]
+      });
+    fs.writeFileSync(path.join(dir, 'account.json'), `\uFEFF${body('00D000000000001AAA')}`);
+
+    const read = await readSeedPlanFile(files, root, 'Account', log, { keyPrefix: '001', fieldNames: ['Name'] });
+    expect(read?.records).toEqual([{ id: '001000000000001AAA', values: { Name: 'a' } }]);
+
+    // A plan with no org id is never trusted.
+    fs.writeFileSync(path.join(dir, 'account.json'), body());
+    expect(await readSeedPlanFile(files, root, 'Account', log)).toBeUndefined();
+  });
+
+  it('takes and releases the seed lock through the real VS Code host', async () => {
+    const log = logger();
+    const lockFile = path.join(root, SEED_PLAN_DIR, SEED_LOCK_FILE);
+
+    const lock = await acquireSeedLock(new VSCodeProjectFiles(), root, log, 5 * 60 * 1000);
+
+    expect(lock.status).toBe('held');
+    expect(fs.existsSync(lockFile)).toBe(true);
+    if (lock.status === 'held') await lock.release();
+    expect(fs.existsSync(lockFile)).toBe(false);
+    expect(log.warn).not.toHaveBeenCalled();
   });
 });
