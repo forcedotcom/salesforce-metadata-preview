@@ -29,7 +29,6 @@ describe('VSCodePreviewStorage round-trip', () => {
     expiresAt?: string;
     isDeploymentDone?: boolean;
     isPermsetAssignmentDone?: boolean;
-    isSeedDone?: boolean;
   };
 
   let configFiles: Map<string, ConfigFile>;
@@ -80,7 +79,6 @@ describe('VSCodePreviewStorage round-trip', () => {
     expiresAt: '2026-05-02T00:00:00.000Z',
     isDeploymentDone: false,
     isPermsetAssignmentDone: false,
-    isSeedDone: false,
     ...overrides
   });
 
@@ -103,8 +101,7 @@ describe('VSCodePreviewStorage round-trip', () => {
       createdAt: record.createdAt,
       expiresAt: record.expiresAt,
       isDeploymentDone: record.isDeploymentDone,
-      isPermsetAssignmentDone: record.isPermsetAssignmentDone,
-      isSeedDone: record.isSeedDone
+      isPermsetAssignmentDone: record.isPermsetAssignmentDone
     });
     // No token ever lands on disk.
     expect(list[0]).not.toHaveProperty('accessToken');
@@ -129,28 +126,25 @@ describe('VSCodePreviewStorage round-trip', () => {
       createdAt: record.createdAt,
       expiresAt: record.expiresAt,
       isDeploymentDone: record.isDeploymentDone,
-      isPermsetAssignmentDone: record.isPermsetAssignmentDone,
-      isSeedDone: record.isSeedDone
+      isPermsetAssignmentDone: record.isPermsetAssignmentDone
     });
   });
 
-  it('save() updates isDeploymentDone, isPermsetAssignmentDone and isSeedDone on subsequent writes', async () => {
+  it('save() updates isDeploymentDone and isPermsetAssignmentDone on subsequent writes', async () => {
     const storage = new VSCodePreviewStorage();
-    const original = fullRecord({ isDeploymentDone: false, isPermsetAssignmentDone: false, isSeedDone: false });
+    const original = fullRecord({ isDeploymentDone: false, isPermsetAssignmentDone: false });
 
     await storage.save(original);
 
     let got = await storage.get(original.orgId);
     expect(got?.isDeploymentDone).toBe(false);
     expect(got?.isPermsetAssignmentDone).toBe(false);
-    expect(got?.isSeedDone).toBe(false);
 
-    await storage.save({ ...original, isDeploymentDone: true, isPermsetAssignmentDone: true, isSeedDone: true });
+    await storage.save({ ...original, isDeploymentDone: true, isPermsetAssignmentDone: true });
 
     got = await storage.get(original.orgId);
     expect(got?.isDeploymentDone).toBe(true);
     expect(got?.isPermsetAssignmentDone).toBe(true);
-    expect(got?.isSeedDone).toBe(true);
   });
 
   it('save() preserves optional fields on overwrite (no clobber)', async () => {
@@ -207,12 +201,11 @@ describe('VSCodePreviewStorage round-trip', () => {
     expect(got?.sourceOrgId).toBeUndefined();
     expect(got?.isDeploymentDone).toBeUndefined();
     expect(got?.isPermsetAssignmentDone).toBeUndefined();
-    expect(got?.isSeedDone).toBeUndefined();
   });
 
   it('skips a legacy record whose config file has no recordId (so it gets recreated)', async () => {
     const storage = new VSCodePreviewStorage();
-    const record = fullRecord({ orgId: '00Dlegacy0000001AAA', username: 'legacy@example.com' });
+    const record = fullRecord({ orgId: '00Dlegacy00001AAAA', username: 'legacy@example.com' });
 
     await storage.save(record);
 

@@ -54,7 +54,7 @@ export class GetOrCreateOrgStep extends BaseSetupStep {
     return !context.connection;
   }
 
-  protected async doExecute(context: SetupContext): Promise<SetupStepResult> {
+  protected async doExecute(context: SetupContext, _signal: AbortSignal): Promise<SetupStepResult> {
     const log = this.log(context);
     log.info('Getting or creating preview org');
 

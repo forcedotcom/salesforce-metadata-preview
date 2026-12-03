@@ -645,6 +645,18 @@ describe('seed usage extractors', () => {
       expect([...metadata.objects].sort()).toEqual(['Account', 'Car__c']);
     });
 
+    it('PlatformEventChannelMember matches ChangeEvent suffixes case-insensitively', () => {
+      const { metadata } = run('PlatformEventChannelMember', 'M', {
+        xml: '<selectedEntity>Car__CHANGEEVENT</selectedEntity><selectedEntity>Accountchangeevent</selectedEntity>'
+      });
+      expect([...metadata.objects].sort()).toEqual(['Account', 'Car__c']);
+    });
+
+    it('CustomApplication keeps mixed-case custom tabs', () => {
+      const { metadata } = run('CustomApplication', 'App', { xml: '<tabs>Foo__C</tabs><tabs>standard-home</tabs>' });
+      expect([...metadata.objects]).toEqual(['Foo__C']);
+    });
+
     it('BriefcaseDefinition reads rules, skipping ones without a target', () => {
       const { metadata } = run('BriefcaseDefinition', 'B', {
         xml:

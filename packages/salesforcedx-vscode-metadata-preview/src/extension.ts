@@ -10,7 +10,7 @@ import {
   type ITelemetry
 } from '@salesforce/metadata-preview-core';
 import { VSCodePreviewStorage } from './adapters/vscodePreviewStorage';
-import { VSCodeProjectFiles, getPackageDirectories } from './adapters/vscodeProjectFiles';
+import { VSCodeProjectFiles, getPackageDirectories, getProjectRoot } from './adapters/vscodeProjectFiles';
 import { VSCodeLogger } from './adapters/vscodeLogger';
 import { VSCodeUIService } from './adapters/vscodeUIService';
 import { PreviewLoadingPanel } from './webview/previewLoadingPanel';
@@ -28,6 +28,7 @@ import { CONFIG_SECTION, FIX_WITH_VIBES_SETTING } from './constants/constants';
 import { CoreExtensionService } from './services/coreExtensionService';
 import { VSCodeTelemetryProvider } from './telemetry/vscodeTelemetryProvider';
 import { TelemetryEvent } from './telemetry/sanitize';
+import { isSeedPlanPath } from './seedPlanPath';
 
 let outputChannel: vscode.OutputChannel | undefined;
 let isExecuting = false;
@@ -80,7 +81,7 @@ const buildVSCodeContext = (
 ): PreviewContext => {
   const logger = new VSCodeLogger(channel);
   return {
-    storage: new VSCodePreviewStorage(),
+    storage: new VSCodePreviewStorage(logger),
     projectFiles: new VSCodeProjectFiles(logger),
     getSourceConnection: async () => (await Org.create()).getConnection(),
     ui,
@@ -248,6 +249,9 @@ const handOffProperties = (outcome: HandOffOutcome): Record<string, string> => {
     ...(afvVersion ? { afvVersion } : {})
   };
 };
+
+/** True for the previewer's own `.seed-plan/` files, which must not mark the org dirty. */
+const isSeedPlan = (fsPath?: string): boolean => isSeedPlanPath(fsPath, getProjectRoot());
 
 export function activate(context: vscode.ExtensionContext): void {
   const activationStart = Date.now();
@@ -689,13 +693,16 @@ export function activate(context: vscode.ExtensionContext): void {
       const glob = dir === '.' ? '**/*' : `${dir}/**/*`;
       const pattern = new vscode.RelativePattern(folder, glob);
       const watcher = vscode.workspace.createFileSystemWatcher(pattern);
-      watcher.onDidChange(() => {
+      watcher.onDidChange(uri => {
+        if (isSeedPlan(uri?.fsPath)) return;
         void engine.markDirty();
       });
-      watcher.onDidCreate(() => {
+      watcher.onDidCreate(uri => {
+        if (isSeedPlan(uri?.fsPath)) return;
         void engine.markDirty();
       });
-      watcher.onDidDelete(() => {
+      watcher.onDidDelete(uri => {
+        if (isSeedPlan(uri?.fsPath)) return;
         void (async () => {
           try {
             // A delete tears down the reusable preview org(s); record it only

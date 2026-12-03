@@ -124,17 +124,31 @@ export abstract class BaseSetupStep implements SetupStepStrategy {
     const stepConfig = this.getStepConfig(context);
     const timeout = stepConfig?.timeout ?? this.config.timeout;
 
+    // One controller per attempt, so a retry never inherits an aborted signal.
+    const controller = new AbortController();
+
     if (!timeout) {
-      return await this.doExecute(context);
+      // No timeout: the signal never fires.
+      return await this.doExecute(context, controller.signal);
     }
 
     let timer: NodeJS.Timeout | undefined;
     try {
       return await Promise.race([
-        this.doExecute(context),
+        this.doExecute(context, controller.signal),
         new Promise<SetupStepResult>((_, reject) => {
           timer = setTimeout(() => {
-            reject(new Error(`Timed out after ${formatTimeout(timeout)}`));
+            // Reject first so a throwing hook can never leave the step hanging.
+            const reason = new Error(`Timed out after ${formatTimeout(timeout)}`);
+            reject(reason);
+            controller.abort(reason);
+            try {
+              this.onTimeout(context);
+            } catch (hookError) {
+              this.log(context).warn(`Step '${this.name}' onTimeout hook threw`, {
+                error: hookError instanceof Error ? hookError.message : String(hookError)
+              });
+            }
           }, timeout);
           timer.unref();
         })
@@ -144,10 +158,32 @@ export abstract class BaseSetupStep implements SetupStepStrategy {
     }
   }
 
+  /** Hook called when the step timeout fires (after the signal is aborted). Default: nothing. SeedDataStep uses it to report partial counts. */
+  protected onTimeout(_context: SetupContext): void {
+    // Default: do nothing
+  }
+
   /**
-   * Actual step implementation - subclasses must implement this
+   * Actual step implementation - subclasses must implement this.
+   *
+   * `signal` is aborted when the step timeout fires. The timeout only rejects
+   * the race; it does NOT stop in-flight describe/scan/write work. Without the
+   * signal, that work would keep running and its late side effects would act
+   * on state after the step has moved on. The signal lets a step stop
+   * cooperatively.
+   *
+   * - It is per attempt: a retry gets a fresh, un-aborted signal.
+   * - Pass it to long-running work and check `signal.aborted` between phases.
+   * - With no timeout (`timeout: 0` or unset) it never fires.
+   * - Stopping early is best effort. Work already done stays done, so report
+   *   it truthfully (e.g. seed `onObjectWritten` still fires for chunks
+   *   already inserted).
+   *
+   * Future: a run-wide signal on SetupContext (user cancel, deleteAll,
+   * dispose, panel close) can be merged with this one via `AbortSignal.any`
+   * before it reaches the step, with no change to step code.
    */
-  protected abstract doExecute(context: SetupContext): Promise<SetupStepResult>;
+  protected abstract doExecute(context: SetupContext, signal: AbortSignal): Promise<SetupStepResult>;
 
   /**
    * Hook called before execution - override if needed

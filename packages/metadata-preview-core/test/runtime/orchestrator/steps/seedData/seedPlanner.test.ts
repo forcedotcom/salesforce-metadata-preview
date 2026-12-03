@@ -215,4 +215,33 @@ describe('planSeedOrder', () => {
     expect(plan.deferred).toEqual([]);
     expect(plan.insertReferences.size).toBe(0);
   });
+
+  it('reports deferred optional edges by name, not required or kept ones', () => {
+    const plan = planSeedOrder([
+      obj('A', [
+        { field: 'B__c', target: 'B', required: false },
+        { field: 'Self__c', target: 'A', required: false }
+      ]),
+      obj('B', [{ field: 'A__c', target: 'A', required: true }]),
+      obj('C', [{ field: 'A__c', target: 'A', required: false }])
+    ]);
+    // Edges are processed in sorted (object, target, field) order.
+    expect(plan.deferred).toEqual([
+      { object: 'A', field: 'Self__c', target: 'A' },
+      { object: 'A', field: 'B__c', target: 'B' }
+    ]);
+    expect(planSeedOrder([obj('A'), obj('B', [{ field: 'A__c', target: 'A', required: false }])]).deferred).toEqual([]);
+  });
+
+  it('does not defer edges of an object dropped for a required cycle', () => {
+    const plan = planSeedOrder([
+      obj('A', [
+        { field: 'B__c', target: 'B', required: true },
+        { field: 'S__c', target: 'A', required: false }
+      ]),
+      obj('B', [{ field: 'A__c', target: 'A', required: true }])
+    ]);
+    expect(plan.dropped.length).toBeGreaterThan(0);
+    expect(plan.deferred.every(d => !plan.dropped.includes(d.object))).toBe(true);
+  });
 });

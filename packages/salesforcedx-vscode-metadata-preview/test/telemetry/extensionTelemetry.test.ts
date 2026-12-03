@@ -28,7 +28,8 @@ jest.mock('@salesforce/core', () => ({
 jest.mock('../../src/adapters/vscodePreviewStorage', () => ({ VSCodePreviewStorage: jest.fn(() => ({})) }));
 jest.mock('../../src/adapters/vscodeProjectFiles', () => ({
   VSCodeProjectFiles: jest.fn(() => ({})),
-  getPackageDirectories: jest.fn(() => [])
+  getPackageDirectories: jest.fn(() => []),
+  getProjectRoot: jest.fn(() => '/ws')
 }));
 jest.mock('../../src/adapters/vscodeLogger', () => ({ VSCodeLogger: jest.fn(() => ({})) }));
 const setPanelMock = jest.fn();

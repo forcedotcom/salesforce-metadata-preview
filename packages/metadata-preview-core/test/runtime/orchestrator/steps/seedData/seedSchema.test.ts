@@ -516,6 +516,18 @@ describe('buildSeedObjects', () => {
       expect(budgetWarns[0][0]).toContain('6');
     });
 
+    it('logs no cap or budget warning after abort', async () => {
+      const logger = createStubLogger();
+      const ac = new AbortController();
+      const describe = jest.fn(async (name: string) => {
+        ac.abort();
+        return { name, label: name, createable: true, fields: [] } as DescribeSObjectLike;
+      });
+      await buildSeedObjects({ describe } as unknown as Connection, usage(many), 2, logger, ac.signal);
+      const warns = (logger.warn as jest.Mock).mock.calls.map(c => String(c[0]));
+      expect(warns.filter(w => w.includes('cap') || w.includes('budget'))).toHaveLength(0);
+    });
+
     it('does not change behavior below the budget', async () => {
       const logger = createStubLogger();
       const describe = jest.fn(async (n: string) => lookup(n));
@@ -840,5 +852,308 @@ describe('int digits', () => {
   });
   it('leaves double alone', () => {
     expect(run('double', { digits: 9, precision: 18, scale: 2 }).precision).toBe(18);
+  });
+});
+
+describe('buildSeedObjects person account record types', () => {
+  const field = (name: string) => ({
+    name,
+    label: name,
+    type: 'string',
+    createable: true,
+    nillable: true,
+    defaultedOnCreate: false
+  });
+  const rt = (recordTypeId: string) => ({ recordTypeId, available: true, master: false, active: true });
+  const usage = {
+    customObjects: [],
+    standardObjects: ['Account'],
+    definedObjects: [],
+    fieldsInUse: new Map<string, Set<string>>()
+  };
+  const account = (withPerson: boolean): DescribeSObjectLike => ({
+    name: 'Account',
+    label: 'Account',
+    createable: true,
+    fields: [field('Name'), ...(withPerson ? [field('PersonEmail')] : [])],
+    recordTypeInfos: [rt('012000000000001AAA'), rt('012000000000002AAA')]
+  });
+  const run = async (d: DescribeSObjectLike, query: jest.Mock) => {
+    const logger = createStubLogger();
+    const warn = jest.spyOn(logger, 'warn');
+    const [obj] = await buildSeedObjects(
+      { describe: jest.fn(async () => d), query } as unknown as Connection,
+      usage,
+      200,
+      logger
+    );
+    return { obj, warn };
+  };
+
+  it('excludes person-type record types', async () => {
+    const query = jest.fn(async () => ({ records: [{ Id: '012000000000002AAA' }] }));
+    const { obj } = await run(account(true), query);
+    expect(query).toHaveBeenCalledWith(expect.stringContaining('IsPersonType = true'));
+    expect(obj.recordTypeIds).toEqual(['012000000000001AAA']);
+  });
+
+  it('detects PersonEmail case-insensitively', async () => {
+    const query = jest.fn(async () => ({ records: [] }));
+    const d = { ...account(false), fields: [field('Name'), field('personemail')] };
+    await run(d, query);
+    expect(query).toHaveBeenCalled();
+  });
+
+  it('does not query without PersonEmail', async () => {
+    const query = jest.fn();
+    const { obj } = await run(account(false), query);
+    expect(query).not.toHaveBeenCalled();
+    expect(obj.recordTypeIds).toHaveLength(2);
+  });
+
+  it('keeps the unfiltered list and warns when the query fails', async () => {
+    const query = jest.fn(async () => {
+      throw new Error('boom');
+    });
+    const { obj, warn } = await run(account(true), query);
+    expect(obj.recordTypeIds).toHaveLength(2);
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('boom'));
+  });
+
+  it('leaves no record types when all are person types', async () => {
+    const query = jest.fn(async () => ({
+      records: [{ Id: '012000000000001AAA' }, { Id: '012000000000002AAA' }]
+    }));
+    const { obj } = await run(account(true), query);
+    expect(obj.recordTypeIds).toEqual([]);
+  });
+
+  it('matches 15-char ids against 18-char describe ids', async () => {
+    const query = jest.fn(async () => ({ records: [{ Id: '012000000000002' }] }));
+    const { obj } = await run(account(true), query);
+    expect(obj.recordTypeIds).toEqual(['012000000000001AAA']);
+  });
+});
+
+describe('dependent picklist controllers', () => {
+  const f = (name: string, type: string, extra: Record<string, unknown> = {}) => ({
+    name,
+    label: name,
+    type,
+    createable: true,
+    nillable: true,
+    defaultedOnCreate: false,
+    ...extra
+  });
+  const dependent = (extra: Record<string, unknown> = {}) =>
+    f('Tier__c', 'picklist', {
+      dependentPicklist: true,
+      controllerName: 'Region__c',
+      picklistValues: [
+        { value: 'Gold', active: true, validFor: 'gA==' },
+        { value: 'Basic', active: true, validFor: 'QA==' }
+      ],
+      ...extra
+    });
+  const region = (extra: Record<string, unknown> = {}) =>
+    f('Region__c', 'picklist', {
+      picklistValues: [
+        { value: 'East', active: true },
+        { value: 'West', active: true }
+      ],
+      ...extra
+    });
+  const build = (fields: DescribeSObjectLike['fields'], inUse: string[]) =>
+    toSeedObject({ name: 'Acc__c', label: 'Acc', createable: true, fields }, new Set(), new Set(inUse));
+
+  it('keeps the controller of a kept dependent even when the project does not use it', () => {
+    const o = build([region(), dependent()], ['tier__c']);
+    expect(o.fields.map(x => x.name)).toEqual(['Region__c', 'Tier__c']);
+    expect(o.fields.find(x => x.name === 'Tier__c')).toMatchObject({
+      controller: 'Region__c',
+      validFor: { Gold: ['East'], Basic: ['West'] }
+    });
+  });
+
+  it('keeps a required dependent and its unused controller', () => {
+    const o = build([region(), dependent({ nillable: false })], []);
+    expect(o.fields.map(x => x.name)).toEqual(['Region__c', 'Tier__c']);
+  });
+
+  it('does not keep the controller when the dependent itself is filtered out', () => {
+    const o = build([region(), dependent()], []);
+    expect(o.fields.map(x => x.name)).toEqual([]);
+  });
+
+  it('drops the dependency, not the dependent, when the controller is not createable', () => {
+    const o = build([region({ createable: false }), dependent({ nillable: false })], []);
+    const tier = o.fields.find(x => x.name === 'Tier__c')!;
+    expect(o.fields.map(x => x.name)).toEqual(['Tier__c']);
+    expect(tier.controller).toBeUndefined();
+    expect(tier.validFor).toBeUndefined();
+  });
+});
+
+describe('buildSeedObjects record type picklists', () => {
+  const RT1 = '012000000000001AAA';
+  const RT2 = '012000000000002AAA';
+  const field = (name: string, extra: Record<string, unknown> = {}) => ({
+    name,
+    label: name,
+    type: 'string',
+    createable: true,
+    nillable: true,
+    defaultedOnCreate: false,
+    ...extra
+  });
+  const pick = (name: string, values: string[], extra: Record<string, unknown> = {}) =>
+    field(name, { type: 'picklist', picklistValues: values.map(value => ({ value, active: true })), ...extra });
+  const rt = (recordTypeId: string) => ({ recordTypeId, available: true, master: false, active: true });
+  const usage = (names: string[] = ['Case']) => ({
+    customObjects: [],
+    standardObjects: names,
+    definedObjects: [],
+    fieldsInUse: new Map([['case', new Set(['subject', 'status', 'origin'])]])
+  });
+  const caseDescribe = (ids: string[] = [RT1, RT2]): DescribeSObjectLike => ({
+    name: 'Case',
+    label: 'Case',
+    createable: true,
+    fields: [
+      field('Subject'),
+      pick('Status', ['New', 'Working', 'Closed'], { nillable: false }),
+      pick('Origin', ['Web', 'Phone'])
+    ],
+    recordTypeInfos: ids.map(rt)
+  });
+  const mapping = (recordTypeId: string, lists: Record<string, string[]>) => ({
+    recordTypeId,
+    picklistsForRecordType: Object.entries(lists).map(([picklistName, vs]) => ({
+      picklistName,
+      picklistValues: vs.map(value => ({ value }))
+    }))
+  });
+  const run = async (layouts: jest.Mock, describes: DescribeSObjectLike[] = [caseDescribe()], signal?: AbortSignal) => {
+    const logger = createStubLogger();
+    const warn = jest.spyOn(logger, 'warn');
+    const skipped: string[] = [];
+    const objects = await buildSeedObjects(
+      {
+        describe: jest.fn(async (n: string) => describes.find(d => d.name.toLowerCase() === n)),
+        sobject: jest.fn(() => ({ layouts }))
+      } as unknown as Connection,
+      usage(describes.map(d => d.name)),
+      200,
+      logger,
+      signal,
+      skipped
+    );
+    return { objects, warn, skipped };
+  };
+
+  it('narrows values per record type in describe order, and keeps unlisted fields whole', async () => {
+    const layouts = jest.fn(async () => ({
+      recordTypeMappings: [mapping(RT1, { Status: ['Closed', 'New'] }), mapping(RT2, { Status: ['Working'] })]
+    }));
+    const { objects } = await run(layouts);
+    expect(objects[0].recordTypePicklists).toEqual({
+      [RT1]: { Status: ['New', 'Closed'] },
+      [RT2]: { Status: ['Working'] }
+    });
+    expect(objects[0].recordTypeIds).toEqual([RT1, RT2]);
+    expect(objects[0].fields.find(f => f.name === 'Origin')!.picklistValues).toEqual(['Web', 'Phone']);
+  });
+
+  it('matches 15-char and 18-char ids', async () => {
+    const layouts = jest.fn(async () => ({ recordTypeMappings: [mapping(RT1.slice(0, 15), { Origin: ['Phone'] })] }));
+    const { objects } = await run(layouts);
+    expect(objects[0].recordTypePicklists).toEqual({ [RT1]: { Origin: ['Phone'] } });
+  });
+
+  it('drops a record type whose required picklist ends up empty', async () => {
+    const layouts = jest.fn(async () => ({
+      recordTypeMappings: [mapping(RT1, { Status: [] }), mapping(RT2, { Status: ['New'] })]
+    }));
+    const { objects, warn } = await run(layouts);
+    expect(objects[0].recordTypeIds).toEqual([RT2]);
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining(RT1));
+  });
+
+  it('skips the object when every record type is dropped, and its required children with it', async () => {
+    const child: DescribeSObjectLike = {
+      name: 'Child__c',
+      label: 'Child',
+      createable: true,
+      fields: [
+        field('Name', { nillable: false }),
+        field('Case__c', { type: 'reference', nillable: false, referenceTo: ['Case'] })
+      ]
+    };
+    const layouts = jest.fn(async () => ({
+      recordTypeMappings: [mapping(RT1, { Status: [] }), mapping(RT2, { Status: [] })]
+    }));
+    const { objects, warn, skipped } = await run(layouts, [caseDescribe(), child]);
+    expect(objects.map(o => o.name)).toEqual(['child__c']);
+    expect(skipped).toEqual(['case']);
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('Skipping case'));
+    expect(planSeedOrder(objects).dropped).toEqual(['child__c']);
+  });
+
+  it('warns and keeps the object unchanged when layouts() fails, without retrying', async () => {
+    const layouts = jest.fn(async () => {
+      throw new Error('layout boom');
+    });
+    const { objects, warn } = await run(layouts);
+    expect(layouts).toHaveBeenCalledTimes(1);
+    expect(objects[0].recordTypeIds).toEqual([RT1, RT2]);
+    expect(objects[0].recordTypePicklists).toBeUndefined();
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('layout boom'));
+  });
+
+  it('makes no layouts() call without custom record types', async () => {
+    const layouts = jest.fn();
+    await run(layouts, [caseDescribe([])]);
+    expect(layouts).not.toHaveBeenCalled();
+  });
+
+  it('makes no layouts() call once aborted', async () => {
+    const layouts = jest.fn();
+    const controller = new AbortController();
+    const describe = jest.fn(async () => {
+      controller.abort();
+      return caseDescribe();
+    });
+    await buildSeedObjects(
+      { describe, sobject: jest.fn(() => ({ layouts })) } as unknown as Connection,
+      usage(),
+      200,
+      createStubLogger(),
+      controller.signal
+    );
+    expect(layouts).not.toHaveBeenCalled();
+  });
+});
+
+describe('required parent that cannot be seeded', () => {
+  it('drops OpportunityLineItem when PricebookEntry is not in the seed set', () => {
+    const oli: DescribeSObjectLike = {
+      name: 'OpportunityLineItem',
+      label: 'Opportunity Product',
+      createable: true,
+      fields: [
+        {
+          name: 'PricebookEntryId',
+          label: 'Price Book Entry',
+          type: 'reference',
+          createable: true,
+          nillable: false,
+          defaultedOnCreate: false,
+          referenceTo: ['PricebookEntry']
+        }
+      ]
+    };
+    const object = toSeedObject(oli, new Set(['opportunitylineitem']));
+    expect(object.references).toEqual([{ field: 'PricebookEntryId', target: 'pricebookentry', required: true }]);
+    expect(planSeedOrder([object]).dropped).toEqual(['opportunitylineitem']);
   });
 });

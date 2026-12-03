@@ -8,11 +8,12 @@ import { createStubLogger } from '../../helpers/loggerTestUtils';
 
 class TestStep extends BaseSetupStep {
   readonly name = 'testStep';
-  doExecuteMock = jest.fn<Promise<SetupStepResult>, [SetupContext]>();
+  doExecuteMock = jest.fn<Promise<SetupStepResult>, [SetupContext, AbortSignal]>();
   beforeExecuteMock = jest.fn<Promise<void>, [SetupContext]>();
   afterExecuteMock = jest.fn<Promise<void>, [SetupContext, SetupStepResult]>();
   /** Test hook to control retryability; mirrors a subclass override. */
   isRetryableMock = jest.fn<boolean, [unknown]>(() => false);
+  onTimeoutMock = jest.fn<void, [SetupContext]>();
 
   constructor(config?: BaseStepConfig) {
     super('TestStep', config);
@@ -22,12 +23,16 @@ class TestStep extends BaseSetupStep {
     return true;
   }
 
+  protected onTimeout(context: SetupContext): void {
+    this.onTimeoutMock(context);
+  }
+
   protected isRetryable(error: unknown): boolean {
     return this.isRetryableMock(error);
   }
 
-  protected async doExecute(context: SetupContext): Promise<SetupStepResult> {
-    return this.doExecuteMock(context);
+  protected async doExecute(context: SetupContext, signal: AbortSignal): Promise<SetupStepResult> {
+    return this.doExecuteMock(context, signal);
   }
 
   protected async beforeExecute(context: SetupContext): Promise<void> {
@@ -113,7 +118,7 @@ describe('BaseSetupStep', () => {
 
     expect(result.success).toBe(true);
     expect(step.beforeExecuteMock).toHaveBeenCalledWith(context);
-    expect(step.doExecuteMock).toHaveBeenCalledWith(context);
+    expect(step.doExecuteMock).toHaveBeenCalledWith(context, expect.any(AbortSignal));
     expect(step.afterExecuteMock).toHaveBeenCalledWith(context, { success: true, message: 'ok' });
   });
 
@@ -237,6 +242,118 @@ describe('BaseSetupStep', () => {
 
     expect(result.success).toBe(false);
     expect(result.message).toContain('Timed out after');
+  });
+
+  describe('abort signal', () => {
+    const hang = (step: TestStep) =>
+      step.doExecuteMock.mockImplementation(() => new Promise<SetupStepResult>(() => undefined));
+
+    it('aborts the signal when the timeout fires', async () => {
+      const step = new TestStep({ timeout: 1000, maxRetries: 0 });
+      hang(step);
+      const execution = step.execute(createContext());
+      await jest.advanceTimersByTimeAsync(999);
+      const signal = step.doExecuteMock.mock.calls[0][1];
+      expect(signal.aborted).toBe(false);
+      await jest.advanceTimersByTimeAsync(2);
+      await execution;
+      expect(signal.aborted).toBe(true);
+      expect(String(signal.reason)).toContain('Timed out after');
+    });
+
+    it('gives each retry attempt a fresh, un-aborted signal', async () => {
+      const step = new TestStep({ timeout: 1000, maxRetries: 1 });
+      step.isRetryableMock.mockReturnValue(true);
+      hang(step);
+      const execution = step.execute(createContext());
+      await jest.advanceTimersByTimeAsync(5000);
+      await execution;
+      expect(step.doExecuteMock).toHaveBeenCalledTimes(2);
+      const [first, second] = step.doExecuteMock.mock.calls.map(c => c[1]);
+      expect(first).not.toBe(second);
+      expect(first.aborted).toBe(true);
+      expect(second.aborted).toBe(true);
+    });
+
+    it('passes an un-aborted signal on a retry after the first attempt failed fast', async () => {
+      const step = new TestStep({ timeout: 1000, maxRetries: 1 });
+      step.isRetryableMock.mockReturnValue(true);
+      step.doExecuteMock.mockRejectedValueOnce(new Error('x')).mockResolvedValue({ success: true });
+      const execution = step.execute(createContext());
+      await jest.advanceTimersByTimeAsync(10000);
+      await execution;
+      const [first, second] = step.doExecuteMock.mock.calls.map(c => c[1]);
+      expect(first).not.toBe(second);
+      expect(second.aborted).toBe(false);
+    });
+
+    it('passes a never-firing signal when no timeout is configured', async () => {
+      const step = new TestStep({ timeout: 0 });
+      step.doExecuteMock.mockResolvedValue({ success: true });
+      await step.execute(createContext());
+      const signal = step.doExecuteMock.mock.calls[0][1];
+      await jest.advanceTimersByTimeAsync(10 * 60 * 1000);
+      expect(signal.aborted).toBe(false);
+    });
+
+    it('does not call afterExecute after a timeout', async () => {
+      const step = new TestStep({ timeout: 1000, maxRetries: 0 });
+      hang(step);
+      const execution = step.execute(createContext());
+      await jest.advanceTimersByTimeAsync(1001);
+      await execution;
+      expect(step.afterExecuteMock).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('onTimeout hook', () => {
+    const hang = (step: TestStep) =>
+      step.doExecuteMock.mockImplementation(() => new Promise<SetupStepResult>(() => undefined));
+
+    it('times out with a no-op onTimeout', async () => {
+      const step = new TestStep({ timeout: 1000, maxRetries: 0 });
+      hang(step);
+
+      const execution = step.execute(createContext());
+      await jest.advanceTimersByTimeAsync(1001);
+      const result = await execution;
+
+      expect(result.success).toBe(false);
+      expect(result.message).toContain('Timed out after');
+    });
+
+    it('still settles with the timeout error and warns when onTimeout throws', async () => {
+      const step = new TestStep({ timeout: 1000, maxRetries: 0 });
+      const context = createContext();
+      hang(step);
+      step.onTimeoutMock.mockImplementation(() => {
+        throw new Error('hook boom');
+      });
+
+      const execution = step.execute(context);
+      await jest.advanceTimersByTimeAsync(1001);
+      const result = await execution;
+
+      expect(result.success).toBe(false);
+      expect(result.message).toContain('Timed out after');
+      expect(context.logger.warn).toHaveBeenCalledWith(
+        expect.stringContaining('onTimeout hook threw'),
+        expect.objectContaining({ error: 'hook boom' })
+      );
+    });
+
+    it('calls onTimeout exactly once with the context', async () => {
+      const step = new TestStep({ timeout: 1000, maxRetries: 0 });
+      const context = createContext();
+      hang(step);
+
+      const execution = step.execute(context);
+      await jest.advanceTimersByTimeAsync(5000);
+      await execution;
+
+      expect(step.onTimeoutMock).toHaveBeenCalledTimes(1);
+      expect(step.onTimeoutMock).toHaveBeenCalledWith(context);
+    });
   });
 
   it('requireConnection returns failure when connection or record missing', () => {

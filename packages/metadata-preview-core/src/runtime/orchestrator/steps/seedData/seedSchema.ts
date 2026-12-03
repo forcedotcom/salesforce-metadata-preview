@@ -157,8 +157,13 @@ const isRequiredUserRef = (f: DescribeFieldLike, required: boolean): boolean =>
  *
  * `fieldsInUse` (lowercased API names) narrows the fields to what the project
  * uses: a field is kept if it's in the set, required, an identity field
- * (Name, Subject, ...), or the controller of a kept dependent picklist. Used for standard objects, which have
+ * (Name, Subject, ...), or the controller of a kept dependent picklist. The caller passes it for every
+ * object except a custom object the project defines (those keep all fields); standard objects have
  * dozens of fields the user never touches. Omit it to keep every field.
+ *
+ * `forcedControllers` (internal): a dependent picklist is only valid against its controller's value, so
+ * the controller of every kept dependent picklist is kept too, even when the project does not use it.
+ * Only a createable controller is forced; otherwise the dependency is dropped and the value is unconstrained.
  *
  * A required field of a kind the seeder cannot fill (id, base64, long, ...) is skipped with a
  * warning to `logger`; the object stays seedable, but its inserts will likely fail.
@@ -256,6 +261,15 @@ export function toSeedObject(
     fields.push(field);
   }
 
+  // A controller that ended up not kept (e.g. no active values) leaves its dependents unconstrained.
+  const kept = new Set(fields.map(f => f.name));
+  for (const field of fields) {
+    if (field.controller && !kept.has(field.controller)) {
+      delete field.controller;
+      delete field.validFor;
+    }
+  }
+
   const recordTypeIds = (describe.recordTypeInfos ?? [])
     .filter(rt => rt.available && !rt.master && rt.active !== false)
     .map(rt => rt.recordTypeId);
@@ -325,7 +339,9 @@ export async function buildSeedObjects(
   },
   requestedMaxObjects: number,
   logger: ILogger,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  /** Receives the names of objects left out because every record type was dropped. */
+  skippedForRecordTypes?: string[]
 ): Promise<SeedObject[]> {
   // The cap comes from the host: anything but a whole number (NaN, 2.5, Infinity, undefined) uses the default.
   const maxObjects = Number.isInteger(requestedMaxObjects) ? requestedMaxObjects : DEFAULT_MAX_OBJECTS;
@@ -400,7 +416,8 @@ export async function buildSeedObjects(
           if (tried.has(parent)) continue;
           if (!pulled.has(parent)) {
             if (pulled.size >= MAX_PULLED) {
-              logger.warn(`Seed required-parent limit (${MAX_PULLED}) reached; not pulling ${parent}`);
+              if (!signal?.aborted)
+                logger.warn(`Seed required-parent limit (${MAX_PULLED}) reached; not pulling ${parent}`);
               continue;
             }
             pulled.add(parent);
@@ -446,27 +463,133 @@ export async function buildSeedObjects(
       await drain();
     }
   }
-  if (budgetHit) {
+  if (budgetHit && !signal?.aborted) {
     logger.warn(
       `Seed describe budget (${budget} = ${DESCRIBE_BUDGET_FACTOR} x maxObjects ${maxObjects}) reached after ${tried.size} describes; not describing: ${queue.filter(n => !tried.has(n)).join(', ')}`
     );
-  } else if (!signal?.aborted) {
+  } else if (!budgetHit && !signal?.aborted) {
     const left = queue.filter(n => !tried.has(n));
     if (left.length > 0) logger.warn(`Seed object cap (${maxObjects}) reached; not seeding: ${left.join(', ')}`);
   }
 
   const seedSet = new Set(describes.keys());
-  return [...describes].map(([key, d]) => {
+  const described: SeedObject[] = [];
+  for (const [key, d] of describes) {
     // Objects the project defines keep every field; the rest only what the project uses.
     const all = seedObjectKind(d.name) === 'custom' && defined.has(key);
-    return toSeedObject(d, seedSet, all ? undefined : fieldsFor(usage.fieldsInUse, key), logger);
-  });
+    const obj = toSeedObject(d, seedSet, all ? undefined : fieldsFor(usage.fieldsInUse, key), logger);
+    if (key === 'account' && d.fields.some(f => f.name.toLowerCase() === 'personemail')) {
+      obj.recordTypeIds = await withoutPersonTypes(connection, obj.recordTypeIds ?? [], logger);
+    }
+    described.push(obj);
+  }
+  return withRecordTypePicklists(connection, described, logger, signal, skippedForRecordTypes);
 }
 
-const fieldsFor = (map: ReadonlyMap<string, ReadonlySet<string>>, name: string): ReadonlySet<string> => {
-  const out = new Set<string>();
-  for (const [key, fields] of map) {
-    if (key.toLowerCase() === name) fields.forEach(f => out.add(f.toLowerCase()));
+/**
+ * Narrow each object's picklists per record type from `layouts()`, in waves of
+ * {@link DESCRIBE_CONCURRENCY}. A failed call warns and keeps the object-wide values. An object whose
+ * custom record types are all dropped is left out, so the planner drops its required children too.
+ */
+async function withRecordTypePicklists(
+  connection: Connection,
+  objects: SeedObject[],
+  logger: ILogger,
+  signal?: AbortSignal,
+  skippedNames?: string[]
+): Promise<SeedObject[]> {
+  const withTypes = objects.filter(o => (o.recordTypeIds ?? []).length > 0);
+  const skipped = new Set<SeedObject>();
+  for (let i = 0; i < withTypes.length && !signal?.aborted; i += DESCRIBE_CONCURRENCY) {
+    const wave = withTypes.slice(i, i + DESCRIBE_CONCURRENCY);
+    // An async wrapper turns a synchronous throw into a rejection too.
+    const results = await Promise.allSettled(
+      wave.map(async o => (await connection.sobject(o.name).layouts()) as unknown as DescribeLayoutsLike)
+    );
+    results.forEach((result, j) => {
+      const obj = wave[j];
+      if (result.status === 'rejected') {
+        logger.warn(
+          `Could not read record type picklists for ${obj.name} (${scrubSecrets(messageOf(result.reason))}); keeping all values`
+        );
+        return;
+      }
+      narrowByRecordType(obj, result.value, logger);
+      if (obj.recordTypeIds!.length === 0) {
+        logger.warn(`Skipping ${obj.name}: every record type was dropped`);
+        skipped.add(obj);
+        skippedNames?.push(obj.name);
+      }
+    });
   }
-  return out;
-};
+  return objects.filter(o => !skipped.has(o));
+}
+
+/** 15-char form of an id, so 15 and 18-char ids compare equal. */
+const id15 = (id: string): string => id.slice(0, 15);
+
+/** The slice of a describe layouts result the seeder reads: per record type picklist values. */
+export interface DescribeLayoutsLike {
+  recordTypeMappings?: Array<{
+    recordTypeId: string;
+    picklistsForRecordType?: Array<{ picklistName: string; picklistValues?: Array<{ value: string }> }>;
+  }>;
+}
+
+/**
+ * Limit each record type's picklist values to what the layouts allow. A field the mapping does
+ * not list keeps all values. A record type left with no value for a required picklist is dropped.
+ */
+function narrowByRecordType(obj: SeedObject, layouts: DescribeLayoutsLike, logger: ILogger): void {
+  const picklists = obj.fields.filter(f => f.picklistValues && (f.kind === 'picklist' || f.kind === 'multipicklist'));
+  const mappings = new Map((layouts.recordTypeMappings ?? []).map(m => [id15(m.recordTypeId), m]));
+  const narrowed: Record<string, Record<string, string[]>> = {};
+  const kept: string[] = [];
+  for (const rt of obj.recordTypeIds ?? []) {
+    const allowed = new Map(
+      (mappings.get(id15(rt))?.picklistsForRecordType ?? []).map(p => [
+        p.picklistName,
+        new Set((p.picklistValues ?? []).map(v => v.value))
+      ])
+    );
+    const values: Record<string, string[]> = {};
+    for (const f of picklists) {
+      const ok = allowed.get(f.name);
+      if (ok) values[f.name] = f.picklistValues!.filter(v => ok.has(v));
+    }
+    const empty = picklists.find(f => f.required && values[f.name]?.length === 0);
+    if (empty) {
+      logger.warn(`Dropping record type ${rt} of ${obj.name}: no allowed value for required picklist ${empty.name}`);
+      continue;
+    }
+    kept.push(rt);
+    if (Object.keys(values).length > 0) narrowed[rt] = values;
+  }
+  obj.recordTypeIds = kept;
+  if (Object.keys(narrowed).length > 0) obj.recordTypePicklists = narrowed;
+}
+
+/**
+ * With Person Accounts on, some Account record types are person types; business
+ * rows built with them fail (they need LastName, not Name). Describe has no flag
+ * for it, so ask RecordType. On failure keep the list as is.
+ */
+async function withoutPersonTypes(connection: Connection, ids: string[], logger: ILogger): Promise<string[]> {
+  if (ids.length === 0) return ids;
+  try {
+    const res = await connection.query<{ Id: string }>(
+      "SELECT Id FROM RecordType WHERE SobjectType = 'Account' AND IsPersonType = true"
+    );
+    const person = new Set(res.records.map(r => id15(r.Id)));
+    return ids.filter(id => !person.has(id15(id)));
+  } catch (e) {
+    logger.warn(
+      `Could not look up Person Account record types (${scrubSecrets(messageOf(e))}); keeping all record types`
+    );
+    return ids;
+  }
+}
+
+// `fieldsInUse` keys and field names are already lowercase (see scanProjectUsage), so a plain lookup is enough.
+const fieldsFor = (map: ReadonlyMap<string, ReadonlySet<string>>, name: string): ReadonlySet<string> =>
+  map.get(name) ?? new Set();

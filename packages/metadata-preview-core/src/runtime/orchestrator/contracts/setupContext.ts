@@ -87,4 +87,10 @@ export interface SetupContext {
    * resolved. Optional so non-orchestrated callers don't need one.
    */
   stagePlanner?: StagePlanner;
+
+  /**
+   * Run-wide cancel signal (user cancel, dispose, panel close). Optional. A step that does
+   * long work combines it with its own per-attempt timeout signal.
+   */
+  signal?: AbortSignal;
 }

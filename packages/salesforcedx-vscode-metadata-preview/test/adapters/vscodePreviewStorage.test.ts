@@ -245,3 +245,69 @@ describe('VSCodePreviewStorage', () => {
     expect(records[0].projectId).toBeUndefined();
   });
 });
+
+describe('VSCodePreviewStorage org id validation', () => {
+  const GOOD = '00Dprv000000000AAA';
+  const logger = () => ({ warn: jest.fn(), info: jest.fn(), error: jest.fn(), debug: jest.fn() }) as any;
+
+  beforeEach(() => {
+    jest.restoreAllMocks();
+    mockReaddir.mockReset();
+  });
+
+  it('get/save/delete ignore a bad org id, warn, and never open a config', async () => {
+    const create = jest.spyOn(PreviewOrgConfig, 'create');
+    const log = logger();
+    const storage = new VSCodePreviewStorage(log);
+    expect(await storage.get('../../etc/passwd')).toBeUndefined();
+    await expect(
+      storage.save({ orgId: '../x', username: 'u', recordId: 'r', instanceUrl: 'i' } as any)
+    ).rejects.toThrow('invalid org id');
+    await storage.delete('00D');
+    expect(create).not.toHaveBeenCalled();
+    expect(log.warn).toHaveBeenCalledTimes(3);
+  });
+
+  it('list() skips files whose name is not an org id', async () => {
+    mockReaddir.mockResolvedValue([`${GOOD}.preview.json`, '..evil.preview.json'] as any);
+    const create = jest.spyOn(PreviewOrgConfig, 'create').mockResolvedValue({
+      exists: jest.fn(async () => true),
+      get: jest.fn((k: string) => ({ username: 'u', recordId: 'r', instanceUrl: 'i' })[k as 'username'])
+    } as any);
+    const log = logger();
+    const result = await new VSCodePreviewStorage(log).list();
+    expect(result.map(r => r.orgId)).toEqual([GOOD]);
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(log.warn).toHaveBeenCalledTimes(1);
+  });
+
+  it('drops a record whose stored orgId is invalid', async () => {
+    jest.spyOn(PreviewOrgConfig, 'create').mockResolvedValue({
+      exists: jest.fn(async () => true),
+      get: jest.fn((k: string) => ({ orgId: '../bad', username: 'u', recordId: 'r', instanceUrl: 'i' })[k as 'orgId'])
+    } as any);
+    expect(await new VSCodePreviewStorage(logger()).get(GOOD)).toBeUndefined();
+  });
+
+  it('accepts 15 and 18 char org ids', async () => {
+    jest
+      .spyOn(PreviewOrgConfig, 'create')
+      .mockResolvedValue({ exists: jest.fn(async () => false), get: jest.fn() } as any);
+    const log = logger();
+    const storage = new VSCodePreviewStorage(log);
+    await storage.get('00Dprv000000000');
+    await storage.get(GOOD);
+    expect(log.warn).not.toHaveBeenCalled();
+  });
+
+  it.each(['00Dprv0000000000', '00Dprv00000000000', '00Dprv00000000', '00Dprv0000000000000'])(
+    'rejects %p (not 15 or 18 chars)',
+    async id => {
+      const create = jest.spyOn(PreviewOrgConfig, 'create');
+      const log = logger();
+      expect(await new VSCodePreviewStorage(log).get(id)).toBeUndefined();
+      expect(create).not.toHaveBeenCalled();
+      expect(log.warn).toHaveBeenCalledTimes(1);
+    }
+  );
+});

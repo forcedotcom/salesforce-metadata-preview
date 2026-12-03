@@ -5,9 +5,10 @@ Host-agnostic SDK and runtime for Salesforce metadata preview workflows. Hosts (
 The package exposes:
 
 - `PreviewEngine` — the high-level facade hosts construct.
-- The host-implemented contracts: `IPreviewStorage`, `IProjectFiles`, `ILogger`, `IUIService`, `PreviewContext`, `PreviewOrgRecord`. `SeedDataOptions` (the `seedData` option of `preview()`: `enabled` and `maxObjects` only) is exported as a type.
+- The host-implemented contracts: `IPreviewStorage`, `IProjectFiles`, `ILogger`, `IUIService`, `PreviewContext`, `PreviewOrgRecord`. `SeedDataOptions` (the `seedData` option of `preview()` and `deploy()`: `enabled` and `maxObjects` only) is exported as a type.
+  - `IProjectFiles` also has **optional** `readFile?`, `writeFile?`, `statPath?`, `realPath?` and `getProjectRoot?()`, used for the seed plan files. `seedPlanDir?: string` is the plan folder name; the host owns it and the SDK has no default. Without a valid `seedPlanDir` or `getProjectRoot`, the SDK writes no plan files. The VS Code host sets `.seed-plan`, which has its own `.gitignore` (`*`) so plans are not committed. The seed step seeds only the default locale (en_US).
   - `IUIService` carries an **optional** `reportStage?(stage: { index: number; total: number; label: string })`. The engine emits it via optional chaining as each real pipeline stage fires (org create/reuse, conditional deploy, conditional perms, and the final "Finishing up and logging you in"), so a host can render a "Stage `index` of `total`" indicator. `total` is **dynamic / per-invocation** — a warm org that skips deploy/perms reports a smaller total than a cold first preview (M ranges 2–4). Hosts that don't render structured progress may omit `reportStage` entirely; this is a non-breaking, additive addition and such hosts simply keep seeing the `withProgress` toasts.
-  - `PreviewContext` carries an **optional** `telemetry?: ITelemetry` sink (with `ITelemetrySpan`). Hosts implement it to receive the core pipeline's low-cardinality events; the engine defaults to the bundled `NoOpTelemetry` when a host provides none, so it is a non-breaking, additive addition. Contract: **every method is best-effort and MUST NOT throw** (a telemetry bug can never break a preview). The core-emitted events are **non-PII by construction** — `preview.setupStep` (a fixed step-name + status enum and a `durationMs`, one per executed setup step) and `preview.deployScale` (a coarse, non-fingerprinting component-count bucket for the deploy). No file names, paths, org identifiers, or content ever ride on them, so they never route through a sanitizer. `CoreTelemetryEvent`, `bucketComponentScale`, `NoOpTelemetry`, and the `ITelemetry` / `ITelemetrySpan` types are exported for hosts.
+  - `PreviewContext` carries an **optional** `telemetry?: ITelemetry` sink (with `ITelemetrySpan`). Hosts implement it to receive the core pipeline's low-cardinality events; the engine defaults to the bundled `NoOpTelemetry` when a host provides none, so it is a non-breaking, additive addition. Contract: **every method is best-effort and MUST NOT throw** (a telemetry bug can never break a preview). The core-emitted events are **non-PII by construction** — `preview.setupStep` (a fixed step-name + status enum and a `durationMs`, one per executed setup step) and `preview.deployScale` (a coarse, non-fingerprinting component-count bucket for the deploy). These events carry no file names, paths, usernames, emails, or content. They do carry the non-personal 18-char `sourceOrgId` / `orgId` for support triage. They never route through a sanitizer. `CoreTelemetryEvent`, `bucketComponentScale`, `NoOpTelemetry`, and the `ITelemetry` / `ITelemetrySpan` types are exported for hosts.
   - `IUIService` also carries an **optional** `rendersPreviewFailures?: boolean`. When `true`, the host renders preview progress and failures in its own surface (e.g. VS Code's in-panel stepper + error state), so (a) **core suppresses its failure toasts** — the single `showError` it would otherwise emit for a pipeline failure — and (b) the host's own `withProgress` implementation suppresses its notification chrome (it still runs the task; it just doesn't show a spinner). Absent/false → core toasts the failure and the host shows progress spinners (today's behavior; this keeps web/server hosts from going dark). **Failure-surfacing contract:** core surfaces a pipeline failure exactly **once**, and only when the host does **not** advertise `rendersPreviewFailures`; the `no-plugin` message is un-gated and always surfaced (it has no in-panel equivalent). This is a non-breaking, additive addition.
 - The plugin-author surface: `PreviewPlugin`, `PluginMetadata`, `PluginOrgContext`, `SObjectRecord`, `SalesforceError` / `isSalesforceError`. (Plugins log via `orgContext.logger` — the engine-supplied, per-plugin-tagged `ILogger` on `PluginOrgContext`.)
 - The typed preview-org error hierarchy and helpers: `PreviewOrgError` (abstract base), `PreviewOrgIneligibleError`, `PreviewOrgTemporarilyUnavailableError`, `PreviewOrgCreationFailedError`, `PreviewOrgExpiredError`, the guards `isPreviewOrgError` / `isRetryablePreviewOrgError`, and the constants `PREVIEW_TEMPORARILY_UNAVAILABLE_CODE`, `PREVIEW_TEMPORARILY_UNAVAILABLE_MESSAGE`, `PREVIEW_ELIGIBILITY_MESSAGES`. (`preview()` itself returns `{ status: 'failed', reason }`; these let hosts `instanceof`-check to map failures to specific HTTP statuses.)
@@ -29,13 +30,28 @@ it to seed preview-org UI as "openable" cheaply; it sits alongside `markDirty()`
 
 The runtime classes (`OrgManager`, `PreviewOrchestrator`, the steps, `OrgUtilsImpl`, `createOrg`, `PluginManager`) are intentionally not part of the public surface — hosts only need the `PreviewEngine` constructor and the interfaces above. `OrgManager` now exposes `hasValidPreviewOrg()` as a network-free query backing the engine method above.
 
+## Seed data: step overview
+
+`SeedDataStep` runs last in setup, after deploy and permission sets. It is best-effort and never fails the preview.
+
+1. Scan project source for objects and fields in use (see below).
+2. Describe those objects in the preview org, then plan insert order, parents first.
+3. Generate sample records and insert them in chunks, wiring lookups.
+4. Write `.seed-plan/<Object>.json` for each inserted object, through `IProjectFiles`.
+
+- The step stops after 5 minutes. A stopped run is reported as failed, with the rows inserted so far.
+- Result data: `outcome` (`succeeded`, `partial`, `failed`, `skipped`) plus `inserted`, `succeeded`, `failed`.
+- A failed row does not stop the run. An org-wide limit (storage or API requests) stops the remaining writes; objects not yet written come back `skipped`.
+- Plan files list the records the step created, so a later run can reuse them. They live in `<projectRoot>/.seed-plan/`. The SDK writes only there, and never deletes org records.
+- Plan files need `getProjectRoot`, `writeFile`, `statPath` and `realPath`. If any is missing, no plan files are written.
+
 ## Seed data: scan and describe
 
 - After a deploy, the seed step finds the objects and fields the project uses (from source only), then describes them in the preview org.
 - Object and field API names are case-insensitive; the step treats them that way.
 - `fieldsInUse` narrows the fields of standard objects and of custom objects the project does not define. Required and identity fields are always kept. Objects the project defines keep every described field.
 - A required lookup pulls its target object in, even past `maxObjects`. If the target cannot be seeded, the object is dropped and reported as skipped.
-- A host turns seeding off with `preview({ seedData: { enabled: false } })`. `maxObjects` must be a whole number (default 200); 0 or less seeds nothing. The most-used objects are kept first.
+- A host turns seeding off with `preview({ seedData: { enabled: false } })` or `deploy({ filePath, seedData: { enabled: false } })`. `maxObjects` must be a whole number (default 200); 0 or less seeds nothing. The most-used objects are kept first.
 - Setup and system objects, custom settings, and objects with a `__` suffix other than `__c` are never seeded.
 - Apex test classes add no objects or fields. Dynamic SOQL/SOSL is read like static queries.
 - Big projects: the scan reads at most 50,000 files and stops at a time budget. `ProjectUsage.truncated` is true when it was cut short.

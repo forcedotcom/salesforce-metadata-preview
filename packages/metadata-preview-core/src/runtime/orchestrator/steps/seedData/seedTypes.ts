@@ -65,6 +65,8 @@ export interface SeedObject {
   userReferences?: string[];
   /** Assignable record type ids from describe; records round-robin over them at write time. */
   recordTypeIds?: string[];
+  /** Per record type id, per picklist field: the values that record type allows (describe order). Missing entry: all values. */
+  recordTypePicklists?: Record<string, Record<string, string[]>>;
 }
 
 /** A generated record: field API name to value. */
