@@ -1,5 +1,5 @@
 import { ILogger } from '../../../../sdk/logger';
-import { messageOf } from '../../../utils/utils';
+import { messageOf, scrubSecrets } from '../../../utils/utils';
 import { IProjectFiles, ProjectFileStat } from '../../../../sdk/projectFiles';
 import { InsertedRecord } from './seedWriter';
 
@@ -37,10 +37,6 @@ const joinPath = (dir: string, name: string): string => {
   return dir.endsWith(sep) ? dir + name : dir + sep + name;
 };
 
-/** Case-insensitive file systems (win32, darwin) may report a path in a different case. */
-const foldCase = (p: string): string =>
-  process.platform === 'win32' || process.platform === 'darwin' ? p.toLowerCase() : p;
-
 /**
  * Make sure `<dir>/.gitignore` has exactly `*` so seed files are never committed. Runs on
  * every write, so a folder that already exists without one gets it too. Absent: created
@@ -64,13 +60,14 @@ async function ensureGitignore(
       return false;
     }
     const current = await projectFiles.readFile?.(file).catch(() => undefined);
-    if (current !== GITIGNORE_CONTENT) await projectFiles.writeFile(file, GITIGNORE_CONTENT);
+    // A CRLF copy of the same line is already right: keep the file's own line endings.
+    if (current?.replace(/\r\n/g, '\n') !== GITIGNORE_CONTENT) await projectFiles.writeFile(file, GITIGNORE_CONTENT);
     return true;
   }
   try {
     await projectFiles.writeFile(file, GITIGNORE_CONTENT, { exclusive: true });
   } catch (error) {
-    if ((error as NodeJS.ErrnoException)?.code !== 'EEXIST') throw error;
+    if ((error as { code?: string })?.code !== 'EEXIST') throw error;
   }
   return true;
 }
@@ -96,6 +93,7 @@ async function isOurFile(projectFiles: IProjectFiles, file: string, size: number
  * `statPath`/`realPath` before the write:
  *
  * - the object name must be a plain API name (no separators, `..`, absolute paths);
+ * - the host must provide `isPathInside` (it owns the case rule); without it nothing is written;
  * - the resolved target must sit directly inside `<projectRoot>/.seed-plan/`;
  * - `.seed-plan` and the target are never symlinks (checked with lstat), and the
  *   real path of `.seed-plan` must stay under the real project root;
@@ -120,15 +118,17 @@ export function writeSeedPlanFile(
   deferred: ReadonlyArray<{ field: string; target: string }> = []
 ): Promise<boolean> {
   // One write at a time per project: the checks and the host write of one plan never overlap another's.
-  const previous = writeQueues.get(projectRoot) ?? Promise.resolve();
+  // Keyed by the root with one separator and no trailing one, so `C:\p`, `C:/p` and `C:/p/` share a queue.
+  const key = projectRoot.replace(/[\\/]+/g, '/').replace(/\/$/, '');
+  const previous = writeQueues.get(key) ?? Promise.resolve();
   const run = previous.then(() => writeOne(projectFiles, projectRoot, orgId, object, records, logger, deferred));
   const tail = run.then(
     () => undefined,
     () => undefined
   );
-  writeQueues.set(projectRoot, tail);
+  writeQueues.set(key, tail);
   void tail.then(() => {
-    if (writeQueues.get(projectRoot) === tail) writeQueues.delete(projectRoot);
+    if (writeQueues.get(key) === tail) writeQueues.delete(key);
   });
   return run;
 }
@@ -148,7 +148,8 @@ async function writeOne(
   try {
     const planDirName = projectFiles.seedPlanDir;
     // A host without these cannot be guarded safely: skip rather than guess.
-    if (!projectFiles.writeFile || !projectFiles.statPath || !projectFiles.realPath) return false;
+    if (!projectFiles.writeFile || !projectFiles.statPath || !projectFiles.realPath || !projectFiles.isPathInside)
+      return false;
     if (planDirName === undefined || !isValidPlanDirName(planDirName)) {
       logger.warn('Not writing seed plan files: the host gave no valid seedPlanDir (one plain folder name)');
       return false;
@@ -170,9 +171,13 @@ async function writeOne(
       logger.warn(`Not writing seed plan files: ${planDirName} is not a plain folder`);
       return false;
     }
-    if (dirStat && foldCase(await projectFiles.realPath(dir)) !== foldCase(dir)) {
-      logger.warn(`Not writing seed plan files: ${planDirName} resolves outside the project`);
-      return false;
+    // The host decides path equality (it knows the file system's case rule): inside both ways means same path.
+    if (dirStat) {
+      const realDir = await projectFiles.realPath(dir);
+      if (!(projectFiles.isPathInside(dir, realDir) && projectFiles.isPathInside(realDir, dir))) {
+        logger.warn(`Not writing seed plan files: ${planDirName} resolves outside the project`);
+        return false;
+      }
     }
 
     if (!(await ensureGitignore(projectFiles, dir, planDirName, logger))) return false;
@@ -201,7 +206,7 @@ async function writeOne(
     await projectFiles.writeFile(target, `${JSON.stringify(body, null, 2)}\n`);
     return true;
   } catch (error) {
-    logger.warn(`Could not write seed plan file for ${object}: ${messageOf(error)}`);
+    logger.warn(`Could not write seed plan file for ${object}: ${scrubSecrets(messageOf(error))}`);
     return false;
   }
 }

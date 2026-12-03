@@ -353,6 +353,12 @@ export async function writeSeedRecords(
       }
       for (const { error } of pending) fail(errorText(error));
     }
+    // Rows never sent because a limit or an abort stopped the loop count as failed, like a skipped object's rows.
+    const unsent = rows.length - result.inserted - result.failed;
+    if (unsent > 0) {
+      result.failed += unsent;
+      result.firstError ??= limitHit ? `Skipped: ${limitHit}` : 'Stopped before the row was sent';
+    }
 
     ids.set(name, result.ids);
     results.push(result);
@@ -360,7 +366,7 @@ export async function writeSeedRecords(
       try {
         await options.onObjectWritten?.(result);
       } catch (error) {
-        logger.warn(`Seed callback for ${name} failed: ${messageOf(error)}`);
+        logger.warn(`Seed callback for ${name} failed: ${scrubSecrets(messageOf(error))}`);
       }
     }
     logger.info(`Seeded ${name}: ${result.inserted} inserted, ${result.failed} failed`);

@@ -1,9 +1,9 @@
 import { Connection } from '@salesforce/core';
 import { ILogger } from '../../../../sdk/logger';
 import { decodeBase64 } from './decodeBase64';
-import { SeedField, SeedFieldKind, SeedObject, SeedReference } from './seedTypes';
+import { DEFAULT_MAX_OBJECTS, SeedField, SeedFieldKind, SeedObject, SeedReference } from './seedTypes';
 import { ProjectUsage, seedObjectKind } from './seedUsage';
-import { messageOf } from '../../../utils/utils';
+import { messageOf, scrubSecrets } from '../../../utils/utils';
 
 /** The slice of a describe field result the seeder reads. */
 export interface DescribeFieldLike {
@@ -125,7 +125,7 @@ const DESCRIBE_CONCURRENCY = 5;
 export const DESCRIBE_BUDGET_FACTOR = 3;
 
 /** Safety net on required parents pulled past `maxObjects`; far above any real parent chain. */
-const MAX_PULLED = 50;
+export const MAX_PULLED = 50;
 
 /**
  * The one rule for which target a lookup uses, shared by {@link toSeedObject}
@@ -337,12 +337,14 @@ export async function buildSeedObjects(
     /** Per object, how many times the project uses it; orders the queue so the cap keeps the most-used. */
     objectUseCounts?: ReadonlyMap<string, number>;
   },
-  maxObjects: number,
+  requestedMaxObjects: number,
   logger: ILogger,
   signal?: AbortSignal,
   /** Receives the names of objects left out because every record type was dropped. */
   skippedForRecordTypes?: string[]
 ): Promise<SeedObject[]> {
+  // The cap comes from the host: anything but a whole number (NaN, 2.5, Infinity, undefined) uses the default.
+  const maxObjects = Number.isInteger(requestedMaxObjects) ? requestedMaxObjects : DEFAULT_MAX_OBJECTS;
   // Nothing may be seeded: no describes, and no cap warning for a deliberate zero.
   if (maxObjects <= 0) return [];
   const lowered = (names: string[]): string[] => names.map(n => n.toLowerCase());
@@ -397,7 +399,7 @@ export async function buildSeedObjects(
         if (result.status === 'rejected') {
           // No local fallback schema: seeding runs after a successful deploy, so describe is the source of
           // truth, and a describe failure means the writes would fail too.
-          logger.warn(`Skipping ${name}: describe failed: ${messageOf(result.reason)}`);
+          logger.warn(`Skipping ${name}: describe failed: ${scrubSecrets(messageOf(result.reason))}`);
           return;
         }
         if (!result.value.createable) {
@@ -451,6 +453,10 @@ export async function buildSeedObjects(
     }
     if (alternates.size > 0) {
       for (const a of alternates) {
+        if (pulled.size >= MAX_PULLED) {
+          logger.warn(`Seed required-parent limit (${MAX_PULLED}) reached; not pulling ${a}`);
+          continue;
+        }
         queue.push(a);
         pulled.add(a);
       }
@@ -504,7 +510,7 @@ async function withRecordTypePicklists(
       const obj = wave[j];
       if (result.status === 'rejected') {
         logger.warn(
-          `Could not read record type picklists for ${obj.name} (${messageOf(result.reason)}); keeping all values`
+          `Could not read record type picklists for ${obj.name} (${scrubSecrets(messageOf(result.reason))}); keeping all values`
         );
         return;
       }
@@ -577,7 +583,9 @@ async function withoutPersonTypes(connection: Connection, ids: string[], logger:
     const person = new Set(res.records.map(r => id15(r.Id)));
     return ids.filter(id => !person.has(id15(id)));
   } catch (e) {
-    logger.warn(`Could not look up Person Account record types (${messageOf(e)}); keeping all record types`);
+    logger.warn(
+      `Could not look up Person Account record types (${scrubSecrets(messageOf(e))}); keeping all record types`
+    );
     return ids;
   }
 }

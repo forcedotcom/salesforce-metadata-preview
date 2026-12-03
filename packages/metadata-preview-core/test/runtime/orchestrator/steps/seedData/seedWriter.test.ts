@@ -296,6 +296,8 @@ describe('writeSeedRecords', () => {
     );
     expect(calls).toHaveLength(1);
     expect(results[0].inserted).toBe(200);
+    // The 250 rows never sent count as failed, so inserted + failed adds up to the 450 generated.
+    expect(results[0].failed).toBe(250);
   });
 
   it('does nothing when already aborted', async () => {
@@ -833,6 +835,8 @@ describe('short result arrays, timeout and org limits', () => {
     const { results } = await write(connection, [obj('A')], { A: many });
     expect(calls).toHaveLength(1);
     expect(results[0].inserted).toBe(0);
+    // 200 failed in the sent chunk, 250 never sent: all 450 are counted.
+    expect(results[0].failed).toBe(450);
   });
 
   it('treats a thrown limit error as a limit and does not retry picklist rows', async () => {

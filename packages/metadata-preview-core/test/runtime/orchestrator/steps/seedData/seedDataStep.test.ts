@@ -58,7 +58,8 @@ describe('SeedDataStep', () => {
     standardObjects,
     definedObjects: customObjects,
     fieldsInUse: new Map(),
-    objectUseCounts: new Map()
+    objectUseCounts: new Map(),
+    truncated: false
   });
 
   const seedObject = (name: string): SeedObject => ({

@@ -73,7 +73,3 @@ export const createNodeProjectFiles = (overrides: Partial<IProjectFiles> = {}): 
   },
   ...overrides
 });
-
-/** Same host without `listFiles`, so scans take the default node-fs path in SDR. */
-export const createNodeProjectFilesNoList = (overrides: Partial<IProjectFiles> = {}): IProjectFiles =>
-  createNodeProjectFiles({ listFiles: undefined, ...overrides });

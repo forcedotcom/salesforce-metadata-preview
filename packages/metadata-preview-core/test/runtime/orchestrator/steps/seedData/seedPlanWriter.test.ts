@@ -34,8 +34,8 @@ describe('writeSeedPlanFile', () => {
     fs.rmSync(outside, { recursive: true, force: true });
   });
 
-  it('skips (no write) when the host lacks statPath or realPath', async () => {
-    for (const missing of ['statPath', 'realPath'] as const) {
+  it('skips (no write) when the host lacks statPath, realPath or isPathInside', async () => {
+    for (const missing of ['statPath', 'realPath', 'isPathInside'] as const) {
       const pf = createNodeProjectFiles({ [missing]: undefined });
       expect(await writeSeedPlanFile(pf, root, '00Dxx', 'Account', records, logger)).toBe(false);
     }
@@ -61,6 +61,10 @@ describe('writeSeedPlanFile', () => {
       async writeFile(p, c, o) {
         if (this !== host) throw new TypeError('writeFile called detached');
         return node.writeFile!(p, c, o);
+      },
+      isPathInside(a, b) {
+        if (this !== host) throw new TypeError('isPathInside called detached');
+        return node.isPathInside!(a, b);
       }
     } as IProjectFiles;
     expect(await writeSeedPlanFile(host, root, '00Dxx', 'Account', records, logger)).toBe(true);
@@ -317,6 +321,35 @@ describe('writeSeedPlanFile .gitignore', () => {
     expect(fs.existsSync(path.join(path.dirname(gitignore()), 'Account.json'))).toBe(true);
   });
 
+  it('keeps a CRLF copy of the same line as is (no rewrite)', async () => {
+    fs.mkdirSync(path.join(root, '.seed-plan'));
+    fs.writeFileSync(gitignore(), '*\r\n');
+    const writeFile = jest.fn(projectFiles.writeFile!);
+    expect(await writeSeedPlanFile({ ...projectFiles, writeFile }, root, '00Dxx', 'Account', records, logger)).toBe(
+      true
+    );
+    expect(fs.readFileSync(gitignore(), 'utf8')).toBe('*\r\n');
+    expect(writeFile).not.toHaveBeenCalledWith(gitignore(), expect.anything());
+  });
+
+  it('serializes writes whichever way the project root is spelled', async () => {
+    let running = 0;
+    let overlap = false;
+    const pf = createNodeProjectFiles({
+      writeFile: async (p, c) => {
+        running++;
+        overlap ||= running > 1;
+        await new Promise(r => setTimeout(r, 5));
+        fs.mkdirSync(path.dirname(p), { recursive: true });
+        fs.writeFileSync(p, c);
+        running--;
+      }
+    });
+    const roots = [root, `${root}/`, root.replace(/\\/g, '/')];
+    await Promise.all(roots.map((r, i) => writeSeedPlanFile(pf, r, '00Dxx', `Obj${i}`, records, logger)));
+    expect(overlap).toBe(false);
+  });
+
   it('concurrent writers all succeed and leave one intact .gitignore', async () => {
     const pf = exclusiveHost();
     const results = await Promise.all(
@@ -326,27 +359,39 @@ describe('writeSeedPlanFile .gitignore', () => {
     expect(fs.readFileSync(gitignore(), 'utf8')).toBe('*\n');
   });
 
-  describe('realPath case folding', () => {
-    const original = process.platform;
-    afterEach(() => Object.defineProperty(process, 'platform', { value: original }));
-    const upperPlanDir = () =>
+  describe('realPath case folding (the host decides)', () => {
+    const upperPlanDir = (isPathInside: IProjectFiles['isPathInside']) =>
       createNodeProjectFiles({
+        isPathInside,
         realPath: async p => {
           const real = fs.realpathSync(p);
           return real.endsWith('.seed-plan') ? real.replace(/\.seed-plan$/, '.SEED-PLAN') : real;
         }
       });
+    const insideIgnoringCase = (root: string, file: string) => {
+      const rel = path.relative(root.toLowerCase(), file.toLowerCase());
+      return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+    };
 
-    it.each(['win32', 'darwin'])('accepts a differently cased real path on %s', async platform => {
-      Object.defineProperty(process, 'platform', { value: platform });
+    it('accepts a differently cased real path when the host says the paths are the same', async () => {
       fs.mkdirSync(path.join(root, '.seed-plan'));
-      expect(await writeSeedPlanFile(upperPlanDir(), root, '00Dxx', 'Account', records, logger)).toBe(true);
+      expect(await writeSeedPlanFile(upperPlanDir(insideIgnoringCase), root, '00Dxx', 'Account', records, logger)).toBe(
+        true
+      );
     });
 
-    it('still refuses a differently cased real path on linux', async () => {
-      Object.defineProperty(process, 'platform', { value: 'linux' });
+    it('refuses a differently cased real path when the host compares case-sensitively', async () => {
       fs.mkdirSync(path.join(root, '.seed-plan'));
-      expect(await writeSeedPlanFile(upperPlanDir(), root, '00Dxx', 'Account', records, logger)).toBe(false);
+      expect(
+        await writeSeedPlanFile(
+          upperPlanDir(createNodeProjectFiles().isPathInside),
+          root,
+          '00Dxx',
+          'Account',
+          records,
+          logger
+        )
+      ).toBe(false);
     });
   });
 
@@ -441,6 +486,7 @@ describe('writeSeedPlanFile with Windows-style paths', () => {
             ? { isFile: true, isDirectory: false, isSymbolicLink: false, size: 0 }
             : undefined,
       realPath: async p => p,
+      isPathInside: (a, b) => b.startsWith(a),
       writeFile: async p => {
         written.push(p);
         // Writing the .gitignore creates the folder.
@@ -474,5 +520,30 @@ describe('writeSeedPlanFile with Windows-style paths', () => {
     };
     await writeSeedPlanFile(projectFiles, '/home/me/proj', '00Dxx', 'Account', records, logger);
     expect(written).toContain('/home/me/proj/.seed-plan/Account.json');
+  });
+});
+
+describe('writeSeedPlanFile on a host with no `process` global', () => {
+  it('still writes, and writes again (core reads no OS facts)', async () => {
+    const root = fs.mkdtempSync(path.join(tmpdir(), 'seed-plan-noproc-'));
+    // The test host's own temp-file naming reads process.pid, so it writes plainly instead.
+    const host = createNodeProjectFiles({
+      writeFile: async (p, c) => {
+        fs.mkdirSync(path.dirname(p), { recursive: true });
+        fs.writeFileSync(p, c);
+      }
+    });
+    const real = globalThis.process;
+    const logger = createStubLogger();
+    try {
+      (globalThis as { process?: unknown }).process = undefined;
+      const first = await writeSeedPlanFile(host, root, '00Dxx', 'Account', records, logger);
+      const second = await writeSeedPlanFile(host, root, '00Dxx', 'Account', records, logger);
+      expect(logger.warn).not.toHaveBeenCalled();
+      expect([first, second]).toEqual([true, true]);
+    } finally {
+      (globalThis as { process?: unknown }).process = real;
+      fs.rmSync(root, { recursive: true, force: true });
+    }
   });
 });

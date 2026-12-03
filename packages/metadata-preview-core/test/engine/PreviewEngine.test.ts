@@ -481,6 +481,15 @@ describe('PreviewEngine', () => {
     // Host turns seeding off: the option is forwarded as stepConfigs.seedData.
     await engine.preview({ filePath: '/foo.cls', seedData: { enabled: false } });
     expect(setupSpy).toHaveBeenLastCalledWith(true, { seedData: { enabled: false } });
+
+    // Only enabled and maxObjects are forwarded, under the seed step's name; nothing else a host passes gets through.
+    await engine.preview({
+      filePath: '/foo.cls',
+      seedData: { enabled: true, maxObjects: 7, timeout: 1, maxRetries: 9 } as any
+    });
+    const stepConfigs = setupSpy.mock.calls[setupSpy.mock.calls.length - 1][1];
+    expect(Object.keys(stepConfigs!)).toEqual([StepName.SeedData]);
+    expect(stepConfigs![StepName.SeedData]).toStrictEqual({ enabled: true, maxObjects: 7 });
   });
 
   it('surfaces BOTH sourceOrgId and orgId on an ok result when the record carries a source org', async () => {
@@ -1081,6 +1090,30 @@ describe('PreviewEngine', () => {
       expect(getFrontdoorUrl).not.toHaveBeenCalled();
       expect(plugin.getMetadataUIURL).not.toHaveBeenCalled();
       expect(result).toEqual({ status: 'ok' });
+    });
+
+    it('forwards seedData to the seed step like preview() does; absent means no step config', async () => {
+      const plugin = { metadata: { id: 'p', assignPermsets: true }, getMetadataUIURL: jest.fn() } as any;
+      MockedPluginManager.prototype.findPluginForFile = jest.fn().mockReturnValue(plugin);
+      const setupSpy = jest
+        .fn()
+        .mockResolvedValue({ ok: true, handle: { connection: {} as Connection, record: RECORD } });
+      MockedOrchestrator.prototype.setupPreviewOrg = setupSpy;
+      const engine = new PreviewEngine({
+        storage: createStorage(),
+        projectFiles: createProjectFiles(),
+        getSourceConnection: async () => ({}) as Connection,
+        ui: createUI()
+      });
+
+      await engine.deploy({ filePath: '/foo.cls', seedData: { enabled: false } });
+      expect(setupSpy).toHaveBeenLastCalledWith(true, { seedData: { enabled: false } });
+
+      await engine.deploy({ filePath: '/foo.cls', seedData: { enabled: true, maxObjects: 7, timeout: 1 } as any });
+      expect(setupSpy).toHaveBeenLastCalledWith(true, { seedData: { enabled: true, maxObjects: 7 } });
+
+      await engine.deploy({ filePath: '/foo.cls' });
+      expect(setupSpy).toHaveBeenLastCalledWith(true);
     });
 
     it('threads a deploy failure component summary through as detail', async () => {
