@@ -39,8 +39,12 @@ export interface IProjectFiles {
    * it. Callers MUST treat both an absent method and a rejection as "couldn't
    * read" and degrade — never fail the operation on it. Rejects on a
    * missing/unreadable file (consistent with `getSourcePaths`).
+   *
+   * `options.maxBytes`: a read cap. When given, the host must reject, without reading the
+   * whole file, if the file is not a regular file or is bigger than `maxBytes`. Optional: a
+   * host (or a caller) that does not pass or support it reads as before.
    */
-  readFile?(path: string): Promise<string>;
+  readFile?(path: string, options?: { maxBytes?: number }): Promise<string>;
   /**
    * Write one project text file (UTF-8), creating missing parent folders. Hosts
    * should make the write atomic (temp file + rename). Used for the seed-plan
@@ -62,6 +66,14 @@ export interface IProjectFiles {
    * `.seed-plan` files.
    */
   statPath?(path: string): Promise<ProjectFileStat | undefined>;
+  /**
+   * Delete one seed plan file (`<projectRoot>/.seed-plan/<object>.json`) so a corrupted plan
+   * is gone before its replacement is written. The SDK only calls it with a path that passed
+   * its plan guards, and a host must refuse any other path (not a regular `.json` file in a
+   * `.seed-plan` folder inside the workspace). A missing file is not an error. Optional: when
+   * absent, the corrupted file is overwritten by the next successful write instead.
+   */
+  deleteFile?(path: string): Promise<void>;
   /**
    * Resolve a path to its canonical real path (symlinks resolved). Rejects when
    * it cannot be resolved. Optional, same use and fallback as `statPath`.

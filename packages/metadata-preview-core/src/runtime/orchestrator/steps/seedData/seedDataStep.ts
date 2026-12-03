@@ -3,6 +3,7 @@ import { SetupContext, SetupStepResult } from '../../contracts/setupContext';
 import { BaseStepConfig, SeedDataConfig } from '../../contracts/setupStepConfig';
 import { StepName } from '../stepNameEnum';
 import { messageOf, scrubSecrets } from '../../../utils/utils';
+import { computeSeedFingerprint } from './seedFingerprint';
 import { createFaker, generateSeedRecords, regeneratePicklists } from './seedGenerator';
 import { planSeedOrder } from './seedPlanner';
 import { writeSeedPlanFile } from './seedPlanWriter';
@@ -199,6 +200,7 @@ export class SeedDataStep extends BaseSetupStep {
     const retryFaker = createFaker(undefined, locale);
     let shortfall = 0;
     const seenKeysByObject = new Map<string, Set<string>>();
+    const byName = new Map(objects.map(o => [o.name, o]));
     const results = await context.uiService.withProgress('Adding sample data...', async () => {
       const generated = generateSeedRecords(
         objects.filter(o => counts.has(o.name)),
@@ -215,7 +217,7 @@ export class SeedDataStep extends BaseSetupStep {
       return writeSeedRecords(
         connection,
         plan,
-        new Map(objects.map(o => [o.name, o])),
+        byName,
         generated,
         {
           userId: record.userId,
@@ -225,15 +227,22 @@ export class SeedDataStep extends BaseSetupStep {
           onObjectWritten: async written => {
             tally.inserted += written.inserted;
             tally.failed += written.failed;
-            if (projectRoot)
+            const seeded = byName.get(written.object);
+            if (projectRoot && seeded)
               await writeSeedPlanFile(
                 context.projectFiles,
                 projectRoot,
-                record.orgId,
-                written.object,
-                written.records,
-                log,
-                plan.deferred.filter(d => d.object === written.object)
+                {
+                  orgId: record.orgId,
+                  object: written.object,
+                  fingerprint: computeSeedFingerprint(seeded, {
+                    locale,
+                    validationRules: usage.validationRules.get(written.object)
+                  }),
+                  records: written.records,
+                  deferredReferences: plan.deferred.filter(d => d.object === written.object)
+                },
+                log
               );
           }
         },

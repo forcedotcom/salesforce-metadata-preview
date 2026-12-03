@@ -8,6 +8,7 @@
 // SDK type surface — host-implemented contracts.
 export type { PreviewOrgRecord, IPreviewStorage } from './sdk/previewStorage';
 export type { IProjectFiles, ProjectFileStat } from './sdk/projectFiles';
+export { readSeedPlanFile, writeSeedPlanFile } from './runtime/orchestrator/steps/seedData/seedPlanWriter';
 export type { SeedDataOptions } from './sdk/seedDataOptions';
 export type { PreviewContext } from './sdk/previewContext';
 export type {

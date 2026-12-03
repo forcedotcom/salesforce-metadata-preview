@@ -2,7 +2,9 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import * as vscode from 'vscode';
+import { ILogger, readSeedPlanFile, writeSeedPlanFile } from '@salesforce/metadata-preview-core';
 import { VSCodeProjectFiles } from '../../src/adapters/vscodeProjectFiles';
+import { SEED_PLAN_DIR } from '../../src/seedPlanPath';
 
 /** Directory symlink (junction on Windows, which needs no privilege). False when the OS refuses (EPERM): the test then skips. */
 const tryLink = (target: string, link: string): boolean => {
@@ -164,5 +166,230 @@ describe('VSCodeProjectFiles.writeFile on a real temp dir', () => {
     } finally {
       fs.rmSync(other, { recursive: true, force: true });
     }
+  });
+});
+
+describe('VSCodeProjectFiles.readFile with maxBytes on a real temp dir', () => {
+  let root: string;
+  const files = () => new VSCodeProjectFiles();
+
+  beforeEach(() => {
+    root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'vscode-pf-read-')));
+    (vscode.workspace as any).workspaceFolders = [{ uri: { fsPath: root } }];
+  });
+  afterEach(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  it('reads a file as before when no cap is given', async () => {
+    const file = path.join(root, 'a.txt');
+    fs.writeFileSync(file, 'x'.repeat(100));
+    expect(await files().readFile(file)).toBe('x'.repeat(100));
+  });
+
+  it('reads a file at or under the cap, UTF-8 intact', async () => {
+    const file = path.join(root, 'a.txt');
+    fs.writeFileSync(file, 'h\u00e9llo');
+    const size = Buffer.byteLength('h\u00e9llo');
+    expect(await files().readFile(file, { maxBytes: size })).toBe('h\u00e9llo');
+    expect(await files().readFile(file, { maxBytes: size + 100 })).toBe('h\u00e9llo');
+    fs.writeFileSync(path.join(root, 'empty.txt'), '');
+    expect(await files().readFile(path.join(root, 'empty.txt'), { maxBytes: 0 })).toBe('');
+  });
+
+  it('rejects a file over the cap', async () => {
+    const file = path.join(root, 'big.txt');
+    fs.writeFileSync(file, 'x'.repeat(11));
+    await expect(files().readFile(file, { maxBytes: 10 })).rejects.toThrow('over 10 bytes');
+  });
+
+  it('rejects a path that is not a regular file', async () => {
+    const dir = path.join(root, 'folder');
+    fs.mkdirSync(dir);
+    await expect(files().readFile(dir, { maxBytes: 10 })).rejects.toThrow();
+  });
+
+  it('closes the file handle on success and on rejection', async () => {
+    const file = path.join(root, 'a.txt');
+    fs.writeFileSync(file, 'x'.repeat(11));
+    const close = jest.fn();
+    const open = fs.promises.open.bind(fs.promises);
+    const spy = jest.spyOn(fs.promises, 'open').mockImplementation(async (...args: Parameters<typeof open>) => {
+      const handle = await open(...args);
+      const realClose = handle.close.bind(handle);
+      handle.close = async () => {
+        close();
+        await realClose();
+      };
+      return handle;
+    });
+    try {
+      await expect(files().readFile(file, { maxBytes: 5 })).rejects.toThrow();
+      await files().readFile(file, { maxBytes: 50 });
+      expect(close).toHaveBeenCalledTimes(2);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('still refuses a file outside the workspace, with or without a cap', async () => {
+    const outside = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'vscode-pf-out-')));
+    try {
+      fs.writeFileSync(path.join(outside, 's.txt'), 'secret');
+      await expect(files().readFile(path.join(outside, 's.txt'), { maxBytes: 100 })).rejects.toThrow(
+        'outside the workspace'
+      );
+      await expect(files().readFile(path.join(outside, 's.txt'))).rejects.toThrow('outside the workspace');
+    } finally {
+      fs.rmSync(outside, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('VSCodeProjectFiles.deleteFile on a real temp dir', () => {
+  let root: string;
+  let outside: string;
+  const files = () => new VSCodeProjectFiles(undefined, { sleep: async () => undefined });
+  const plan = (name = 'account.json') => path.join(root, '.seed-plan', name);
+
+  beforeEach(() => {
+    root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'vscode-pf-del-')));
+    outside = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'vscode-pf-del-out-')));
+    (vscode.workspace as any).workspaceFolders = [{ uri: { fsPath: root } }];
+    fs.mkdirSync(path.join(root, '.seed-plan'));
+  });
+  afterEach(() => {
+    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(outside, { recursive: true, force: true });
+  });
+
+  it('deletes a plan file and nothing else', async () => {
+    fs.writeFileSync(plan(), '{}');
+    fs.writeFileSync(plan('lead.json'), '{}');
+    fs.writeFileSync(plan('.gitignore'), '*\n');
+    await files().deleteFile(plan());
+    expect(fs.readdirSync(path.join(root, '.seed-plan')).sort()).toEqual(['.gitignore', 'lead.json']);
+  });
+
+  it('accepts a plan file in the folder the host gives as seedPlanDir (guards against drift)', async () => {
+    const dir = path.join(root, SEED_PLAN_DIR);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'account.json'), '{}');
+    await files().deleteFile(path.join(dir, 'account.json'));
+    expect(fs.existsSync(path.join(dir, 'account.json'))).toBe(false);
+  });
+
+  it('is not an error when the file or the .seed-plan folder is missing', async () => {
+    await expect(files().deleteFile(plan())).resolves.toBeUndefined();
+    fs.rmSync(path.join(root, '.seed-plan'), { recursive: true });
+    await expect(files().deleteFile(plan())).resolves.toBeUndefined();
+  });
+
+  it('refuses a file whose folder is not named .seed-plan', async () => {
+    const other = path.join(root, 'other');
+    fs.mkdirSync(other);
+    fs.writeFileSync(path.join(other, 'account.json'), '{}');
+    await expect(files().deleteFile(path.join(other, 'account.json'))).rejects.toThrow('Refused to delete');
+    expect(fs.existsSync(path.join(other, 'account.json'))).toBe(true);
+  });
+
+  it('refuses a file that is not .json', async () => {
+    fs.writeFileSync(plan('notes.txt'), 'x');
+    await expect(files().deleteFile(plan('notes.txt'))).rejects.toThrow('Refused to delete');
+    expect(fs.existsSync(plan('notes.txt'))).toBe(true);
+  });
+
+  it('refuses a directory named like a plan file', async () => {
+    fs.mkdirSync(plan('dir.json'));
+    await expect(files().deleteFile(plan('dir.json'))).rejects.toThrow('not a regular file');
+    expect(fs.statSync(plan('dir.json')).isDirectory()).toBe(true);
+  });
+
+  it('refuses a symlink named like a plan file and leaves its target', async () => {
+    const target = path.join(root, 'keep.txt');
+    fs.writeFileSync(target, 'keep');
+    try {
+      fs.symlinkSync(target, plan('link.json'), 'file');
+    } catch (error) {
+      if (process.platform === 'win32' && (error as NodeJS.ErrnoException).code === 'EPERM') return;
+      throw error;
+    }
+    await expect(files().deleteFile(plan('link.json'))).rejects.toThrow('not a regular file');
+    expect(fs.readFileSync(target, 'utf8')).toBe('keep');
+    expect(fs.lstatSync(plan('link.json')).isSymbolicLink()).toBe(true);
+  });
+
+  it('refuses a .seed-plan folder that is a symlink out of the workspace', async () => {
+    fs.rmSync(path.join(root, '.seed-plan'), { recursive: true });
+    fs.mkdirSync(path.join(outside, 'real'));
+    fs.writeFileSync(path.join(outside, 'real', 'account.json'), '{}');
+    if (!tryLink(path.join(outside, 'real'), path.join(root, '.seed-plan'))) return;
+    await expect(files().deleteFile(plan())).rejects.toThrow('Refused to delete');
+    expect(fs.existsSync(path.join(outside, 'real', 'account.json'))).toBe(true);
+  });
+
+  it('refuses a plan-shaped path outside the workspace', async () => {
+    fs.mkdirSync(path.join(outside, '.seed-plan'));
+    const stray = path.join(outside, '.seed-plan', 'account.json');
+    fs.writeFileSync(stray, '{}');
+    await expect(files().deleteFile(stray)).rejects.toThrow('outside the workspace');
+    expect(fs.existsSync(stray)).toBe(true);
+  });
+
+  it('retries once on a transient EBUSY and then deletes', async () => {
+    fs.writeFileSync(plan(), '{}');
+    const unlink = fs.promises.unlink.bind(fs.promises);
+    const spy = jest
+      .spyOn(fs.promises, 'unlink')
+      .mockRejectedValueOnce(Object.assign(new Error('busy'), { code: 'EBUSY' }))
+      .mockImplementation(unlink);
+    try {
+      await files().deleteFile(plan());
+      expect(spy).toHaveBeenCalledTimes(2);
+      expect(fs.existsSync(plan())).toBe(false);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+});
+
+describe('core seed plan files through the real VS Code host', () => {
+  let root: string;
+  const logger = (): ILogger => {
+    const l: ILogger = {
+      debug: jest.fn(),
+      info: jest.fn(),
+      warn: jest.fn(),
+      error: jest.fn(),
+      child: () => l
+    };
+    return l;
+  };
+
+  beforeEach(() => {
+    root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'vscode-pf-plan-')));
+    (vscode.workspace as any).workspaceFolders = [{ uri: { fsPath: root } }];
+  });
+  afterEach(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  it('writes a seed plan through the real VS Code host', async () => {
+    const log = logger();
+    const files = new VSCodeProjectFiles();
+    const plan = {
+      object: 'Account',
+      orgId: '00D000000000001AAA',
+      fingerprint: 'abc',
+      records: [{ id: '001000000000001AAA', values: { Name: 'a' } }]
+    };
+
+    const ok = await writeSeedPlanFile(files, root, plan, log);
+    expect(ok).toBe(true);
+
+    expect(log.warn).not.toHaveBeenCalled();
+    expect(fs.existsSync(path.join(root, SEED_PLAN_DIR, 'account.json'))).toBe(true);
+    expect(fs.existsSync(path.join(root, SEED_PLAN_DIR, '.gitignore'))).toBe(true);
+    expect(await readSeedPlanFile(files, root, 'Account', log)).toMatchObject({
+      object: 'Account',
+      orgId: plan.orgId,
+      records: plan.records
+    });
   });
 });

@@ -17,7 +17,7 @@ describe('core writeSeedPlanFile with the real VSCodeProjectFiles', () => {
   });
   afterEach(() => fs.rmSync(root, { recursive: true, force: true }));
 
-  it('saves <root>/.seed-plan/<Object>.json and a catch-all .gitignore', async () => {
+  it('saves <root>/.seed-plan/<object>.json and a catch-all .gitignore', async () => {
     const records = [
       { id: '001000000000001AAA', values: { Name: 'A' } },
       { id: '001000000000002AAA', values: { Name: 'B' } }
@@ -25,15 +25,13 @@ describe('core writeSeedPlanFile with the real VSCodeProjectFiles', () => {
     const written = await writeSeedPlanFile(
       new VSCodeProjectFiles(logger as any),
       root,
-      '00Dxx0000000001',
-      'Car__c',
-      records,
+      { orgId: '00Dxx0000000001', object: 'Car__c', fingerprint: 'fp', records },
       logger as any
     );
 
     expect(logger.warn).not.toHaveBeenCalled();
     expect(written).toBe(true);
-    const plan = JSON.parse(fs.readFileSync(path.join(root, '.seed-plan', 'Car__c.json'), 'utf8'));
+    const plan = JSON.parse(fs.readFileSync(path.join(root, '.seed-plan', 'car__c.json'), 'utf8'));
     expect(plan.records.map((r: { id: string }) => r.id)).toEqual(['001000000000001AAA', '001000000000002AAA']);
     expect(fs.readFileSync(path.join(root, '.seed-plan', '.gitignore'), 'utf8')).toBe('*\n');
   });
