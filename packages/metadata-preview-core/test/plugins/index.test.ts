@@ -7,6 +7,7 @@ import {
   ApexClassMetadata,
   BotMetadata,
   PermissionSetMetadata,
+  ExperienceSiteMetadata,
   PreviewHomeMetadata
 } from '../../src/plugins';
 import { PreviewPlugin } from '../../src/sdk';
@@ -55,6 +56,10 @@ describe('metadata-preview-core/plugins', () => {
       expect(instance).toBeInstanceOf(PermissionSetMetadata);
     });
 
+    it('should export ExperienceSiteMetadata', () => {
+      expect(new ExperienceSiteMetadata()).toBeInstanceOf(ExperienceSiteMetadata);
+    });
+
     it('should export PreviewHomeMetadata', () => {
       expect(PreviewHomeMetadata).toBeDefined();
       const instance = new PreviewHomeMetadata();
@@ -79,8 +84,8 @@ describe('metadata-preview-core/plugins', () => {
       expect(plugins.length).toBeGreaterThan(0);
     });
 
-    it('should return exactly 8 plugins (seven file-backed + the home plugin)', () => {
-      expect(plugins).toHaveLength(8);
+    it('should return exactly 9 plugins (eight file-backed + the home plugin)', () => {
+      expect(plugins).toHaveLength(9);
     });
 
     it('should return all plugin instances', () => {
@@ -92,6 +97,7 @@ describe('metadata-preview-core/plugins', () => {
       expect(pluginIds).toContain('salesforce.apexclass');
       expect(pluginIds).toContain('salesforce.agent');
       expect(pluginIds).toContain('salesforce.permissionset');
+      expect(pluginIds).toContain('salesforce.experiencesite');
       expect(pluginIds).toContain('salesforce.home');
     });
 
@@ -232,6 +238,7 @@ describe('metadata-preview-core/plugins', () => {
         'salesforce.apexclass': ['**/*.cls'],
         'salesforce.agent': ['**/*.bot-meta.xml'],
         'salesforce.permissionset': ['**/*.permissionset-meta.xml'],
+        'salesforce.experiencesite': ['**/*.site-meta.xml', '**/*.network-meta.xml'],
         // The home plugin declares no file patterns by design.
         'salesforce.home': []
       };

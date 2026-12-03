@@ -1,0 +1,108 @@
+import { ExperienceSiteMetadata } from '../../src/plugins/experienceSite';
+import { PluginOrgContext } from '../../src/sdk';
+import { createStubLogger } from '../helpers/loggerTestUtils';
+
+describe('ExperienceSiteMetadata', () => {
+  let plugin: ExperienceSiteMetadata;
+  let orgUtils: PluginOrgContext;
+
+  beforeEach(() => {
+    plugin = new ExperienceSiteMetadata();
+    orgUtils = { querySingleRecord: jest.fn(), logger: createStubLogger() };
+  });
+
+  it('has correct metadata', () => {
+    expect(plugin.metadata).toEqual({
+      id: 'salesforce.experiencesite',
+      name: 'Experience Site',
+      version: '1.0.0',
+      description: 'Preview Experience Cloud sites at their live site URL',
+      author: 'Salesforce',
+      filePatterns: ['**/*.site-meta.xml', '**/*.network-meta.xml'],
+      assignPermsets: false
+    });
+  });
+
+  it('resolves SecureUrl for a site file by DeveloperName', async () => {
+    orgUtils.querySingleRecord = jest
+      .fn()
+      .mockResolvedValueOnce({ Id: '0DM000000000001AAA' })
+      .mockResolvedValueOnce({ SecureUrl: 'https://x.my.site.com/reactexternalappvforcesite' });
+
+    const url = await plugin.getMetadataUIURL(orgUtils, '/p/sites/reactexternalapp.site-meta.xml');
+
+    expect(url).toBe('https://x.my.site.com/reactexternalappvforcesite');
+    expect(orgUtils.querySingleRecord).toHaveBeenNthCalledWith(
+      1,
+      "SELECT Id FROM Site WHERE Name = 'reactexternalapp'",
+      {
+        tooling: false
+      }
+    );
+    expect(orgUtils.querySingleRecord).toHaveBeenNthCalledWith(
+      2,
+      "SELECT SecureUrl, Url FROM SiteDetail WHERE DurableId = '0DM000000000001AAA'",
+      { tooling: false }
+    );
+  });
+
+  it('falls back to Url when SecureUrl is empty', async () => {
+    orgUtils.querySingleRecord = jest
+      .fn()
+      .mockResolvedValueOnce({ Id: '0DM1' })
+      .mockResolvedValueOnce({ SecureUrl: '', Url: 'http://x.force.com/s' });
+    await expect(plugin.getMetadataUIURL(orgUtils, '/p/sites/a.site-meta.xml')).resolves.toBe('http://x.force.com/s');
+  });
+
+  it('uses the <site> element of a network file when readable', async () => {
+    orgUtils.querySingleRecord = jest
+      .fn()
+      .mockResolvedValueOnce({ Id: '0DM1' })
+      .mockResolvedValueOnce({ SecureUrl: 'https://s' });
+    const readFile = jest.fn().mockResolvedValue('<Network><site>realsite</site></Network>');
+
+    await plugin.getMetadataUIURL(orgUtils, '/p/networks/Other.network-meta.xml', { readFile });
+
+    expect(orgUtils.querySingleRecord).toHaveBeenNthCalledWith(1, "SELECT Id FROM Site WHERE Name = 'realsite'", {
+      tooling: false
+    });
+  });
+
+  it('falls back to the network file name when readFile fails or is absent', async () => {
+    orgUtils.querySingleRecord = jest.fn().mockResolvedValue({ Id: '0DM1', SecureUrl: 'https://s' });
+    await plugin.getMetadataUIURL(orgUtils, '/p/networks/reactexternalapp.network-meta.xml', {
+      readFile: jest.fn().mockRejectedValue(new Error('nope'))
+    });
+    expect(orgUtils.querySingleRecord).toHaveBeenNthCalledWith(
+      1,
+      "SELECT Id FROM Site WHERE Name = 'reactexternalapp'",
+      {
+        tooling: false
+      }
+    );
+    await plugin.getMetadataUIURL(orgUtils, '/p/networks/reactexternalapp.network-meta.xml');
+  });
+
+  it('escapes the site name in SOQL', async () => {
+    orgUtils.querySingleRecord = jest.fn().mockResolvedValue(undefined);
+    await expect(plugin.getMetadataUIURL(orgUtils, "/p/sites/a'b.site-meta.xml")).rejects.toThrow('not found');
+    expect((orgUtils.querySingleRecord as jest.Mock).mock.calls[0][0]).toBe("SELECT Id FROM Site WHERE Name = 'a\\'b'");
+  });
+
+  it('throws when the site is not in the org', async () => {
+    orgUtils.querySingleRecord = jest.fn().mockResolvedValue(undefined);
+    await expect(plugin.getMetadataUIURL(orgUtils, '/p/sites/a.site-meta.xml')).rejects.toThrow(
+      "Site 'a' not found in org"
+    );
+  });
+
+  it('throws when the site has no URL', async () => {
+    orgUtils.querySingleRecord = jest.fn().mockResolvedValueOnce({ Id: '0DM1' }).mockResolvedValueOnce(undefined);
+    await expect(plugin.getMetadataUIURL(orgUtils, '/p/sites/a.site-meta.xml')).rejects.toThrow('no resolvable URL');
+  });
+
+  it('propagates real query failures', async () => {
+    orgUtils.querySingleRecord = jest.fn().mockRejectedValue(new Error('INVALID_SESSION'));
+    await expect(plugin.getMetadataUIURL(orgUtils, '/p/sites/a.site-meta.xml')).rejects.toThrow('INVALID_SESSION');
+  });
+});
