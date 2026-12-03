@@ -68,19 +68,59 @@ describe('ExperienceSiteMetadata', () => {
     });
   });
 
-  it('falls back to the network file name when readFile fails or is absent', async () => {
-    orgUtils.querySingleRecord = jest.fn().mockResolvedValue({ Id: '0DM1', SecureUrl: 'https://s' });
-    await plugin.getMetadataUIURL(orgUtils, '/p/networks/reactexternalapp.network-meta.xml', {
-      readFile: jest.fn().mockRejectedValue(new Error('nope'))
+  describe('network file name fallback', () => {
+    const SITE_Q = (n: string) => `SELECT Id FROM Site WHERE Name = '${n}'`;
+    const NET = '/p/networks/reactexternalapp.network-meta.xml';
+
+    beforeEach(() => {
+      orgUtils.querySingleRecord = jest.fn().mockResolvedValue({ Id: '0DM1', SecureUrl: 'https://s' });
     });
-    expect(orgUtils.querySingleRecord).toHaveBeenNthCalledWith(
-      1,
-      "SELECT Id FROM Site WHERE Name = 'reactexternalapp'",
-      {
-        tooling: false
-      }
-    );
-    await plugin.getMetadataUIURL(orgUtils, '/p/networks/reactexternalapp.network-meta.xml');
+
+    it('uses the file name when readFile rejects', async () => {
+      await plugin.getMetadataUIURL(orgUtils, NET, { readFile: jest.fn().mockRejectedValue(new Error('nope')) });
+      expect(orgUtils.querySingleRecord).toHaveBeenNthCalledWith(1, SITE_Q('reactexternalapp'), { tooling: false });
+    });
+
+    it('uses the file name when the host provides no readFile', async () => {
+      await plugin.getMetadataUIURL(orgUtils, NET);
+      expect(orgUtils.querySingleRecord).toHaveBeenNthCalledWith(1, SITE_Q('reactexternalapp'), { tooling: false });
+    });
+
+    it('uses the file name when readFile succeeds but has no <site> match', async () => {
+      await plugin.getMetadataUIURL(orgUtils, NET, {
+        readFile: jest.fn().mockResolvedValue('<Network><status>Live</status></Network>')
+      });
+      expect(orgUtils.querySingleRecord).toHaveBeenNthCalledWith(1, SITE_Q('reactexternalapp'), { tooling: false });
+    });
+
+    it('uses the file name when <site> is empty', async () => {
+      await plugin.getMetadataUIURL(orgUtils, NET, {
+        readFile: jest.fn().mockResolvedValue('<Network><site>  </site></Network>')
+      });
+      expect(orgUtils.querySingleRecord).toHaveBeenNthCalledWith(1, SITE_Q('reactexternalapp'), { tooling: false });
+    });
+
+    it('mentions the derived name in the not-found error', async () => {
+      orgUtils.querySingleRecord = jest.fn().mockResolvedValue(undefined);
+      await expect(plugin.getMetadataUIURL(orgUtils, NET)).rejects.toThrow(
+        /Site 'reactexternalapp' not found in org \(name was derived from the network file name/
+      );
+    });
+
+    it('does not mention derivation for a site file', async () => {
+      orgUtils.querySingleRecord = jest.fn().mockResolvedValue(undefined);
+      await expect(plugin.getMetadataUIURL(orgUtils, '/p/sites/a.site-meta.xml')).rejects.toThrow(
+        /^Site 'a' not found in org$/
+      );
+    });
+  });
+
+  it('resolves a Url-only record (no SecureUrl field)', async () => {
+    orgUtils.querySingleRecord = jest
+      .fn()
+      .mockResolvedValueOnce({ Id: '0DM1' })
+      .mockResolvedValueOnce({ Url: 'http://x.force.com/s' });
+    await expect(plugin.getMetadataUIURL(orgUtils, '/p/sites/a.site-meta.xml')).resolves.toBe('http://x.force.com/s');
   });
 
   it('escapes the site name in SOQL', async () => {

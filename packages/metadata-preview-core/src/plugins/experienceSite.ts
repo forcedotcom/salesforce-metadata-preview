@@ -37,11 +37,11 @@ export class ExperienceSiteMetadata implements PreviewPlugin {
     filePath: string,
     projectFiles?: PluginProjectFiles
   ): Promise<string> {
-    const siteName = await this.resolveSiteDeveloperName(orgContext, filePath, projectFiles);
-    if (!siteName) {
-      orgContext.logger.error('Failed to extract site name from file path', { filePath });
-      throw new Error('Unable to determine site name from file path');
-    }
+    const { name: siteName, derivedFromNetworkFileName } = await this.resolveSiteDeveloperName(
+      orgContext,
+      filePath,
+      projectFiles
+    );
 
     // Correlate on the site DeveloperName (the stable key the template ships),
     // NOT `urlPathPrefix`: templates can carry conflicting prefixes and the org
@@ -52,7 +52,14 @@ export class ExperienceSiteMetadata implements PreviewPlugin {
     );
     if (!site?.Id) {
       orgContext.logger.error('Site not found in org', { siteName });
-      throw new Error(`Site '${siteName}' not found in org`);
+      // A network file name is only a best guess for the site DeveloperName
+      // (network names can be label-like or URL-encoded and differ from the site).
+      throw new Error(
+        `Site '${siteName}' not found in org` +
+          (derivedFromNetworkFileName
+            ? ` (name was derived from the network file name; the network's <site> element could not be read)`
+            : '')
+      );
     }
 
     const detail = await orgContext.querySingleRecord<SiteDetailRecord>(
@@ -79,13 +86,17 @@ export class ExperienceSiteMetadata implements PreviewPlugin {
     orgContext: PluginOrgContext,
     filePath: string,
     projectFiles?: PluginProjectFiles
-  ): Promise<string> {
-    if (filePath.endsWith(NETWORK_SUFFIX) && projectFiles?.readFile) {
+  ): Promise<{ name: string; derivedFromNetworkFileName: boolean }> {
+    const isNetwork = filePath.endsWith(NETWORK_SUFFIX);
+    if (isNetwork && projectFiles?.readFile) {
       try {
         const xml = await projectFiles.readFile(filePath);
+        // Known limits: a plain regex, so it would also match inside an XML
+        // comment and does not decode entities (e.g. `&amp;`). Fine for standard
+        // template output; a miss falls through to the file-name guess below.
         const match = /<site>([^<]+)<\/site>/.exec(xml);
         if (match?.[1]?.trim()) {
-          return match[1].trim();
+          return { name: match[1].trim(), derivedFromNetworkFileName: false };
         }
       } catch (err) {
         orgContext.logger.warn('Could not read network-meta.xml — using file name as site name', {
@@ -94,6 +105,9 @@ export class ExperienceSiteMetadata implements PreviewPlugin {
         });
       }
     }
-    return path.basename(filePath, filePath.endsWith(NETWORK_SUFFIX) ? NETWORK_SUFFIX : SITE_SUFFIX);
+    return {
+      name: path.basename(filePath, isNetwork ? NETWORK_SUFFIX : SITE_SUFFIX),
+      derivedFromNetworkFileName: isNetwork
+    };
   }
 }
