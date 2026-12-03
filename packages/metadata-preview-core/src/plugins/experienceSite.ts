@@ -15,7 +15,6 @@ interface SiteRecord extends SObjectRecord {
 
 interface SiteDetailRecord extends SObjectRecord {
   SecureUrl?: string;
-  Url?: string;
 }
 
 const SITE_SUFFIX = '.site-meta.xml';
@@ -63,10 +62,10 @@ export class ExperienceSiteMetadata implements PreviewPlugin {
     }
 
     const detail = await orgContext.querySingleRecord<SiteDetailRecord>(
-      `SELECT SecureUrl, Url FROM SiteDetail WHERE DurableId = '${escapeSoql(site.Id)}'`,
+      `SELECT SecureUrl FROM SiteDetail WHERE DurableId = '${escapeSoql(site.Id)}'`,
       { tooling: false }
     );
-    const siteUrl = detail?.SecureUrl || detail?.Url;
+    const siteUrl = detail?.SecureUrl;
     if (!siteUrl) {
       orgContext.logger.error('Site has no resolvable URL', { siteName });
       throw new Error(`Site '${siteName}' has no resolvable URL in org`);

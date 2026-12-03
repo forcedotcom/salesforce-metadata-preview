@@ -41,17 +41,9 @@ describe('ExperienceSiteMetadata', () => {
     );
     expect(orgUtils.querySingleRecord).toHaveBeenNthCalledWith(
       2,
-      "SELECT SecureUrl, Url FROM SiteDetail WHERE DurableId = '0DM000000000001AAA'",
+      "SELECT SecureUrl FROM SiteDetail WHERE DurableId = '0DM000000000001AAA'",
       { tooling: false }
     );
-  });
-
-  it('falls back to Url when SecureUrl is empty', async () => {
-    orgUtils.querySingleRecord = jest
-      .fn()
-      .mockResolvedValueOnce({ Id: '0DM1' })
-      .mockResolvedValueOnce({ SecureUrl: '', Url: 'http://x.force.com/s' });
-    await expect(plugin.getMetadataUIURL(orgUtils, '/p/sites/a.site-meta.xml')).resolves.toBe('http://x.force.com/s');
   });
 
   it('uses the <site> element of a network file when readable', async () => {
@@ -113,14 +105,6 @@ describe('ExperienceSiteMetadata', () => {
         /^Site 'a' not found in org$/
       );
     });
-  });
-
-  it('resolves a Url-only record (no SecureUrl field)', async () => {
-    orgUtils.querySingleRecord = jest
-      .fn()
-      .mockResolvedValueOnce({ Id: '0DM1' })
-      .mockResolvedValueOnce({ Url: 'http://x.force.com/s' });
-    await expect(plugin.getMetadataUIURL(orgUtils, '/p/sites/a.site-meta.xml')).resolves.toBe('http://x.force.com/s');
   });
 
   it('escapes the site name in SOQL', async () => {
