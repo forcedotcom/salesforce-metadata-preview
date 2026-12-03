@@ -1,3 +1,4 @@
+import * as path from 'path';
 import { ExperienceSiteMetadata } from '../../src/plugins/experienceSite';
 import { PluginOrgContext } from '../../src/sdk';
 import { createStubLogger } from '../helpers/loggerTestUtils';
@@ -121,7 +122,8 @@ describe('ExperienceSiteMetadata', () => {
 
       const url = await plugin.getMetadataUIURL(orgUtils, '/p/sites/reactexternalapp.site-meta.xml', { readFile });
 
-      expect(readFile).toHaveBeenCalledWith('/p/networks/reactexternalapp.network-meta.xml');
+      // The plugin builds the sibling path with path.resolve, which is platform-specific (drive letter + backslashes on Windows).
+      expect(readFile).toHaveBeenCalledWith(path.resolve('/p', 'networks', 'reactexternalapp.network-meta.xml'));
       expect(url).toBe('https://x.site.com/reactexternalapp');
       expect(orgUtils.querySingleRecord).toHaveBeenNthCalledWith(1, SITE_Q('reactexternalapp1'), { tooling: false });
     });
