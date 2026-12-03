@@ -1,6 +1,7 @@
 import { SourceComponent } from '@salesforce/source-deploy-retrieve';
 import { XMLParser, XMLValidator } from 'fast-xml-parser';
 import { ILogger } from '../../../../sdk/logger';
+import { scrubSecrets } from '../../../utils/utils';
 
 /** Sink for what an extractor finds. */
 export interface Use {
@@ -115,7 +116,7 @@ export function parseXmlText(xml: string, label: string, logger?: ILogger): XmlN
     }
     return Object.values(parser.parse(xml) as Record<string, XmlNode>)[0];
   } catch (error) {
-    logger?.warn(`Skipping unparseable XML ${label}: ${(error as Error).message}`);
+    logger?.warn(`Skipping unparseable XML ${label}: ${scrubSecrets((error as Error).message)}`);
     return undefined;
   }
 }
@@ -316,7 +317,9 @@ function xmlExtractor(spec: XmlSpec): Extractor {
     const onRefError = (error: unknown): void => {
       if (warned) return;
       warned = true;
-      logger?.warn(`Skipping a bad reference in ${component.xml ?? fullName} for seed usage: ${String(error)}`);
+      logger?.warn(
+        `Skipping a bad reference in ${component.xml ?? fullName} for seed usage: ${scrubSecrets(String(error))}`
+      );
     };
     const primary = spec.object?.(ctx);
     if (primary) metadata.object(primary);

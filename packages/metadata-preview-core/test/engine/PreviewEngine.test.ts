@@ -1092,6 +1092,30 @@ describe('PreviewEngine', () => {
       expect(result).toEqual({ status: 'ok' });
     });
 
+    it('forwards seedData to the seed step like preview() does; absent means no step config', async () => {
+      const plugin = { metadata: { id: 'p', assignPermsets: true }, getMetadataUIURL: jest.fn() } as any;
+      MockedPluginManager.prototype.findPluginForFile = jest.fn().mockReturnValue(plugin);
+      const setupSpy = jest
+        .fn()
+        .mockResolvedValue({ ok: true, handle: { connection: {} as Connection, record: RECORD } });
+      MockedOrchestrator.prototype.setupPreviewOrg = setupSpy;
+      const engine = new PreviewEngine({
+        storage: createStorage(),
+        projectFiles: createProjectFiles(),
+        getSourceConnection: async () => ({}) as Connection,
+        ui: createUI()
+      });
+
+      await engine.deploy({ filePath: '/foo.cls', seedData: { enabled: false } });
+      expect(setupSpy).toHaveBeenLastCalledWith(true, { seedData: { enabled: false } });
+
+      await engine.deploy({ filePath: '/foo.cls', seedData: { enabled: true, maxObjects: 7, timeout: 1 } as any });
+      expect(setupSpy).toHaveBeenLastCalledWith(true, { seedData: { enabled: true, maxObjects: 7 } });
+
+      await engine.deploy({ filePath: '/foo.cls' });
+      expect(setupSpy).toHaveBeenLastCalledWith(true);
+    });
+
     it('threads a deploy failure component summary through as detail', async () => {
       const plugin = { metadata: { id: 'p', assignPermsets: false }, getMetadataUIURL: jest.fn() } as any;
       MockedPluginManager.prototype.findPluginForFile = jest.fn().mockReturnValue(plugin);

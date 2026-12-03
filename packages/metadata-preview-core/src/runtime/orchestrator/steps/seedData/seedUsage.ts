@@ -1,6 +1,7 @@
 import { ComponentSet, SourceComponent, VirtualTreeContainer } from '@salesforce/source-deploy-retrieve';
 import { ILogger } from '../../../../sdk/logger';
 import { IProjectFiles } from '../../../../sdk/projectFiles';
+import { scrubSecrets } from '../../../utils/utils';
 import { isApiName } from './seedNames';
 import { EXTRACTORS, Need, ReadText, Use, XmlNode } from './seedUsageExtractors';
 
@@ -128,6 +129,8 @@ export interface ProjectUsage {
    * and when describe fails the writes fail too.
    */
   objectUseCounts: ReadonlyMap<string, number>;
+  /** True when the scan stopped early on its time budget or a file/component cap, so the result may be partial. */
+  truncated: boolean;
 }
 
 /** How the seeder treats an sObject API name. */
@@ -375,7 +378,7 @@ export function resolveDir(dir: string, files: string[], logger?: ILogger, known
     }
   }
   if (children.size === 0) {
-    logger?.warn(`Skipping ${dir} for seed usage: could not resolve its source (${String(error)})`);
+    logger?.warn(`Skipping ${dir} for seed usage: could not resolve its source (${scrubSecrets(String(error))})`);
     return [];
   }
   const found = [...children].flatMap(([child, group]) => resolveDir(child, group, logger));
@@ -383,7 +386,7 @@ export function resolveDir(dir: string, files: string[], logger?: ILogger, known
     try {
       found.push(...fromTree(direct, direct));
     } catch (e) {
-      logger?.warn(`Skipping ${direct.length} file(s) directly in ${dir} for seed usage: ${String(e)}`);
+      logger?.warn(`Skipping ${direct.length} file(s) directly in ${dir} for seed usage: ${scrubSecrets(String(e))}`);
     }
   }
   return found;
@@ -415,7 +418,7 @@ function enumerate(
   try {
     return fromTree(withFiles, files);
   } catch (error) {
-    logger?.debug(`Source resolution failed (${String(error)}); retrying per source root and directory`);
+    logger?.debug(`Source resolution failed (${scrubSecrets(String(error))}); retrying per source root and directory`);
     return withFiles.flatMap(root =>
       resolveDir(
         root,
@@ -435,7 +438,8 @@ const emptyUsage = (): ProjectUsage => ({
   standardObjects: [],
   definedObjects: [],
   fieldsInUse: new Map(),
-  objectUseCounts: new Map()
+  objectUseCounts: new Map(),
+  truncated: false
 });
 
 /**
@@ -465,8 +469,11 @@ export async function scanProjectUsage(
   logger?: ILogger,
   signal?: AbortSignal
 ): Promise<ProjectUsage> {
-  const deadline = Date.now() + SCAN_TIME_BUDGET_MS;
+  // The time budget starts after file enumeration (listFiles and the SDR scan), so a slow host listing
+  // cannot eat into the reading budget and make the result vary from run to run.
+  let deadline = Infinity;
   let timedOut = false;
+  let capped = false;
   const overBudget = (): boolean => (timedOut ||= Date.now() > deadline);
   const names = new Set<string>();
   const defined = new Set<string>();
@@ -513,7 +520,7 @@ export async function scanProjectUsage(
       // One past the cap, so a tree that exceeds it is still detected (and warned about) below.
       files = await projectFiles.listFiles(fsPaths, MAX_SCAN_FILES + 1);
     } catch (error) {
-      logger?.warn(`Could not list project files; skipping seed usage: ${String(error)}`);
+      logger?.warn(`Could not list project files; skipping seed usage: ${scrubSecrets(String(error))}`);
       return emptyUsage();
     }
     if (signal?.aborted) return emptyUsage();
@@ -522,9 +529,11 @@ export async function scanProjectUsage(
         `Project has more than ${MAX_SCAN_FILES} files; scanning only ${MAX_SCAN_FILES} for seed usage (object folders first, then by path)`
       );
       // Objects and their fields matter most, so they go first; the rest is cut in path order.
+      capped = true;
+      // Sorted on the `/` form so the order (and so the cut) is the same on every OS.
       files = files
-        .map(f => ({ f, rank: isObjectFile(f) ? 0 : 1 }))
-        .sort((a, b) => a.rank - b.rank || (a.f < b.f ? -1 : a.f > b.f ? 1 : 0))
+        .map(f => ({ f, s: slashed(f), rank: isObjectFile(f) ? 0 : 1 }))
+        .sort((a, b) => a.rank - b.rank || (a.s < b.s ? -1 : a.s > b.s ? 1 : 0))
         .slice(0, MAX_SCAN_FILES)
         .map(x => x.f);
     }
@@ -534,10 +543,12 @@ export async function scanProjectUsage(
         `Project has ${components.length} components; scanning only the first ${MAX_SCAN_FILES} for seed usage`
       );
       components = components.slice(0, MAX_SCAN_FILES);
+      capped = true;
     }
   } catch (error) {
-    logger?.warn(`Could not scan project source for seed usage: ${String(error)}`);
+    logger?.warn(`Could not scan project source for seed usage: ${scrubSecrets(String(error))}`);
   }
+  deadline = Date.now() + SCAN_TIME_BUDGET_MS;
 
   // Which paths more than one component needs: only those stay cached (a CustomObject file shared with its fields).
   const wanted = components.map(c => {
@@ -644,6 +655,7 @@ export async function scanProjectUsage(
     standardObjects: sorted.filter(n => seedObjectKind(n) === 'standard'),
     definedObjects: sorted.filter(n => defined.has(n)),
     fieldsInUse: fields,
-    objectUseCounts: useCounts
+    objectUseCounts: useCounts,
+    truncated: timedOut || capped
   };
 }

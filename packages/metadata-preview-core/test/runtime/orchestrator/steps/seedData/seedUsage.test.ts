@@ -570,6 +570,7 @@ describe('scanProjectUsage loading', () => {
     expect(usage.customObjects).toEqual(['car__c']);
     // Cut: sorted after 'junk', beyond the cap.
     expect(usage.standardObjects).not.toContain('lead');
+    expect(usage.truncated).toBe(true);
   });
 
   it('ranks only object, field and .object files first: a nested .../objects/foo/b.cls is cut', async () => {
@@ -1060,6 +1061,21 @@ describe('scanProjectUsage memory, abort and caps', () => {
         expect(usage.customObjects.length).toBeLessThan(300);
         expect(log.warn).toHaveBeenCalledTimes(1);
         expect(log.warn).toHaveBeenCalledWith(expect.stringMatching(/time budget.*of 300/));
+        expect(usage.truncated).toBe(true);
+      });
+
+      it('starts the budget after file listing: a slow listing does not cut the scan', async () => {
+        writeClasses(20);
+        const base = createNodeProjectFiles();
+        const listFiles = async (roots: string[], limit?: number): Promise<string[]> => {
+          now += 10 * SCAN_TIME_BUDGET_MS;
+          return base.listFiles!(roots, limit);
+        };
+        const log = fakeLogger();
+        const usage = await scanProjectUsage([join(root, 'force-app')], createNodeProjectFiles({ listFiles }), log);
+        expect(usage.customObjects).toHaveLength(20);
+        expect(usage.truncated).toBe(false);
+        expect(log.warn).not.toHaveBeenCalled();
       });
 
       it('scans everything and does not warn when under budget', async () => {
@@ -1067,6 +1083,7 @@ describe('scanProjectUsage memory, abort and caps', () => {
         const log = fakeLogger();
         const usage = await scanProjectUsage([join(root, 'force-app')], createNodeProjectFiles(), log);
         expect(usage.customObjects).toHaveLength(20);
+        expect(usage.truncated).toBe(false);
         expect(log.warn).not.toHaveBeenCalled();
       });
     });

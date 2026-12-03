@@ -3,7 +3,7 @@ import { ILogger } from '../../../../sdk/logger';
 import { decodeBase64 } from './decodeBase64';
 import { DEFAULT_MAX_OBJECTS, SeedField, SeedFieldKind, SeedObject, SeedReference } from './seedTypes';
 import { ProjectUsage, seedObjectKind } from './seedUsage';
-import { messageOf } from '../../../utils/utils';
+import { messageOf, scrubSecrets } from '../../../utils/utils';
 
 /** The slice of a describe field result the seeder reads. */
 export interface DescribeFieldLike {
@@ -383,7 +383,7 @@ export async function buildSeedObjects(
         if (result.status === 'rejected') {
           // No local fallback schema: seeding runs after a successful deploy, so describe is the source of
           // truth, and a describe failure means the writes would fail too.
-          logger.warn(`Skipping ${name}: describe failed: ${messageOf(result.reason)}`);
+          logger.warn(`Skipping ${name}: describe failed: ${scrubSecrets(messageOf(result.reason))}`);
           return;
         }
         if (!result.value.createable) {
