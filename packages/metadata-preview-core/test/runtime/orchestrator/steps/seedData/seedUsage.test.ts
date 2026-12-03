@@ -602,6 +602,35 @@ describe('scanProjectUsage loading', () => {
     expect(usage.standardObjects).not.toContain('contact');
   });
 
+  it.each([['/'], ['\\']])('over the cap, cuts the same file whichever separator the host uses (%s)', async sep => {
+    const p = (...parts: string[]): string => parts.join(sep);
+    // '/' sorts before '0' but '\\' sorts after it, so a raw-string sort would cut a different file for backslashes.
+    // On the slashed form, `force-app/dir/x.txt` < `force-app/dir0y.txt`, so dir0y is the one cut.
+    const junk = Array.from({ length: MAX_SCAN_FILES - 1 }, (_, i) =>
+      p('force-app', 'aaa', `f${String(i).padStart(6, '0')}.txt`)
+    );
+    const kept = p('force-app', 'dir', 'x.txt');
+    const cut = p('force-app', 'dir0y.txt');
+    const listed = [cut, ...junk, kept];
+    expect(listed.length).toBe(MAX_SCAN_FILES + 1);
+    // isPathInside says no to every file, so each file that survives the cap is seen exactly once and nothing is scanned.
+    const seen = new Set<string>();
+    await scanProjectUsage(
+      ['force-app'],
+      createNodeProjectFiles({
+        listFiles: async () => listed,
+        isPathInside: (_root, file) => {
+          seen.add(file);
+          return false;
+        }
+      }),
+      logger()
+    );
+    expect(seen.size).toBe(MAX_SCAN_FILES);
+    expect(seen.has(kept)).toBe(true);
+    expect(seen.has(cut)).toBe(false);
+  });
+
   it('still picks up Workflow field refs on the listFiles path (virtual tree reads empty contents)', async () => {
     write(
       'force-app/workflows/Lead.workflow-meta.xml',
