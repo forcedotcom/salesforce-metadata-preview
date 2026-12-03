@@ -785,6 +785,23 @@ describe('VSCodeProjectFiles', () => {
       expect(result.sort()).toEqual([path.join(root, 'a.cls'), path.join(root, 'sub', 'b.xml')].sort());
     });
 
+    it.each(['.sfdx', '.sf', 'staticresources'])('skips a %s directory at any depth', async name => {
+      tree({
+        [root]: [F('a.cls'), D(name), D('sub')],
+        [path.join(root, name)]: [F('x.json')],
+        [path.join(root, 'sub')]: [F('b.xml'), D(name)],
+        [path.join(root, 'sub', name)]: [F('y.json')]
+      });
+      const result = await new VSCodeProjectFiles().listFiles([root]);
+      expect(result.sort()).toEqual([path.join(root, 'a.cls'), path.join(root, 'sub', 'b.xml')].sort());
+    });
+
+    it('skips *.min.js files but lists other .js files', async () => {
+      tree({ [root]: [F('app.min.js'), F('app.js'), F('app.min.js.map')] });
+      const result = await new VSCodeProjectFiles().listFiles([root]);
+      expect(result.sort()).toEqual([path.join(root, 'app.js'), path.join(root, 'app.min.js.map')].sort());
+    });
+
     it('does not follow a symlink whose real path escapes the workspace', async () => {
       const evil = path.join(root, 'evil');
       tree({ [root]: [F('a.cls'), L('evil')], [evil]: [F('secret')] }, { [evil]: path.resolve('/etc') });
@@ -879,6 +896,25 @@ describe('VSCodeProjectFiles', () => {
       ]);
       const all = await new VSCodeProjectFiles().listFiles([root]);
       expect(all).toHaveLength(6);
+    });
+
+    it('lists a non-object file inside an objects folder after the other directories, like the seed scan ranks it', async () => {
+      const objects = path.join(root, 'objects');
+      tree({
+        [root]: [D('classes'), D('objects')],
+        [path.join(root, 'classes')]: [F('A.cls')],
+        [objects]: [D('Account__c')],
+        [path.join(objects, 'Account__c')]: [F('Account__c.object-meta.xml'), F('Helper.cls')]
+      });
+      const metaFile = path.join(objects, 'Account__c', 'Account__c.object-meta.xml');
+      const capped = await new VSCodeProjectFiles().listFiles([root], 2);
+      expect(capped).toEqual([metaFile, path.join(root, 'classes', 'A.cls')]);
+      const all = await new VSCodeProjectFiles().listFiles([root]);
+      expect(all).toEqual([
+        metaFile,
+        path.join(root, 'classes', 'A.cls'),
+        path.join(objects, 'Account__c', 'Helper.cls')
+      ]);
     });
 
     it('does not read a symlinked directory whose real path was already visited', async () => {
@@ -1122,7 +1158,7 @@ describe('VSCodeProjectFiles', () => {
       expect(l.warn).toHaveBeenCalledWith(expect.stringContaining('before-rename'));
     });
 
-    it.each(['EPERM', 'EBUSY', 'EACCES'])('retries rename once after %s then succeeds', async code => {
+    it.each(['EPERM', 'EBUSY', 'EACCES'])('retries rename after %s then succeeds', async code => {
       (fs.promises.rename as jest.Mock)
         .mockRejectedValueOnce(Object.assign(new Error(code), { code }))
         .mockResolvedValueOnce(undefined);
@@ -1133,12 +1169,27 @@ describe('VSCodeProjectFiles', () => {
       expect(l.warn).toHaveBeenCalledWith(expect.stringContaining(code));
     });
 
-    it.each(['EPERM', 'EBUSY', 'EACCES'])('surfaces a second %s failure and cleans up', async code => {
-      (fs.promises.rename as jest.Mock).mockRejectedValue(Object.assign(new Error(code), { code }));
-      await expect(make().files.writeFile(target, 'x')).rejects.toThrow(code);
-      expect(fs.promises.rename).toHaveBeenCalledTimes(2);
-      expect(fs.promises.rm).toHaveBeenCalled();
+    it('keeps retrying with a growing wait while the file stays locked, then succeeds', async () => {
+      const locked = Object.assign(new Error('EBUSY'), { code: 'EBUSY' });
+      (fs.promises.rename as jest.Mock)
+        .mockRejectedValueOnce(locked)
+        .mockRejectedValueOnce(locked)
+        .mockRejectedValueOnce(locked)
+        .mockResolvedValueOnce(undefined);
+      await make().files.writeFile(target, 'x');
+      expect(fs.promises.rename).toHaveBeenCalledTimes(4);
+      expect((sleep as jest.Mock).mock.calls.map(c => c[0])).toEqual([50, 100, 200]);
     });
+
+    it.each(['EPERM', 'EBUSY', 'EACCES'])(
+      'surfaces a %s failure that outlasts every retry and cleans up',
+      async code => {
+        (fs.promises.rename as jest.Mock).mockRejectedValue(Object.assign(new Error(code), { code }));
+        await expect(make().files.writeFile(target, 'x')).rejects.toThrow(code);
+        expect(fs.promises.rename).toHaveBeenCalledTimes(5);
+        expect(fs.promises.rm).toHaveBeenCalled();
+      }
+    );
 
     it('does not retry other rename errors', async () => {
       (fs.promises.rename as jest.Mock).mockRejectedValue(Object.assign(new Error('ENOSPC'), { code: 'ENOSPC' }));
@@ -1290,6 +1341,10 @@ describe('VSCodeProjectFiles', () => {
       (fs.promises.lstat as jest.Mock).mockRejectedValueOnce(Object.assign(new Error('x'), { code: 'EACCES' }));
       await expect(new VSCodeProjectFiles().statPath('/x')).rejects.toThrow('x');
     });
+  });
+
+  it('tells the SDK the seed plan folder name through seedPlanDir', () => {
+    expect(new VSCodeProjectFiles().seedPlanDir).toBe('.seed-plan');
   });
 
   describe('getProjectRoot', () => {

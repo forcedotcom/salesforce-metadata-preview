@@ -5,7 +5,9 @@ import {
   SEED_PLAN_TAG,
   SeedPlanInput,
   isValidObjectApiName,
+  MAX_STORED_RECORDS,
   readSeedPlanFile,
+  removeStaleSeedPlans,
   writeSeedPlanFile as writePlan
 } from '../../../../../src/runtime/orchestrator/steps/seedData/seedPlanWriter';
 import { IProjectFiles } from '../../../../../src/sdk/projectFiles';
@@ -47,12 +49,42 @@ describe('writeSeedPlanFile', () => {
     fs.rmSync(outside, { recursive: true, force: true });
   });
 
-  it('skips (no write) when the host lacks statPath or realPath', async () => {
-    for (const missing of ['statPath', 'realPath'] as const) {
+  it('skips (no write) when the host lacks statPath, realPath or isPathInside', async () => {
+    for (const missing of ['statPath', 'realPath', 'isPathInside'] as const) {
       const pf = createNodeProjectFiles({ [missing]: undefined });
       expect(await writeSeedPlanFile(pf, root, '00Dxx', 'Account', records, logger)).toBe(false);
     }
     expect(fs.existsSync(path.join(root, '.seed-plan'))).toBe(false);
+  });
+
+  it('calls host methods with the host as receiver (a class host uses `this`)', async () => {
+    const node = createNodeProjectFiles();
+    const host: IProjectFiles = {
+      seedPlanDir: node.seedPlanDir,
+      async statPath(p) {
+        if (this !== host) throw new TypeError('statPath called detached');
+        return node.statPath!(p);
+      },
+      async realPath(p) {
+        if (this !== host) throw new TypeError('realPath called detached');
+        return node.realPath!(p);
+      },
+      async readFile(p) {
+        if (this !== host) throw new TypeError('readFile called detached');
+        return node.readFile!(p);
+      },
+      async writeFile(p, c, o) {
+        if (this !== host) throw new TypeError('writeFile called detached');
+        return node.writeFile!(p, c, o);
+      },
+      isPathInside(a, b) {
+        if (this !== host) throw new TypeError('isPathInside called detached');
+        return node.isPathInside!(a, b);
+      }
+    } as IProjectFiles;
+    expect(await writeSeedPlanFile(host, root, '00Dxx', 'Account', records, logger)).toBe(true);
+    expect(await writeSeedPlanFile(host, root, '00Dxx', 'Account', records, logger)).toBe(true); // existing .gitignore and plan: readFile paths
+    expect(fs.readdirSync(planDir()).sort()).toEqual(['.gitignore', 'account.json']);
   });
 
   it('writes a tagged file with the org, object and inserted records', async () => {
@@ -69,6 +101,42 @@ describe('writeSeedPlanFile', () => {
       ]
     });
     expect(fs.readdirSync(planDir()).sort()).toEqual(['.gitignore', 'account.json']); // no temp files left
+  });
+
+  it('writes under the folder name the host gives as seedPlanDir', async () => {
+    const pf = createNodeProjectFiles({ seedPlanDir: '.my-plans' });
+    expect(await writeSeedPlanFile(pf, root, '00Dxx', 'Account', records, logger)).toBe(true);
+    expect(fs.readdirSync(path.join(fs.realpathSync(root), '.my-plans')).sort()).toEqual([
+      '.gitignore',
+      'account.json'
+    ]);
+    expect(fs.existsSync(path.join(root, '.seed-plan'))).toBe(false);
+  });
+
+  it('writes nothing and does not throw when the host gives no seedPlanDir', async () => {
+    const pf = createNodeProjectFiles({ seedPlanDir: undefined });
+    expect(await writeSeedPlanFile(pf, root, '00Dxx', 'Account', records, logger)).toBe(false);
+    expect(fs.readdirSync(root)).toEqual([]);
+    expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('seedPlanDir'));
+  });
+
+  it.each([
+    ['empty', ''],
+    ['a dot', '.'],
+    ['two dots', '..'],
+    ['a forward slash', 'a/b'],
+    ['a backslash', 'a\\b'],
+    ['a NUL', 'a\0b'],
+    ['a colon', 'C:plans'],
+    ['a stream marker', 'plans:stream'],
+    ['leading whitespace', ' plans'],
+    ['trailing whitespace', 'plans ']
+  ])('writes nothing and does not throw when seedPlanDir is %s', async (_name, seedPlanDir) => {
+    const pf = createNodeProjectFiles({ seedPlanDir });
+    expect(await writeSeedPlanFile(pf, root, '00Dxx', 'Account', records, logger)).toBe(false);
+    expect(fs.readdirSync(root)).toEqual([]);
+    expect(fs.readdirSync(outside)).toEqual([]);
+    expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('seedPlanDir'));
   });
 
   it('runs writes for one project one at a time', async () => {
@@ -454,6 +522,38 @@ describe('writeSeedPlanFile over a corrupted plan', () => {
     expect(JSON.stringify(written)).not.toContain('Old');
   });
 
+  it('replaces a tagged file that is not valid JSON, and a plan with no org id', async () => {
+    fs.mkdirSync(dir(), { recursive: true });
+    fs.writeFileSync(file(), `{ "${SEED_PLAN_TAG}": true, "records": [ {"id": `);
+    const host = createNodeProjectFiles();
+    const warnLogger = createStubLogger();
+    expect(await writeSeedPlanFile(host, root, ORG, 'Account', fresh, warnLogger)).toBe(true);
+    expect(JSON.parse(fs.readFileSync(file(), 'utf8')).records).toEqual(fresh);
+    expect((warnLogger.warn as jest.Mock).mock.calls[0][0]).toContain('Replacing corrupted plan');
+    fs.writeFileSync(file(), JSON.stringify({ [SEED_PLAN_TAG]: true, extra: 'x', records: [] }));
+    expect(await writeSeedPlanFile(host, root, ORG, 'Account', fresh, logger)).toBe(true);
+    expect(JSON.parse(fs.readFileSync(file(), 'utf8')).extra).toBeUndefined();
+  });
+
+  it('keeps the unknown keys of a valid plan that starts with a BOM', async () => {
+    fs.mkdirSync(dir(), { recursive: true });
+    fs.writeFileSync(
+      file(),
+      `\uFEFF${JSON.stringify({ [SEED_PLAN_TAG]: true, orgId: ORG, extra: 'keep', records: [] })}`
+    );
+    expect(await writeSeedPlanFile(createNodeProjectFiles(), root, ORG, 'Account', fresh, logger)).toBe(true);
+    const written = JSON.parse(fs.readFileSync(file(), 'utf8'));
+    expect(written.extra).toBe('keep');
+    expect(written.records).toEqual(fresh);
+  });
+
+  it('still refuses a file that is not a plan at all', async () => {
+    fs.mkdirSync(dir(), { recursive: true });
+    fs.writeFileSync(file(), '{nope');
+    expect(await writeSeedPlanFile(createNodeProjectFiles(), root, ORG, 'Account', fresh, logger)).toBe(false);
+    expect(fs.readFileSync(file(), 'utf8')).toBe('{nope');
+  });
+
   it('deletes the corrupted plan before writing the new one', async () => {
     seedCorrupted();
     const { calls, deleteFile, host } = withDelete();
@@ -567,6 +667,35 @@ describe('writeSeedPlanFile .gitignore', () => {
     expect(fs.existsSync(path.join(path.dirname(gitignore()), 'account.json'))).toBe(true);
   });
 
+  it('keeps a CRLF copy of the same line as is (no rewrite)', async () => {
+    fs.mkdirSync(path.join(root, '.seed-plan'));
+    fs.writeFileSync(gitignore(), '*\r\n');
+    const writeFile = jest.fn(projectFiles.writeFile!);
+    expect(await writeSeedPlanFile({ ...projectFiles, writeFile }, root, '00Dxx', 'Account', records, logger)).toBe(
+      true
+    );
+    expect(fs.readFileSync(gitignore(), 'utf8')).toBe('*\r\n');
+    expect(writeFile).not.toHaveBeenCalledWith(gitignore(), expect.anything());
+  });
+
+  it('serializes writes whichever way the project root is spelled', async () => {
+    let running = 0;
+    let overlap = false;
+    const pf = createNodeProjectFiles({
+      writeFile: async (p, c) => {
+        running++;
+        overlap ||= running > 1;
+        await new Promise(r => setTimeout(r, 5));
+        fs.mkdirSync(path.dirname(p), { recursive: true });
+        fs.writeFileSync(p, c);
+        running--;
+      }
+    });
+    const roots = [root, `${root}/`, root.replace(/\\/g, '/')];
+    await Promise.all(roots.map((r, i) => writeSeedPlanFile(pf, r, '00Dxx', `Obj${i}`, records, logger)));
+    expect(overlap).toBe(false);
+  });
+
   it('concurrent writers all succeed and leave one intact .gitignore', async () => {
     const pf = exclusiveHost();
     const results = await Promise.all(
@@ -576,35 +705,103 @@ describe('writeSeedPlanFile .gitignore', () => {
     expect(fs.readFileSync(gitignore(), 'utf8')).toBe('*\n');
   });
 
-  describe('realPath case folding', () => {
-    const original = process.platform;
-    afterEach(() => Object.defineProperty(process, 'platform', { value: original }));
-    const upperPlanDir = () =>
+  describe('realPath case folding (the host decides)', () => {
+    const upperPlanDir = (isPathInside: IProjectFiles['isPathInside']) =>
       createNodeProjectFiles({
+        isPathInside,
         realPath: async p => {
           const real = fs.realpathSync(p);
           return real.endsWith('.seed-plan') ? real.replace(/\.seed-plan$/, '.SEED-PLAN') : real;
         }
       });
+    const insideIgnoringCase = (root: string, file: string) => {
+      const rel = path.relative(root.toLowerCase(), file.toLowerCase());
+      return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+    };
 
-    it.each(['win32', 'darwin'])('accepts a differently cased real path on %s', async platform => {
-      Object.defineProperty(process, 'platform', { value: platform });
+    it('accepts a differently cased real path when the host says the paths are the same', async () => {
       fs.mkdirSync(path.join(root, '.seed-plan'));
-      expect(await writeSeedPlanFile(upperPlanDir(), root, '00Dxx', 'Account', records, logger)).toBe(true);
+      expect(await writeSeedPlanFile(upperPlanDir(insideIgnoringCase), root, '00Dxx', 'Account', records, logger)).toBe(
+        true
+      );
     });
 
-    it('still refuses a differently cased real path on linux', async () => {
-      Object.defineProperty(process, 'platform', { value: 'linux' });
+    it('refuses a differently cased real path when the host compares case-sensitively', async () => {
       fs.mkdirSync(path.join(root, '.seed-plan'));
-      expect(await writeSeedPlanFile(upperPlanDir(), root, '00Dxx', 'Account', records, logger)).toBe(false);
+      expect(
+        await writeSeedPlanFile(
+          upperPlanDir(createNodeProjectFiles().isPathInside),
+          root,
+          '00Dxx',
+          'Account',
+          records,
+          logger
+        )
+      ).toBe(false);
     });
   });
 
-  it('does not rewrite .gitignore on later writes', async () => {
-    await writeSeedPlanFile(projectFiles, root, '00Dxx', 'Account', records, logger);
-    fs.writeFileSync(gitignore(), 'custom\n');
-    await writeSeedPlanFile(projectFiles, root, '00Dxx', 'Lead', records, logger);
-    expect(fs.readFileSync(gitignore(), 'utf8')).toBe('custom\n');
+  describe('an existing .gitignore', () => {
+    const planFile = () => path.join(path.dirname(gitignore()), 'Account.json');
+    const seedDir = () => fs.mkdirSync(path.dirname(gitignore()), { recursive: true });
+    const spied = (overrides: Parameters<typeof createNodeProjectFiles>[0] = {}) => {
+      const pf = createNodeProjectFiles(overrides);
+      const writeFile = jest.fn(pf.writeFile!);
+      return { pf: { ...pf, writeFile }, writeFile };
+    };
+
+    it('is left alone when it already has the expected content', async () => {
+      seedDir();
+      fs.writeFileSync(gitignore(), '*\n');
+      const { pf, writeFile } = spied();
+      expect(await writeSeedPlanFile(pf, root, '00Dxx', 'Account', records, logger)).toBe(true);
+      expect(writeFile).not.toHaveBeenCalledWith(gitignore(), expect.anything(), expect.anything());
+      expect(writeFile).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      ['empty (interrupted exclusive create)', ''],
+      ['negated by the user', '!*\n'],
+      ['edited by the user', 'custom\n']
+    ])('is rewritten with the expected content when it is %s', async (_name, content) => {
+      seedDir();
+      fs.writeFileSync(gitignore(), content);
+      expect(await writeSeedPlanFile(projectFiles, root, '00Dxx', 'Account', records, logger)).toBe(true);
+      expect(fs.readFileSync(gitignore(), 'utf8')).toBe('*\n');
+      expect(fs.existsSync(planFile())).toBe(true);
+    });
+
+    it('is rewritten when the host cannot read it back', async () => {
+      seedDir();
+      fs.writeFileSync(gitignore(), '!*\n');
+      const { readFile: _r, ...noRead } = projectFiles;
+      await writeSeedPlanFile(noRead, root, '00Dxx', 'Account', records, logger);
+      expect(fs.readFileSync(gitignore(), 'utf8')).toBe('*\n');
+    });
+
+    it('is not written through when it is a symlink: warns and writes no plan', async () => {
+      seedDir();
+      fs.writeFileSync(gitignore(), '*\n');
+      const { pf, writeFile } = spied({
+        statPath: async p => {
+          const s = await projectFiles.statPath!(p);
+          return p === gitignore() && s ? { ...s, isFile: false, isSymbolicLink: true } : s;
+        }
+      });
+      expect(await writeSeedPlanFile(pf, root, '00Dxx', 'Account', records, logger)).toBe(false);
+      expect(writeFile).not.toHaveBeenCalled();
+      expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('.gitignore'));
+      expect(fs.existsSync(planFile())).toBe(false);
+    });
+
+    it('is not written through when it is a directory: warns and writes no plan', async () => {
+      fs.mkdirSync(gitignore(), { recursive: true });
+      const { pf, writeFile } = spied();
+      expect(await writeSeedPlanFile(pf, root, '00Dxx', 'Account', records, logger)).toBe(false);
+      expect(writeFile).not.toHaveBeenCalled();
+      expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('.gitignore'));
+      expect(fs.existsSync(planFile())).toBe(false);
+    });
   });
 
   it('does not write the plan when the .gitignore cannot be written', async () => {
@@ -627,6 +824,7 @@ describe('writeSeedPlanFile with Windows-style paths', () => {
     const projectFiles: IProjectFiles = {
       getSourcePaths: async () => ({ fsPaths: [] }),
       listPermissionSets: async () => [],
+      seedPlanDir: '.seed-plan',
       statPath: async p =>
         dirs.has(p)
           ? { isFile: false, isDirectory: true, isSymbolicLink: false, size: 0 }
@@ -634,6 +832,7 @@ describe('writeSeedPlanFile with Windows-style paths', () => {
             ? { isFile: true, isDirectory: false, isSymbolicLink: false, size: 0 }
             : undefined,
       realPath: async p => p,
+      isPathInside: (a, b) => b.startsWith(a),
       writeFile: async p => {
         written.push(p);
         // Writing the .gitignore creates the folder.
@@ -681,6 +880,31 @@ describe('writeSeedPlanFile with Windows-style paths', () => {
     };
     await writeSeedPlanFile(projectFiles, '/home/me/proj', '00Dxx', 'Account', records, logger);
     expect(written).toContain('/home/me/proj/.seed-plan/account.json');
+  });
+});
+
+describe('writeSeedPlanFile on a host with no `process` global', () => {
+  it('still writes, and writes again (core reads no OS facts)', async () => {
+    const root = fs.mkdtempSync(path.join(tmpdir(), 'seed-plan-noproc-'));
+    // The test host's own temp-file naming reads process.pid, so it writes plainly instead.
+    const host = createNodeProjectFiles({
+      writeFile: async (p, c) => {
+        fs.mkdirSync(path.dirname(p), { recursive: true });
+        fs.writeFileSync(p, c);
+      }
+    });
+    const real = globalThis.process;
+    const logger = createStubLogger();
+    try {
+      (globalThis as { process?: unknown }).process = undefined;
+      const first = await writeSeedPlanFile(host, root, '00Dxx0000000001', 'Account', records, logger);
+      const second = await writeSeedPlanFile(host, root, '00Dxx0000000001', 'Account', records, logger);
+      expect(logger.warn).not.toHaveBeenCalled();
+      expect([first, second]).toEqual([true, true]);
+    } finally {
+      (globalThis as { process?: unknown }).process = real;
+      fs.rmSync(root, { recursive: true, force: true });
+    }
   });
 });
 
@@ -733,9 +957,12 @@ describe('readSeedPlanFile', () => {
     ] as const)
       fs.writeFileSync(
         path.join(dir(), `${file}.json`),
-        JSON.stringify({ [SEED_PLAN_TAG]: true, records: [], inProgress: value })
+        JSON.stringify({ [SEED_PLAN_TAG]: true, orgId: ORG, records: [], inProgress: value })
       );
-    fs.writeFileSync(path.join(dir(), 'event.json'), JSON.stringify({ [SEED_PLAN_TAG]: true, records: [] }));
+    fs.writeFileSync(
+      path.join(dir(), 'event.json'),
+      JSON.stringify({ [SEED_PLAN_TAG]: true, orgId: ORG, records: [] })
+    );
     const flag = async (name: string) => (await readSeedPlanFile(projectFiles, root, name, logger))?.inProgress;
     expect(await flag('Account')).toBe(true);
     for (const name of ['Lead', 'Case', 'Task', 'Event']) expect(await flag(name)).toBeFalsy();
@@ -747,6 +974,7 @@ describe('readSeedPlanFile', () => {
       path.join(dir(), 'account.json'),
       JSON.stringify({
         [SEED_PLAN_TAG]: true,
+        orgId: ORG,
         records: [],
         deferredReferences: [{ field: 'Parent__c', target: 'Account' }, { field: 'Bad' }, 'x', { target: 'T' }]
       })
@@ -754,11 +982,11 @@ describe('readSeedPlanFile', () => {
     expect((await readSeedPlanFile(projectFiles, root, 'Account', logger))?.deferredReferences).toEqual([
       { field: 'Parent__c', target: 'Account' }
     ]);
-    fs.writeFileSync(path.join(dir(), 'lead.json'), JSON.stringify({ [SEED_PLAN_TAG]: true, records: [] }));
+    fs.writeFileSync(path.join(dir(), 'lead.json'), JSON.stringify({ [SEED_PLAN_TAG]: true, orgId: ORG, records: [] }));
     expect((await readSeedPlanFile(projectFiles, root, 'Lead', logger))?.deferredReferences).toEqual([]);
     fs.writeFileSync(
       path.join(dir(), 'case.json'),
-      JSON.stringify({ [SEED_PLAN_TAG]: true, records: [], deferredReferences: 'nope' })
+      JSON.stringify({ [SEED_PLAN_TAG]: true, orgId: ORG, records: [], deferredReferences: 'nope' })
     );
     expect((await readSeedPlanFile(projectFiles, root, 'Case', logger))?.deferredReferences).toEqual([]);
   });
@@ -802,6 +1030,7 @@ describe('readSeedPlanFile', () => {
       path.join(dir(), 'account.json'),
       JSON.stringify({
         [SEED_PLAN_TAG]: true,
+        orgId: ORG,
         schemaSource: 'weird',
         records: [{ id: ID_A, values: { A: 1 } }, { id: ID_B }, 'x', { id: ID_B, values: [] }]
       })
@@ -809,12 +1038,12 @@ describe('readSeedPlanFile', () => {
     expect(await readSeedPlanFile(projectFiles, root, 'Account', logger)).toEqual({
       version: undefined,
       object: 'Account',
-      orgId: undefined,
+      orgId: ORG,
       fingerprint: undefined,
       records: [{ id: ID_A, values: { A: 1 } }],
       deferredReferences: []
     });
-    fs.writeFileSync(path.join(dir(), 'lead.json'), JSON.stringify({ [SEED_PLAN_TAG]: true }));
+    fs.writeFileSync(path.join(dir(), 'lead.json'), JSON.stringify({ [SEED_PLAN_TAG]: true, orgId: ORG }));
     expect((await readSeedPlanFile(projectFiles, root, 'Lead', logger))?.records).toEqual([]);
   });
 
@@ -883,8 +1112,166 @@ describe('readSeedPlanFile', () => {
     }
   });
 
+  it('treats a plan with no org id as corrupted: it cannot be matched to an org', async () => {
+    fs.mkdirSync(dir());
+    fs.writeFileSync(
+      path.join(dir(), 'account.json'),
+      JSON.stringify({ [SEED_PLAN_TAG]: true, records: [{ id: ID_A, values: {} }] })
+    );
+    expect(await readSeedPlanFile(projectFiles, root, 'Account', logger)).toBeUndefined();
+    expect((logger.warn as jest.Mock).mock.calls[0][0]).toContain('no org id');
+  });
+
+  it('reads a plan that starts with a UTF-8 BOM', async () => {
+    fs.mkdirSync(dir());
+    fs.writeFileSync(
+      path.join(dir(), 'account.json'),
+      `\uFEFF${JSON.stringify({ [SEED_PLAN_TAG]: true, orgId: ORG, records: [{ id: ID_A, values: { Name: 'a' } }] })}`
+    );
+    expect((await readSeedPlanFile(projectFiles, root, 'Account', logger))?.records).toEqual([
+      { id: ID_A, values: { Name: 'a' } }
+    ]);
+    expect(logger.warn).not.toHaveBeenCalled();
+  });
+
+  it('treats a tagged file that is not valid JSON as corrupted, not as foreign', async () => {
+    fs.mkdirSync(dir());
+    fs.writeFileSync(path.join(dir(), 'account.json'), `{ "${SEED_PLAN_TAG}": true, "records": [ {"id": `);
+    expect(await readSeedPlanFile(projectFiles, root, 'Account', logger)).toBeUndefined();
+    expect((logger.warn as jest.Mock).mock.calls[0][0]).toContain('corrupted plan');
+    expect((logger.warn as jest.Mock).mock.calls[0][0]).toContain('not valid JSON');
+  });
+
+  it('gives an accurate reason when it refuses a file', async () => {
+    fs.mkdirSync(dir());
+    fs.writeFileSync(path.join(dir(), 'account.json'), '{nope');
+    await readSeedPlanFile(projectFiles, root, 'Account', logger);
+    expect((logger.warn as jest.Mock).mock.calls[0][0]).toContain('not generated by the previewer');
+    (logger.warn as jest.Mock).mockClear();
+    fs.writeFileSync(
+      path.join(dir(), 'lead.json'),
+      JSON.stringify({ [SEED_PLAN_TAG]: true, pad: 'x'.repeat(10 * 1024 * 1024 + 10) })
+    );
+    await readSeedPlanFile(projectFiles, root, 'Lead', logger);
+    expect((logger.warn as jest.Mock).mock.calls[0][0]).toContain('larger than the plan size limit');
+    expect((logger.warn as jest.Mock).mock.calls[0][0]).not.toContain('not generated');
+    (logger.warn as jest.Mock).mockClear();
+    const failing = createNodeProjectFiles({
+      readFile: async () => {
+        throw new Error('EACCES: denied');
+      }
+    });
+    await readSeedPlanFile(failing, root, 'Account', logger);
+    expect((logger.warn as jest.Mock).mock.calls[0][0]).toContain('could not be read');
+  });
+
+  describe('checks against the schema', () => {
+    const write = (records: unknown[]) => {
+      fs.mkdirSync(dir(), { recursive: true });
+      fs.writeFileSync(
+        path.join(dir(), 'account.json'),
+        JSON.stringify({ [SEED_PLAN_TAG]: true, orgId: ORG, fingerprint: 'fp', records })
+      );
+    };
+
+    it('drops records whose id has another key prefix', async () => {
+      write([
+        { id: ID_A, values: {} },
+        { id: '003xx0000000001AAA', values: {} }
+      ]);
+      const plan = await readSeedPlanFile(projectFiles, root, 'Account', logger, { keyPrefix: '001' });
+      expect(plan?.records.map(r => r.id)).toEqual([ID_A]);
+      expect((logger.warn as jest.Mock).mock.calls[0][0]).toContain('Dropped 1 record(s)');
+      // Without a prefix to check against, both are kept.
+      expect((await readSeedPlanFile(projectFiles, root, 'Account', logger))?.records).toHaveLength(2);
+    });
+
+    it('drops value keys that are not fields of the object, ignoring case', async () => {
+      write([{ id: ID_A, values: { name: 'a', Evil__c: 'x', Industry: 'Tech' } }]);
+      const plan = await readSeedPlanFile(projectFiles, root, 'Account', logger, { fieldNames: ['Name', 'Industry'] });
+      expect(plan?.records[0].values).toEqual({ name: 'a', Industry: 'Tech' });
+      expect((logger.warn as jest.Mock).mock.calls[0][0]).toContain('Dropped 1 value(s)');
+    });
+
+    it('keeps at most MAX_STORED_RECORDS records and says so once', async () => {
+      const many = Array.from({ length: MAX_STORED_RECORDS + 5 }, (_, i) => ({
+        id: `001xx${String(i).padStart(10, '0')}AAA`,
+        values: {}
+      }));
+      write(many);
+      const plan = await readSeedPlanFile(projectFiles, root, 'Account', logger);
+      expect(plan?.records).toHaveLength(MAX_STORED_RECORDS);
+      expect(plan?.records[0].id).toBe(many[0].id);
+      expect(logger.warn).toHaveBeenCalledTimes(1);
+      expect((logger.warn as jest.Mock).mock.calls[0][0]).toContain('Dropped 5 record(s)');
+    });
+  });
+
   it('reads a plan written under a differently cased object name', async () => {
     await writeSeedPlanFile(projectFiles, root, ORG, 'Account', stored, logger);
     expect((await readSeedPlanFile(projectFiles, root, 'ACCOUNT', logger))?.records).toHaveLength(2);
+  });
+});
+
+describe('removeStaleSeedPlans', () => {
+  let root: string;
+  const logger = createStubLogger();
+  const dir = () => path.join(root, '.seed-plan');
+  const plan = (object: string) =>
+    JSON.stringify({ [SEED_PLAN_TAG]: true, version: 1, object, orgId: '00Dxx0000000001AAA', records: [] });
+  const put = (name: string, content: string) => {
+    fs.mkdirSync(dir(), { recursive: true });
+    fs.writeFileSync(path.join(dir(), name), content);
+  };
+  const exists = (name: string) => fs.existsSync(path.join(dir(), name));
+  const del = { deleteFile: async (p: string) => fs.rmSync(p, { force: true }) };
+  const pf = createNodeProjectFiles(del);
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    root = fs.mkdtempSync(path.join(tmpdir(), 'seed-plan-stale-'));
+  });
+  afterEach(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  it('deletes the plan of an object the project no longer uses and keeps the used ones (any case)', async () => {
+    put('car__c.json', plan('Car__c'));
+    put('gone__c.json', plan('Gone__c'));
+    put('account.json', plan('Account'));
+    expect(await removeStaleSeedPlans(pf, root, ['car__c', 'Account'], logger)).toBe(1);
+    expect(exists('gone__c.json')).toBe(false);
+    expect(exists('car__c.json')).toBe(true);
+    expect(exists('account.json')).toBe(true);
+  });
+
+  it('leaves files that are not our plans (foreign json, damaged json, the gitignore and lock)', async () => {
+    put('mine__c.json', '{"mine":true}');
+    put('broken__c.json', `{"${SEED_PLAN_TAG}": true, "records": [`);
+    put('.gitignore', '*\n');
+    put('.seed-lock.json', '{"startedAt":1}');
+    expect(await removeStaleSeedPlans(pf, root, [], logger)).toBe(0);
+    expect(fs.readdirSync(dir()).sort()).toEqual(['.gitignore', '.seed-lock.json', 'broken__c.json', 'mine__c.json']);
+  });
+
+  it('does nothing without listFiles, deleteFile or a valid seedPlanDir', async () => {
+    put('gone__c.json', plan('Gone__c'));
+    expect(await removeStaleSeedPlans(createNodeProjectFiles({ ...del, listFiles: undefined }), root, [], logger)).toBe(
+      0
+    );
+    expect(await removeStaleSeedPlans(createNodeProjectFiles({ deleteFile: undefined }), root, [], logger)).toBe(0);
+    expect(await removeStaleSeedPlans(createNodeProjectFiles({ ...del, seedPlanDir: '../x' }), root, [], logger)).toBe(
+      0
+    );
+    expect(exists('gone__c.json')).toBe(true);
+  });
+
+  it('never throws when listing fails', async () => {
+    const failing = createNodeProjectFiles({
+      ...del,
+      listFiles: async () => {
+        throw new Error('boom');
+      }
+    });
+    expect(await removeStaleSeedPlans(failing, root, [], logger)).toBe(0);
+    expect(logger.warn).toHaveBeenCalled();
   });
 });

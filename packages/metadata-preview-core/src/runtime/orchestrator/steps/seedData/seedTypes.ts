@@ -59,6 +59,8 @@ export interface SeedReference {
 export interface SeedObject {
   name: string;
   label: string;
+  /** Three-character id prefix from describe; stored record ids are checked against it. */
+  keyPrefix?: string;
   fields: SeedField[];
   references: SeedReference[];
   /** User lookups (not OwnerId), set to the preview user at write time. */

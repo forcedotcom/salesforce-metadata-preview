@@ -1,6 +1,8 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { SEED_PLAN_DIR } from '@salesforce/metadata-preview-core';
+
+/** Folder under the project root that holds the seed plan files. Given to the SDK as `IProjectFiles.seedPlanDir`. */
+export const SEED_PLAN_DIR = '.seed-plan';
 
 /**
  * True only for a path inside `<projectRoot>/.seed-plan/` (the previewer writes
@@ -29,7 +31,7 @@ export const isSeedPlanPath = (
  * Sync check for the watcher handlers. A path counts when it is inside the `.seed-plan` folder of the raw
  * project root OR of its real path (the root may be a symlink, and the watcher may report either form).
  * The real path is resolved once per root, in the background, and cached; until then only the raw root
- * is checked. A root that cannot be resolved falls back to the raw root.
+ * is checked. A root that cannot be resolved falls back to the raw root and is tried again on the next check.
  */
 export const createSeedPlanMatcher = (
   getRoot: () => string | undefined,
@@ -49,7 +51,10 @@ export const createSeedPlanMatcher = (
       resolved => {
         if (cachedRoot === root) real = resolved;
       },
-      () => undefined
+      () => {
+        // Forget the root, so the next check tries again (the folder may not have existed yet).
+        if (cachedRoot === root) cachedRoot = undefined;
+      }
     );
     return pending;
   };

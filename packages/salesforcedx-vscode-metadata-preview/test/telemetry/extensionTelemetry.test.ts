@@ -809,7 +809,7 @@ describe('extension telemetry emission', () => {
 
       await previewHandler()(undefined, { source: 'agentforce-vibes', trigger: 'preview-org-button' });
 
-      expect(previewMock).toHaveBeenCalledWith({ filePath: undefined });
+      expect(previewMock).toHaveBeenCalledWith({ filePath: undefined, seedData: { enabled: true } });
       expect(sendEventMock).toHaveBeenCalledWith('preview.requested', {
         hasUri: 'false',
         hasFile: 'false',
@@ -851,7 +851,7 @@ describe('extension telemetry emission', () => {
 
       await previewHandler()(undefined, 'oops' as any);
 
-      expect(previewMock).toHaveBeenCalledWith({ filePath: '/x/A.flexipage-meta.xml' });
+      expect(previewMock).toHaveBeenCalledWith({ filePath: '/x/A.flexipage-meta.xml', seedData: { enabled: true } });
       expect(sendEventMock).toHaveBeenCalledWith('preview.requested', {
         hasUri: 'false',
         hasFile: 'true',

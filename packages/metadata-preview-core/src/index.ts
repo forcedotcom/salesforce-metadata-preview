@@ -8,9 +8,9 @@
 // SDK type surface — host-implemented contracts.
 export type { PreviewOrgRecord, IPreviewStorage } from './sdk/previewStorage';
 export type { IProjectFiles, ProjectFileStat } from './sdk/projectFiles';
-export { SEED_PLAN_DIR } from './runtime/orchestrator/steps/seedData/seedPlanConstants';
-export { SEED_LOCK_FILE } from './runtime/orchestrator/steps/seedData/seedLock';
-export type { SeedDataConfig } from './runtime/orchestrator/contracts/setupStepConfig';
+export { acquireSeedLock } from './runtime/orchestrator/steps/seedData/seedLock';
+export { readSeedPlanFile, writeSeedPlanFile } from './runtime/orchestrator/steps/seedData/seedPlanWriter';
+export type { SeedDataOptions } from './sdk/seedDataOptions';
 export type { PreviewContext } from './sdk/previewContext';
 export type {
   PreviewResult,

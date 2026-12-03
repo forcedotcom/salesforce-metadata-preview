@@ -1,6 +1,7 @@
 import { SourceComponent } from '@salesforce/source-deploy-retrieve';
 import { XMLParser, XMLValidator } from 'fast-xml-parser';
 import { ILogger } from '../../../../sdk/logger';
+import { scrubSecrets } from '../../../utils/utils';
 import { isCustomName } from './seedUsage';
 
 /** Sink for what an extractor finds. */
@@ -63,6 +64,8 @@ const needing = (needs: Need | Need[], fn: (ctx: ExtractContext) => void): Extra
 /** A parsed element: its text, a list of repeats, or its children by tag name. */
 export type XmlNode = string | XmlNode[] | { [tag: string]: XmlNode };
 
+const BUILT_IN_ENTITIES: Record<string, string> = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" };
+
 /** Values stay strings, attributes and the XML declaration are dropped, comments never appear, CDATA is plain text. */
 const parser = new XMLParser({
   parseTagValue: false,
@@ -70,18 +73,48 @@ const parser = new XMLParser({
   ignoreDeclaration: true,
   ignorePiTags: true,
   trimValues: true,
-  // Files with a DOCTYPE/ENTITY are rejected before parsing, so only the five built-in entities can occur.
-  // They cannot nest or grow, so no expansion count cap is needed.
-  processEntities: { enabled: true }
+  // The parser's entity handling is off, so a DOCTYPE can never define or expand an entity, however it is
+  // hidden. The five built-in entities are decoded here in one pass; they cannot nest or grow. (Text inside
+  // CDATA goes through this too, so a literal `&amp;` in CDATA reads as `&`.)
+  processEntities: false,
+  tagValueProcessor: (_tag, value: string) =>
+    value.replace(/&(amp|lt|gt|quot|apos);/g, (_m, name: string) => BUILT_IN_ENTITIES[name])
 });
 
-/** Custom entities need a DOCTYPE/ENTITY declaration; metadata XML never has one. */
+/**
+ * Metadata XML never has a DOCTYPE/ENTITY declaration, so such a file is skipped. This is a policy check, not
+ * a safety one (the parser above cannot expand entities); a declaration hidden from this check is parsed with
+ * its entities left as written.
+ */
 const DOCTYPE_RE = /<!\s*(?:DOCTYPE|ENTITY)\b/i;
+
+/** Drop CDATA sections and comments so DOCTYPE text inside them is not mistaken for a declaration. One forward pass; an unterminated one is left in place. */
+function stripCdataAndComments(xml: string): string {
+  let out = '';
+  let pos = 0;
+  let i = xml.indexOf('<!');
+  while (i >= 0) {
+    const [open, close] = xml.startsWith('<!--', i)
+      ? ['<!--', '-->']
+      : xml.startsWith('<![CDATA[', i)
+        ? ['<![CDATA[', ']]>']
+        : ['', ''];
+    const end = open ? xml.indexOf(close, i + open.length) : -1;
+    if (end >= 0) {
+      out += xml.slice(pos, i);
+      pos = end + close.length;
+      i = xml.indexOf('<!', pos);
+    } else {
+      i = xml.indexOf('<!', i + 2);
+    }
+  }
+  return out + xml.slice(pos);
+}
 
 /** Parse XML text into the document element's content. Undefined for empty or malformed input (logged). */
 export function parseXmlText(xml: string, label: string, logger?: ILogger): XmlNode | undefined {
   if (!xml) return undefined;
-  if (DOCTYPE_RE.test(xml)) {
+  if (DOCTYPE_RE.test(stripCdataAndComments(xml))) {
     logger?.warn(`Skipping XML ${label}: DOCTYPE/ENTITY declarations are not allowed`);
     return undefined;
   }
@@ -93,7 +126,7 @@ export function parseXmlText(xml: string, label: string, logger?: ILogger): XmlN
     }
     return Object.values(parser.parse(xml) as Record<string, XmlNode>)[0];
   } catch (error) {
-    logger?.warn(`Skipping unparseable XML ${label}: ${(error as Error).message}`);
+    logger?.warn(`Skipping unparseable XML ${label}: ${scrubSecrets((error as Error).message)}`);
     return undefined;
   }
 }
@@ -298,7 +331,9 @@ function xmlExtractor(spec: XmlSpec): Extractor {
     const onRefError = (error: unknown): void => {
       if (warned) return;
       warned = true;
-      logger?.warn(`Skipping a bad reference in ${component.xml ?? fullName} for seed usage: ${String(error)}`);
+      logger?.warn(
+        `Skipping a bad reference in ${component.xml ?? fullName} for seed usage: ${scrubSecrets(String(error))}`
+      );
     };
     const primary = spec.object?.(ctx);
     if (primary) metadata.object(primary);
@@ -590,6 +625,8 @@ const APEX_SOQL_START_RE = /\[\s*SELECT\b/gi;
 /** Start of a static SOSL search: `[FIND ...`. */
 const APEX_SOSL_START_RE = /\[\s*FIND\b/gi;
 const SOQL_SELECT_RE = /^\s*(\S[\s\S]*?)\s+FROM\s+(\w+)/i;
+/** Dynamic query literals keep their `SELECT`; bracket bodies arrive without it. */
+const LEADING_SELECT_RE = /^\s*SELECT\s+/i;
 const SUBQUERY_START_RE = /\(\s*SELECT\b/iy;
 /** A query longer than this is not matched; also bounds the work per `[`. */
 const MAX_QUERY_CHARS = 50_000;
@@ -811,9 +848,12 @@ const APEX_SCHEMA_RE = /(?:\bSchema\.|(?<![\w.]))SObjectType\.(\w+)(?:\.fields\.
 /** `Car__c.Name__c`: a custom field on a custom object, written out. */
 const APEX_CUSTOM_FIELD_RE = /\b(\w+__c)\.(\w+__c)\b/g;
 
-/** True when `name` is declared as a variable or parameter in the source (`Account acc;`, `Account acc = ...`, `for (Account acc : l)`). */
-function isDeclaredVariable(source: string, name: string): boolean {
-  return new RegExp(`[\\w>]\\s+${name}\\s*[=;,):]`, 'i').test(source);
+/** `Account acc;`, `Account acc = ...`, `for (Account acc : l)`, a parameter `(Account acc)`: captures the variable name. */
+const APEX_VARIABLE_DECL_RE = /[\w>]\s+(\w+)\s*[=;,):]/g;
+
+/** Lowercased names declared as a variable or parameter in the source. One pass, so many `X.SObjectType` stay linear. */
+function declaredVariables(source: string): Set<string> {
+  return new Set([...source.matchAll(APEX_VARIABLE_DECL_RE)].map(m => m[1].toLowerCase()));
 }
 
 /** Remove balanced `(SELECT ...)` subqueries (nested ones included). Unbalanced input drops the rest, never loops. */
@@ -925,7 +965,7 @@ export function scanApex(raw: string, use: Use): void {
   for (const q of queries) {
     const m = APEX_QUERY_TEXT_RE.exec(q);
     if (m?.[1].toUpperCase() === 'FIND') soslReturning(q, use);
-    else soqlUse(q, use);
+    else soqlUse(q.replace(LEADING_SELECT_RE, ''), use);
   }
   for (const body of bracketBodies(source, APEX_SOSL_START_RE)) soslReturning(body, use);
   // Apex named-field constructor syntax only works for sObjects; describe filters leftovers. Skip types declared in this file.
@@ -934,8 +974,11 @@ export function scanApex(raw: string, use: Use): void {
     if (declared.has(object.toLowerCase())) continue;
     for (const [, field] of args.matchAll(APEX_ASSIGN_RE)) use.field(object, field);
   }
+  let variables: Set<string> | undefined;
   for (const [, object] of source.matchAll(APEX_SOBJECTTYPE_RE)) {
-    if (['schema', 'fields'].includes(object.toLowerCase()) || isDeclaredVariable(source, object)) continue;
+    if (['schema', 'fields'].includes(object.toLowerCase())) continue;
+    variables ??= declaredVariables(source);
+    if (variables.has(object.toLowerCase())) continue;
     use.object(object);
   }
   for (const [, object, field] of source.matchAll(APEX_SCHEMA_RE)) {

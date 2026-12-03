@@ -59,15 +59,20 @@ describe('decideReseed', () => {
   it('case 4b: other org and other fingerprint', () => {
     expect(decide(plan(), 'new', 'ORG2')).toMatchObject({ case: '4b', generateCount: 6 });
   });
-  it('inProgress, same org: resumes as a top-up of the missing rows, whatever the fingerprint', () => {
-    const base = { inProgress: true, fingerprint: undefined, records: recs(4) };
+  it('inProgress, same org, same fingerprint: resumes as a top-up of the missing rows', () => {
+    const base = { inProgress: true, records: recs(4) };
     expect(decide(plan(base))).toMatchObject({ case: '1', generateCount: 2, resume: true });
-    expect(decide(plan({ ...base, fingerprint: 'old' }), 'new')).toMatchObject({
-      case: '1',
-      generateCount: 2,
-      resume: true
-    });
     expect(decide(plan({ ...base, records: [] }))).toMatchObject({ case: '1', generateCount: 6, resume: true });
+  });
+  it('inProgress, same org, other or no fingerprint: the rows are of an older schema, so case 4 (update stored ids)', () => {
+    const base = { inProgress: true, records: recs(4) };
+    expect(decide(plan({ ...base, fingerprint: 'old' }), 'new')).toMatchObject({ case: '4', generateCount: 6 });
+    expect(decide(plan({ ...base, fingerprint: undefined }))).toMatchObject({ case: '4', generateCount: 6 });
+    expect(decide(plan({ ...base, fingerprint: 'old' }), 'new').resume).toBeUndefined();
+    expect(decide(plan({ ...base, records: recs(9), fingerprint: 'old' }), 'new')).toMatchObject({
+      case: '4',
+      generateCount: 9
+    });
   });
   it('inProgress, other org or no org: ignored, handled as case 3, never as case 2', () => {
     const base = { inProgress: true, records: recs(6) };
@@ -124,7 +129,7 @@ describe('isFullySeeded', () => {
   it('only when every object is a case 1 that is not a resume', () => {
     expect(isFullySeeded([decide(plan())])).toBe(true);
     expect(isFullySeeded([decide(plan({ records: recs(5) }))])).toBe(true);
-    expect(isFullySeeded([decide(plan({ inProgress: true, fingerprint: undefined, records: recs(5) }))])).toBe(false);
+    expect(isFullySeeded([decide(plan({ inProgress: true, records: recs(5) }))])).toBe(false);
     expect(isFullySeeded([decide(plan(), 'new')])).toBe(false);
     expect(isFullySeeded([])).toBe(false);
   });
@@ -146,11 +151,7 @@ describe('buildWriteInputs', () => {
     expect(w.updateIds.size).toBe(0);
   });
   it('a resume: only the new rows up to 6 in total, nothing updated', () => {
-    const w = buildWriteInputs(
-      [decide(plan({ inProgress: true, fingerprint: undefined, records: recs(4) }))],
-      objects,
-      gen(2)
-    );
+    const w = buildWriteInputs([decide(plan({ inProgress: true, records: recs(4) }))], objects, gen(2));
     expect(w.rows.get('A__c')).toEqual([{ Name: 'g0' }, { Name: 'g1' }]);
     expect(w.updateIds.size).toBe(0);
   });
@@ -200,7 +201,7 @@ describe('buildWriteInputs', () => {
 
 describe('isFullySeeded with a resumed plan', () => {
   it('is false while an inProgress plan still has to be finished, even with all rows', () => {
-    const d = decide(plan({ inProgress: true, fingerprint: undefined }));
+    const d = decide(plan({ inProgress: true }));
     expect(d).toMatchObject({ case: '1', generateCount: 0, resume: true });
     expect(isFullySeeded([d])).toBe(false);
     expect(isFullySeeded([decide(plan())])).toBe(true);
@@ -225,11 +226,13 @@ describe('finalPlanRecords', () => {
     const out = finalPlanRecords(decide(plan({ records: recs(3) }), 'new'), result(['id0', 'id1', 'n1']))!;
     expect(out.map(r => r.id)).toEqual(['id0', 'id1', 'n1', 'id2']);
   });
+  it('case 4 drops a stored id that was replaced because its record is gone', () => {
+    const r = { ...result(['id0', 'id1', 'fresh']), replacedIds: ['id2'] };
+    const out = finalPlanRecords(decide(plan({ records: recs(4) }), 'new'), r)!;
+    expect(out.map(x => x.id)).toEqual(['id0', 'id1', 'fresh', 'id3']);
+  });
   it('a resumed plan appends to the kept records like a top-up', () => {
-    const out = finalPlanRecords(
-      decide(plan({ inProgress: true, fingerprint: undefined, records: recs(4) })),
-      result(['x', 'y'])
-    )!;
+    const out = finalPlanRecords(decide(plan({ inProgress: true, records: recs(4) })), result(['x', 'y']))!;
     expect(out.map(r => r.id)).toEqual(['id0', 'id1', 'id2', 'id3', 'x', 'y']);
   });
   it('case 2, 3 and 4b use only the written records', () => {

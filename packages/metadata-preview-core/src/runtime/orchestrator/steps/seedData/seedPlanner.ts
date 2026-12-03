@@ -18,10 +18,11 @@ export interface SeedPlan {
   dropped: string[];
 }
 
+const cmp = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
 const byEdge = (
   a: { object: string; target: string; field: string },
   b: { object: string; target: string; field: string }
-): number => a.object.localeCompare(b.object) || a.target.localeCompare(b.target) || a.field.localeCompare(b.field);
+): number => cmp(a.object, b.object) || cmp(a.target, b.target) || cmp(a.field, b.field);
 
 /**
  * Order objects parents-first. Port of data-seed's `TopologicalSorter`, with
@@ -37,7 +38,7 @@ const byEdge = (
  *    recorded in `deferred` and the lookup stays empty on insert. Self-lookups
  *    are always deferred.
  *
- * Edges and ties are processed in sorted name order, so the result does not
+ * Edges and ties are processed in sorted name order (code-unit, not locale), so the result does not
  * depend on input order.
  */
 export function planSeedOrder(objects: SeedObject[]): SeedPlan {

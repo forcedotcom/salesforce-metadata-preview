@@ -125,6 +125,15 @@ describe('seedFingerprint', () => {
       });
       expect(a).toBe(b);
     });
+    it('keeps whitespace inside string literals', () => {
+      const f = (formula: string): string =>
+        fp(base(), { validationRules: [{ ...rule, errorConditionFormula: formula }] });
+      expect(f("X = 'a  b'")).not.toBe(f("X = 'a b'"));
+      expect(f('X = "a  b"')).not.toBe(f('X = "a b"'));
+      // An escaped quote does not end the literal, so the spacing after it still counts.
+      expect(f("X = 'it\\'s  x'")).not.toBe(f("X = 'it\\'s x'"));
+      expect(f("X   =   'a b'")).toBe(f("X = 'a b'"));
+    });
   });
 
   it('stableStringify sorts keys, drops undefined and keeps array order', () => {

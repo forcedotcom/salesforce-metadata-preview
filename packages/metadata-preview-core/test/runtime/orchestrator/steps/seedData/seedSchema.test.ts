@@ -3,10 +3,12 @@ import {
   DescribeSObjectLike,
   DESCRIBE_BUDGET_FACTOR,
   DESCRIBE_RETRY_DELAY_MS,
+  MAX_PULLED,
   buildSeedObjects,
   lookupTarget,
   toSeedObject
 } from '../../../../../src/runtime/orchestrator/steps/seedData/seedSchema';
+import { DEFAULT_MAX_OBJECTS } from '../../../../../src/runtime/orchestrator/steps/seedData/seedTypes';
 import { planSeedOrder } from '../../../../../src/runtime/orchestrator/steps/seedData/seedPlanner';
 import { createStubLogger } from '../../../../helpers/loggerTestUtils';
 
@@ -227,6 +229,31 @@ describe('buildSeedObjects', () => {
     expect(objects.find(o => o.name === 'child__c')!.references).toEqual([
       { field: 'Poly__c', target: 'real__c', required: true }
     ]);
+  });
+
+  it('counts alternate polymorphic targets toward MAX_PULLED', async () => {
+    // MAX_PULLED - 1 required parents plus Blocked__c fill the limit; the alternate Real__c must not be pulled.
+    const parents = Array.from({ length: MAX_PULLED - 1 }, (_, i) => `P${i}__c`);
+    const child = {
+      name: 'Child__c',
+      label: 'Child',
+      createable: true,
+      fields: [
+        text('Name'),
+        ...parents.map(p => ref(`${p}Ref`, p, true)),
+        { ...ref('Poly__c', 'Blocked__c', true), referenceTo: ['Blocked__c', 'Real__c'] }
+      ]
+    };
+    const describe = jest.fn(async (name: string) => {
+      if (name === 'child__c') return child;
+      if (name === 'blocked__c') return { name: 'Blocked__c', label: 'B', createable: false, fields: [] };
+      return { name, label: name, createable: true, fields: [text('Name')] };
+    });
+    const log = createStubLogger();
+    const objects = await buildSeedObjects({ describe } as unknown as Connection, usage(['child__c']), 200, log);
+    expect(describe).not.toHaveBeenCalledWith('real__c');
+    expect(objects.map(o => o.name)).not.toContain('real__c');
+    expect(log.warn).toHaveBeenCalledWith(expect.stringContaining('not pulling real__c'));
   });
 
   it('describes referenced objects and required parents, skips setup objects, trims objects the project does not define', async () => {
@@ -549,6 +576,35 @@ describe('buildSeedObjects', () => {
     expect(out).toEqual([]);
     expect(describe).not.toHaveBeenCalled();
     expect(logger.warn).not.toHaveBeenCalled();
+  });
+
+  describe('maxObjects validation', () => {
+    const names = Array.from({ length: 205 }, (_, i) => `o${String(i).padStart(3, '0')}__c`);
+    const seeded = async (maxObjects: number): Promise<number> => {
+      const describe = jest.fn(async (name: string) => ({ name, label: name, createable: true, fields: [] }));
+      const out = await buildSeedObjects(
+        { describe } as unknown as Connection,
+        usage(names),
+        maxObjects,
+        createStubLogger()
+      );
+      return out.length;
+    };
+
+    it.each([NaN, 2.5, Infinity, -Infinity, undefined as unknown as number])(
+      'uses the default cap for %p (not a whole number)',
+      async value => {
+        expect(await seeded(value)).toBe(DEFAULT_MAX_OBJECTS);
+      }
+    );
+
+    it.each([0, -1])('seeds nothing for %p', async value => {
+      expect(await seeded(value)).toBe(0);
+    });
+
+    it('caps at a whole number', async () => {
+      expect(await seeded(3)).toBe(3);
+    });
   });
 
   it('logs a failed standard describe as text, not an error object', async () => {

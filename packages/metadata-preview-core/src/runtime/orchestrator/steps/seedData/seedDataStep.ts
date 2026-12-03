@@ -7,13 +7,24 @@ import { computeSeedFingerprint } from './seedFingerprint';
 import { acquireSeedLock } from './seedLock';
 import { createFaker, generateSeedRecords, regeneratePicklists } from './seedGenerator';
 import { planSeedOrder } from './seedPlanner';
-import { SeedPlanInput, StoredSeedPlan, readSeedPlanFile, writeSeedPlanFile } from './seedPlanWriter';
+import {
+  SeedPlanInput,
+  StoredSeedPlan,
+  readSeedPlanFile,
+  removeStaleSeedPlans,
+  writeSeedPlanFile
+} from './seedPlanWriter';
 import { buildWriteInputs, decideReseed, finalPlanRecords, isFullySeeded } from './seedReseed';
 import { buildSeedObjects } from './seedSchema';
 import { findSharedFailure } from './seedSharedFailure';
-import { DEFAULT_MAX_OBJECTS, RECORDS_PER_OBJECT, SkippedObject } from './seedTypes';
+import { DEFAULT_MAX_OBJECTS, RECORDS_PER_OBJECT, SeedObject, SkippedObject } from './seedTypes';
 import { scanProjectUsage } from './seedUsage';
 import { SeedWriteResult, writeSeedRecords } from './seedWriter';
+
+/** Why an object the planner dropped is left out. */
+const DROPPED_REASON = 'dropped: dependency cycle';
+
+type SeedTally = { inserted: number; failed: number; timedOut?: boolean };
 
 type SeedSettings = Required<Omit<SeedDataConfig, keyof BaseStepConfig>>;
 
@@ -67,22 +78,32 @@ const defaultLocaleProvider: SeedLocaleProvider = () => 'en_US';
  * checked between phases (after scan, schema, project-root lookup, and before
  * writing) and passed to the writer, which stops between objects and chunks.
  * `onObjectWritten` still fires for chunks already inserted, so seed-plan files
- * stay accurate. With `timeout: 0` (no timeout) the signal never fires. Each
+ * list their ids; an object still being written when the timeout fires gets its
+ * plan file when its insert returns. On timeout the result reports the rows
+ * inserted so far (`onTimeout` marks the run, `handleError` reads the tally);
+ * `failed` is a lower bound, as objects with no inserted row never report.
+ * `context.signal` has no supplier yet (no orchestrator, engine or host sets it),
+ * so only the step timeout aborts today.
+ * With `timeout: 0` (no timeout) the signal never fires. Each
  * run has its own signal and shares no state with other runs on the same step instance, so a
  * newer run never aborts an older one. A run-wide cancel signal can be combined in via
  * `AbortSignal.any` without changing this step.
  *
  * Known and accepted: a timed-out or aborted seed run is left half done. Some
  * records are inserted and some seed plan files may be written. An insert call already in flight
- * is not interrupted.
+ * is not interrupted. A create call that throws counts all its rows as failed though they may
+ * exist in the org (handled later in the stack, PRs 80/81).
  */
 export class SeedDataStep extends BaseSetupStep {
   readonly name = StepName.SeedData;
 
+  /** Rows inserted so far, per run. The step instance is shared, so the tally is keyed by context. */
+  private readonly tallies = new WeakMap<SetupContext, SeedTally>();
+
   private readonly localeProvider: SeedLocaleProvider;
 
   constructor(config?: SeedDataConfig, deps: SeedDataStepDeps = {}) {
-    super('SeedDataStep', { timeout: SEED_TIMEOUT_MS, ...config });
+    super('SeedDataStep', { ...config, timeout: config?.timeout ?? SEED_TIMEOUT_MS });
     this.localeProvider = deps.localeProvider ?? defaultLocaleProvider;
   }
 
@@ -124,7 +145,32 @@ export class SeedDataStep extends BaseSetupStep {
     const connection = context.connection!;
     const record = context.record!;
 
+    // The preview connection's username is the synthetic `<orgId>!preview`; a source or prod connection is not.
+    if (connection.getUsername() !== `${record.orgId}!preview`) {
+      log.warn('Not seeding: the connection is not this preview org');
+      return this.createBestEffortResult('skipped', 'Not a preview org connection', {
+        inserted: 0,
+        succeeded: 0,
+        failed: 0
+      });
+    }
+
+    // The connection's own org id (network-free) must be the preview org's, and never the source org's.
+    const liveOrgId = connection.getAuthInfoFields().orgId;
+    if (liveOrgId !== record.orgId || (record.sourceOrgId !== undefined && liveOrgId === record.sourceOrgId)) {
+      log.warn('Not seeding: the connection org id is not the preview org id');
+      return this.createBestEffortResult('skipped', 'Connection org does not match the preview org', {
+        inserted: 0,
+        succeeded: 0,
+        failed: 0
+      });
+    }
+
+    const tally: SeedTally = { inserted: 0, failed: 0 };
+    this.tallies.set(context, tally);
+
     // The step's own timeout signal, plus the run-wide cancel signal when the host gives one.
+    // `AbortSignal.any` needs Node 20.3 (or 18.17). Only reached when the host gives `context.signal`, which none does yet.
     const abort = context.signal ? AbortSignal.any([signal, context.signal]) : signal;
 
     const { fsPaths } = await context.projectFiles.getSourcePaths();
@@ -156,31 +202,26 @@ export class SeedDataStep extends BaseSetupStep {
       log.warn('The host cannot write seed plan files (writeFile, statPath and realPath are needed)');
     if (abort.aborted) return this.stopped(log, 0, 0);
 
-    // One seeding run per project at a time (concurrency only; it does not recover ids lost in a crash).
-    // Taken before the plans are read, so no other run changes them between the read and the writes. A host
-    // that cannot lock (no exclusive write, no deleteFile) or a missing project root: no lock, seed as before.
-    if (canWritePlans) {
-      const lock = await acquireSeedLock(pf, projectRoot, log, SEED_TIMEOUT_MS);
-      if (lock.status === 'busy') {
-        log.info('Skipping data seeding - another preview is seeding this project');
-        return this.createBestEffortResult(
-          'skipped',
-          'Another preview is seeding this project',
-          { inserted: 0, succeeded: 0, failed: 0 },
-          caveatsOf(skips)
-        );
-      }
-      if (lock.status === 'held') held.release = lock.release;
-      if (abort.aborted) return this.stopped(log, 0, 0);
-    }
-
     // Stored plans, read once per object (read-only, same guards as the writer).
     const storedPlans = new Map<string, StoredSeedPlan | undefined>();
-    const readPlan = async (name: string): Promise<StoredSeedPlan | undefined> => {
+    const readPlan = async (object: SeedObject): Promise<StoredSeedPlan | undefined> => {
       if (!projectRoot) return undefined;
-      if (!storedPlans.has(name))
-        storedPlans.set(name, await readSeedPlanFile(context.projectFiles, projectRoot, name, log));
-      return storedPlans.get(name);
+      if (!storedPlans.has(object.name))
+        storedPlans.set(
+          object.name,
+          // A stored plan is only trusted as far as the schema: its ids must carry the object's key prefix and its
+          // saved values may only use the object's own fields (including the ones the writer sets itself).
+          await readSeedPlanFile(context.projectFiles, projectRoot, object.name, log, {
+            keyPrefix: object.keyPrefix,
+            fieldNames: [
+              ...object.fields.map(f => f.name),
+              ...object.references.map(r => r.field),
+              ...(object.userReferences ?? []),
+              'RecordTypeId'
+            ]
+          })
+        );
+      return storedPlans.get(object.name);
     };
 
     const skipped: SkippedObject[] = [];
@@ -212,23 +253,28 @@ export class SeedDataStep extends BaseSetupStep {
     for (const name of skippedTypes) log.info(`Not seeding ${name}: every record type was dropped`);
     if (abort.aborted) return this.stopped(log, 0, 0);
     if (objects.length === 0) {
-      const allFailed = describes > 0 && describeFailures === describes;
-      if (allFailed) {
+      // Any failed describe with nothing left to seed is a failure, not a skip: nothing was written and the
+      // failure must not be lost. "Every" describe failing only changes the wording.
+      if (describeFailures > 0) {
         const reason = scrubSecrets(messageOf(lastDescribeError));
-        log.warn(`Describe failed for every object: ${reason}`);
-        return this.createBestEffortResult('failed', `Describe failed for every object: ${reason}`, {
-          inserted: 0,
-          succeeded: 0,
-          failed: 0,
-          ...countsOf([], skipped)
-        });
+        const message =
+          describeFailures === describes
+            ? `Describe failed for every object: ${reason}`
+            : `Describe failed for ${describeFailures} of ${describes} object(s), none left to seed: ${reason}`;
+        log.warn(message);
+        return this.createBestEffortResult(
+          'failed',
+          message,
+          { inserted: 0, succeeded: 0, failed: 0, ...countsOf([], skipped) },
+          caveatsOf(skips)
+        );
       }
-      return this.createBestEffortResult('skipped', 'No seedable objects', {
-        inserted: 0,
-        succeeded: 0,
-        failed: 0,
-        ...countsOf([], skipped)
-      });
+      return this.createBestEffortResult(
+        'skipped',
+        'No seedable objects',
+        { inserted: 0, succeeded: 0, failed: 0, ...countsOf([], skipped) },
+        caveatsOf(skips)
+      );
     }
 
     const plan = planSeedOrder(objects);
@@ -237,10 +283,14 @@ export class SeedDataStep extends BaseSetupStep {
         `Not seeding ${plan.dropped.length} object(s) with a required lookup cycle or unseedable parent: ${plan.dropped.join(', ')}`
       );
 
+    // Left out on purpose: not a failure, no plan is written for it. Listed in the object counts only,
+    // so it never turns a clean run into `partial`.
+    const droppedObjects = plan.dropped.map(object => ({ object, reason: DROPPED_REASON }));
+
     const locale = await this.localeProvider(context);
     if (abort.aborted) return this.stopped(log, 0, 0);
     const byName = new Map(objects.map(o => [o.name, o]));
-    // Only planned objects are seeded; dropped ones are counted once, below.
+    // Only planned objects are seeded; dropped ones are listed as skipped, below.
     const seedable = objects.filter(o => plan.order.includes(o.name));
     const fingerprints = new Map(
       seedable.map(o => [
@@ -248,34 +298,72 @@ export class SeedDataStep extends BaseSetupStep {
         computeSeedFingerprint(o, { locale, validationRules: usage.validationRules.get(o.name) })
       ])
     );
-    const plans = new Map<string, StoredSeedPlan | undefined>();
-    for (const o of seedable) plans.set(o.name, await readPlan(o.name));
-    if (abort.aborted) return this.stopped(log, 0, 0);
-    const decisions = decideReseed({ objects: seedable, plans, fingerprints, orgId: record.orgId });
-    const decisionOf = new Map(decisions.map(d => [d.object, d]));
-
-    // Case 1 (and resumed) objects whose kept rows still wait for a deferred lookup (the last run did not set it, or it
-    // failed): the writer sets it on them in its second pass. Writes only; no records are read.
-    const relink = new Set(
-      decisions
-        .filter(
-          d =>
-            d.case === '1' &&
-            (plans.get(d.object)?.deferredReferences?.length ?? 0) > 0 &&
-            plan.deferred.some(x => x.object === d.object)
+    // Reads every stored plan again and decides each object; called once, and again under the lock.
+    const readDecisions = async () => {
+      storedPlans.clear();
+      const read = new Map<string, StoredSeedPlan | undefined>();
+      for (const o of seedable) read.set(o.name, await readPlan(o));
+      const decided = decideReseed({ objects: seedable, plans: read, fingerprints, orgId: record.orgId });
+      return {
+        plans: read,
+        decisions: decided,
+        decisionOf: new Map(decided.map(d => [d.object, d])),
+        // Case 1 (and resumed) objects whose kept rows still wait for a deferred lookup (the last run did not set
+        // it, or it failed): the writer sets it on them in its second pass. Writes only; no records are read.
+        relink: new Set(
+          decided
+            .filter(
+              d =>
+                d.case === '1' &&
+                (read.get(d.object)?.deferredReferences?.length ?? 0) > 0 &&
+                plan.deferred.some(x => x.object === d.object)
+            )
+            .map(d => d.object)
         )
-        .map(d => d.object)
-    );
+      };
+    };
+    let { plans, decisions, decisionOf, relink } = await readDecisions();
+    if (abort.aborted) return this.stopped(log, 0, 0);
 
-    if (isFullySeeded(decisions) && plan.dropped.length === 0 && relink.size === 0) {
+    const nothingToDo = () => isFullySeeded(decisions) && relink.size === 0;
+    const alreadySeeded = () => {
       log.info('Skipping data seeding - every object is already seeded in this org');
       return this.createBestEffortResult(
         'skipped',
         'Already seeded',
-        { inserted: 0, succeeded: 0, failed: 0, ...countsOf([], skipped) },
+        { inserted: 0, succeeded: 0, failed: 0, ...countsOf([], [...skipped, ...droppedObjects]) },
         caveatsOf(skips)
       );
+    };
+    if (nothingToDo()) return alreadySeeded();
+
+    // One seeding run per project at a time (concurrency only; it does not recover ids lost in a crash).
+    // Taken only once the first read says there is something to write, and the plans are read again under it,
+    // so no other run changes them between that read and the writes. A run with nothing to do takes no lock.
+    // A host that cannot lock (no exclusive write, no deleteFile) or a missing project root: no lock, seed as before.
+    if (canWritePlans) {
+      // The stale age equals the step timeout on purpose, with no grace. A run that ends normally or on a
+      // cooperative abort releases its lock in `finally`, so a grace would only matter when a request hangs.
+      // A new preview runs its earlier steps first, so it normally gets here long after any short grace, and
+      // a short grace would close almost none of the overlap. A long grace would make a quick re-preview skip
+      // seeding. The real fix is a host cancel for the seed, which is out of scope (see README, "Not supported").
+      const lock = await acquireSeedLock(pf, projectRoot, log, SEED_TIMEOUT_MS);
+      if (lock.status === 'busy') {
+        log.info(`Skipping data seeding - ${lock.reason ?? 'another preview is seeding this project'}`);
+        return this.createBestEffortResult(
+          'skipped',
+          lock.reason ?? 'Another preview is seeding this project',
+          { inserted: 0, succeeded: 0, failed: 0 },
+          caveatsOf(skips)
+        );
+      }
+      if (lock.status === 'held') held.release = lock.release;
+      if (abort.aborted) return this.stopped(log, 0, 0);
+      ({ plans, decisions, decisionOf, relink } = await readDecisions());
+      if (abort.aborted) return this.stopped(log, 0, 0);
+      if (nothingToDo()) return alreadySeeded();
     }
+
     log.info(
       `Seeding ${plan.order.length} object(s), up to ${RECORDS_PER_OBJECT} record(s) each: ${plan.order
         .map(n => `${n} (case ${decisionOf.get(n)?.case}${decisionOf.get(n)?.resume ? ', resume' : ''})`)
@@ -341,7 +429,15 @@ export class SeedDataStep extends BaseSetupStep {
           const ok = await writeSeedPlanFile(
             pf,
             projectRoot!,
-            { orgId: record.orgId, object: name, inProgress: true, records: [], deferredReferences: [] },
+            {
+              orgId: record.orgId,
+              object: name,
+              // The schema the rows are generated under: a later run resumes this plan only if it still matches.
+              fingerprint: fingerprints.get(name)!,
+              inProgress: true,
+              records: [],
+              deferredReferences: []
+            },
             log
           );
           if (ok) continue;
@@ -384,26 +480,29 @@ export class SeedDataStep extends BaseSetupStep {
             );
           },
           onObjectWritten: async written => {
+            tally.inserted += written.inserted;
+            tally.failed += written.failed;
             const seeded = byName.get(written.object);
             const decision = decisionOf.get(written.object);
             const records = decision && finalPlanRecords(decision, written);
             if (!canWritePlans || !seeded || !records) return;
             // The new fingerprint goes in last, and only when every row went through; the same write drops
-            // `inProgress`. After a failed row the plan keeps the records, and: a case 4 plan keeps the old
-            // fingerprint (the next run retries it, and old-schema rows are never reused as case 2 for the new
-            // schema); any other plan (cases 2, 3, 4b and a resumed one) stays `inProgress` with no fingerprint,
-            // so the next run tops up to RECORDS_PER_OBJECT rows. A case 1 plan never gets here: it inserts nothing.
+            // `inProgress`. After a failed row the plan keeps the records, and: a case 4 plan keeps what it had
+            // (the old fingerprint, and `inProgress` if it was left in progress), so the next run is a case 4
+            // again and old-schema rows are never reused for the new schema; any other plan (cases 2, 3, 4b and
+            // a resumed one) stays `inProgress` with the fingerprint its rows were made under (a resume only
+            // happens when that still matches), so the next run tops up to RECORDS_PER_OBJECT rows. A resumed
+            // plan only holds rows of the current schema, so stamping it stamps matching rows only.
+            // A case 1 plan never gets here: it inserts nothing.
             const keepsOld = decision.case === '4';
-            const failedRow = written.failed > 0;
+            const stored = plans.get(written.object);
+            // An aborted run is incomplete too: rows after the abort were never sent.
+            const failedRow = written.failed > 0 || abort.aborted;
             const input: SeedPlanInput = {
               orgId: record.orgId,
               object: written.object,
-              fingerprint: !failedRow
-                ? fingerprints.get(written.object)!
-                : keepsOld
-                  ? plans.get(written.object)!.fingerprint
-                  : undefined,
-              ...(failedRow && !keepsOld && { inProgress: true }),
+              fingerprint: !failedRow || !keepsOld ? fingerprints.get(written.object)! : stored?.fingerprint,
+              ...(failedRow && (keepsOld ? stored?.inProgress : true) && { inProgress: true }),
               records,
               deferredReferences: plan.deferred.filter(d => d.object === written.object)
             };
@@ -457,13 +556,23 @@ export class SeedDataStep extends BaseSetupStep {
         `Could not write the seed plan for ${planWriteFailed.join(', ')}; rows exist in the org, so the next run may add duplicates`
       );
 
+    // Plans of objects the project no longer uses. Only after a complete scan: a capped or stopped one
+    // would make a used object look unused.
+    if (canWritePlans && !usage.truncated && !abort.aborted)
+      await removeStaleSeedPlans(
+        pf,
+        projectRoot!,
+        [...usage.customObjects, ...usage.standardObjects, ...usage.definedObjects],
+        log
+      );
+
     const inserted = results.reduce((n, r) => n + r.inserted, 0);
     const updated = results.reduce((n, r) => n + r.updated, 0);
-    // Records lost to sanitizing, plus whole objects dropped for a required lookup cycle.
-    const failed = results.reduce((n, r) => n + r.failed, 0) + shortfall + plan.dropped.length * RECORDS_PER_OBJECT;
+    // Records lost to sanitizing. Objects dropped for a lookup cycle are skipped, not failed.
+    const failed = results.reduce((n, r) => n + r.failed, 0) + shortfall;
     const linked = results.reduce((n, r) => n + (r.linked ?? 0), 0);
     const linkFailed = results.reduce((n, r) => n + (r.linkFailed ?? 0), 0);
-    const objectCounts = countsOf(results, skipped);
+    const objectCounts = countsOf(results, [...skipped, ...droppedObjects]);
     if (skipped.length > 0)
       log.info(`Skipped ${skipped.length} object(s): ${skipped.map(s => `${s.object} (${s.reason})`).join('; ')}`);
     if (linked > 0 || linkFailed > 0)
@@ -503,10 +612,18 @@ export class SeedDataStep extends BaseSetupStep {
     });
   }
 
+  /** Marks the run as timed out so handleError reports the rows already inserted. */
+  protected onTimeout(context: SetupContext): void {
+    const tally = this.tallies.get(context);
+    if (tally) tally.timedOut = true;
+  }
+
   /** Never fails the run: the scrubbed reason goes to the log only and the step reports success. */
   protected handleError(error: unknown, context: SetupContext, duration: number): SetupStepResult {
     const reason = scrubSecrets(messageOf(error));
     this.log(context).warn(`Data seeding failed; continuing without sample data: ${reason} (${duration}ms)`);
+    const tally = this.tallies.get(context);
+    if (tally?.timedOut) return this.stopped(this.log(context), tally.inserted, tally.failed);
     return this.createBestEffortResult('failed', 'Data seeding failed', { succeeded: 0, failed: 0 });
   }
 }

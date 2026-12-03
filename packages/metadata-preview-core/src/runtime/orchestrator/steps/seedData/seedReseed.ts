@@ -8,10 +8,12 @@ import type { SeedWriteResult } from './seedWriter';
  *  1   same org, same fingerprint,       skip, keep ids. NEVER tops up: a completed plan is trusted as it is,
  *      plan not inProgress               so a row that failed for another reason is not retried on every preview
  *  2   other org, same fingerprint       insert the saved values (no regeneration)
- *      same org, plan left inProgress    RESUME (shown as case 1 with `resume`): the stored rows are already in
- *                                        the org, so generate only enough to reach RECORDS_PER_OBJECT in total
- *                                        (none when they are all there; the plan is just finished); no
- *                                        fingerprint check
+ *      same org, plan left inProgress    RESUME (shown as case 1 with `resume`), ONLY when the plan's fingerprint
+ *      and the same fingerprint          equals the current one: the stored rows are already in the org and match
+ *                                        the schema, so generate only enough to reach RECORDS_PER_OBJECT in total
+ *                                        (none when they are all there; the plan is just finished). An
+ *                                        inProgress plan with another (or no) fingerprint holds rows of an older
+ *                                        schema: it takes the case 4 path below
  *  3   no plan, no fingerprint, a plan   generate and insert (an inProgress plan from another org is ignored)
  *      without records, or an inProgress
  *      plan of another org
@@ -50,14 +52,18 @@ export function decideReseed(input: ReseedInput): ReseedDecision[] {
     const stored = plan?.records ?? [];
     const missing = Math.max(0, RECORDS_PER_OBJECT - stored.length);
     const sameOrg = !!plan?.orgId && plan.orgId === input.orgId;
+    const sameFingerprint = !!plan?.fingerprint && plan.fingerprint === input.fingerprints.get(object.name);
     // Resume (only here, never in case 1): a run that did not finish this object left its rows in the org, so
-    // generate just enough to reach RECORDS_PER_OBJECT in total, never a full new set.
-    if (plan?.inProgress && sameOrg)
+    // generate just enough to reach RECORDS_PER_OBJECT in total, never a full new set. Only when the rows were
+    // made under the current schema; otherwise the plan is treated like a completed one with another
+    // fingerprint (case 4: regenerate, update the stored ids, insert the rest).
+    if (plan?.inProgress && sameOrg && sameFingerprint)
       return { object: object.name, case: '1', generateCount: missing, stored, resume: true };
-    // A completed plan without records is no usable plan: a case 1 on it would seed nothing, run after run.
-    if (!plan || !plan.fingerprint || plan.inProgress || stored.length === 0)
-      return { object: object.name, case: '3', generateCount: RECORDS_PER_OBJECT, stored };
-    const sameFingerprint = plan.fingerprint === input.fingerprints.get(object.name);
+    // No usable plan: none, no records (a case 1 on it would seed nothing, run after run), an inProgress plan of
+    // another org (ignored), or a completed plan with no fingerprint. A same-org inProgress plan with rows of
+    // another schema goes on to case 4, even without a fingerprint.
+    const ignored = !plan || stored.length === 0 || (plan.inProgress ? !sameOrg : !plan.fingerprint);
+    if (ignored) return { object: object.name, case: '3', generateCount: RECORDS_PER_OBJECT, stored };
     // Case 1 never tops up, even when fewer than RECORDS_PER_OBJECT rows are stored.
     if (sameOrg && sameFingerprint) return { object: object.name, case: '1', generateCount: 0, stored };
     if (sameFingerprint) return { object: object.name, case: '2', generateCount: missing, stored };
@@ -103,7 +109,7 @@ export function buildWriteInputs(
       );
       if (fresh.length > 0) out.rows.set(d.object, fresh);
     } else if (d.case === '2') {
-      // Saved values are not re-checked against the schema: a plan file edited by hand is used as is.
+      // Saved values are the ones the plan reader kept: it already dropped keys that are not fields of the object.
       const owned = writerOwnedFields(objects.get(d.object)!);
       const saved = d.stored.map(r => Object.fromEntries(Object.entries(r.values).filter(([k]) => !owned.has(k))));
       out.rows.set(d.object, [...saved, ...fresh]);
@@ -124,7 +130,8 @@ export function buildWriteInputs(
  * The records to put in the object's plan file after the write, or undefined when
  * the file must stay as it is (nothing new was written).
  *  - a resume (the only case 1 decision that inserts): the kept records plus the new ones;
- *  - case 4: the written records plus stored ones that were not rewritten (still in the org);
+ *  - case 4: the written records plus stored ones that were not rewritten (still in the org), minus the
+ *    stored ids that were replaced because their record is gone;
  *  - other cases: the written records (new org ids).
  */
 export function finalPlanRecords(
@@ -136,7 +143,9 @@ export function finalPlanRecords(
   if (decision.case === '1') return [...decision.stored, ...written];
   if (decision.case === '4') {
     const ids = new Set(written.map(r => r.id));
-    return [...written, ...decision.stored.filter(r => !ids.has(r.id))];
+    // A stored id whose record is gone was replaced by a fresh insert (already in `written`): it leaves the plan.
+    const gone = new Set(result?.replacedIds ?? []);
+    return [...written, ...decision.stored.filter(r => !ids.has(r.id) && !gone.has(r.id))];
   }
   return written;
 }

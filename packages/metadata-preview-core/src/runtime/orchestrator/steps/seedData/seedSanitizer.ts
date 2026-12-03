@@ -16,7 +16,10 @@ function coerceNumber(value: unknown, field: SeedField): Coerced {
   const n = Number(value);
   // Past 2^53, JSON.parse already rounded it, so distinct values may have collapsed.
   if (!Number.isFinite(n) || !Number.isSafeInteger(Math.trunc(n))) return INVALID;
-  if (field.kind === 'int') return Math.round(n);
+  if (field.kind === 'int') {
+    const rounded = Math.round(n);
+    return field.precision !== undefined && String(Math.abs(rounded)).length > field.precision ? INVALID : rounded;
+  }
   const scale = field.scale ?? 2;
   const rounded = Number(n.toFixed(scale));
   if (field.precision !== undefined) {

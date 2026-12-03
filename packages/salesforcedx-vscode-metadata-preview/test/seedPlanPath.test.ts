@@ -1,11 +1,13 @@
 import * as fs from 'node:fs';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
-import { createSeedPlanMatcher, isSeedPlanPath } from '../src/seedPlanPath';
-
-jest.mock('@salesforce/metadata-preview-core', () => ({ SEED_PLAN_DIR: '.seed-plan' }));
+import { SEED_PLAN_DIR, createSeedPlanMatcher, isSeedPlanPath } from '../src/seedPlanPath';
 
 describe('isSeedPlanPath', () => {
+  it('uses the .seed-plan folder name', () => {
+    expect(SEED_PLAN_DIR).toBe('.seed-plan');
+  });
+
   const root = '/ws/proj';
   it.each([
     ['/ws/proj/.seed-plan/Account.json', true],
@@ -98,6 +100,19 @@ describe('isSeedPlanPath', () => {
     const m = createSeedPlanMatcher(() => link);
     expect(m.isSeedPlan(path.join(link, '.seed-plan', 'a'))).toBe(true);
     expect(m.isSeedPlan(path.join(real, '.seed-plan', 'a'))).toBe(false);
+  });
+
+  it('tries the real path again after it was rejected', async () => {
+    const realPath = jest
+      .fn<Promise<string>, [string]>()
+      .mockRejectedValueOnce(new Error('ENOENT'))
+      .mockImplementation(async p => fs.realpathSync(p));
+    const m = createSeedPlanMatcher(() => link, realPath);
+    await m.prime();
+    expect(m.isSeedPlan(path.join(real, '.seed-plan', 'a'))).toBe(false);
+    await m.prime();
+    expect(realPath).toHaveBeenCalledTimes(2);
+    expect(m.isSeedPlan(path.join(real, '.seed-plan', 'a'))).toBe(true);
   });
 
   it('falls back to the raw root when the real path cannot be resolved', async () => {

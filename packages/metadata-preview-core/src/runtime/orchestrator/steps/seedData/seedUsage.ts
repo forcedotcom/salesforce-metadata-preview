@@ -1,7 +1,7 @@
-import * as nodePath from 'node:path';
 import { ComponentSet, SourceComponent, VirtualTreeContainer } from '@salesforce/source-deploy-retrieve';
 import { ILogger } from '../../../../sdk/logger';
 import { IProjectFiles } from '../../../../sdk/projectFiles';
+import { scrubSecrets } from '../../../utils/utils';
 import { isApiName } from './seedNames';
 import {
   EXTRACTORS,
@@ -152,6 +152,8 @@ export interface ProjectUsage {
    * and when describe fails the writes fail too.
    */
   objectUseCounts: ReadonlyMap<string, number>;
+  /** True when the scan stopped early on its time budget or a file/component cap, so the result may be partial. */
+  truncated: boolean;
   /** Objects the project uses that cannot be seeded, with the reason. Lowercased names, sorted. */
   unseedable?: Array<{ name: string; reason: string }>;
   /** Per object, the validation rules found in local `.validationRule-meta.xml` files. */
@@ -207,20 +209,25 @@ const BUNDLE_FILE_RE = /\.(js|ts|html|cmp|app|design)$/;
 /** Max concurrent file reads in one scan. */
 export const MAX_CONCURRENT_READS = 16;
 /** Files larger than this (xml, content, bundle code) are skipped; generated or minified blobs are not worth parsing. */
-export const MAX_FILE_BYTES = 1024 * 1024;
+export const MAX_FILE_BYTES = 5 * 1024 * 1024;
+/** Files larger than this are listed in one summary warning per scan (read if within MAX_FILE_BYTES, skipped if over). */
+export const LARGE_FILE_WARN_BYTES = 2 * 1024 * 1024;
+/** Wall-clock budget for one whole scan. Past it the scan stops and keeps what it has (best-effort). */
+export const SCAN_TIME_BUDGET_MS = 5_000;
 
-/** Run async tasks with at most `limit` in flight. */
-function createLimiter(limit: number): <T>(task: () => Promise<T>) => Promise<T> {
+/** Run async tasks with at most `limit` in flight. A freed slot passes straight to the next waiter. */
+export function createLimiter(limit: number): <T>(task: () => Promise<T>) => Promise<T> {
   let active = 0;
   const waiting: Array<() => void> = [];
   return async <T>(task: () => Promise<T>): Promise<T> => {
     if (active >= limit) await new Promise<void>(resolve => waiting.push(resolve));
-    active++;
+    else active++;
     try {
       return await task();
     } finally {
-      active--;
-      waiting.shift()?.();
+      const next = waiting.shift();
+      if (next) next();
+      else active--;
     }
   };
 }
@@ -249,8 +256,10 @@ function createReader(
   projectFiles: IProjectFiles,
   roots: readonly string[],
   shared: ReadonlySet<string>,
+  largeFiles: string[],
   logger?: ILogger,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  overBudget?: () => boolean
 ): { read: (path: string) => Promise<string>; release: (path: string) => void } {
   const cache = new Map<string, Promise<string>>();
   let warnedNoGuards = false;
@@ -271,7 +280,7 @@ function createReader(
     ).then(real => [...roots, ...real]));
   const load = (path: string): Promise<string> =>
     limit(async () => {
-      if (signal?.aborted) return '';
+      if (signal?.aborted || overBudget?.()) return '';
       // Fail closed: the size and containment guards need statPath, realPath and isPathInside. A host
       // without them gets no file reads (metadata-declared objects are still found).
       const isInside = projectFiles.isPathInside?.bind(projectFiles);
@@ -296,9 +305,10 @@ function createReader(
         // Size the real file: a link to a huge file must not look tiny.
         const stat = await projectFiles.statPath(target);
         if (!stat) return '';
-        if (stat.size > MAX_FILE_BYTES) {
-          logger?.warn(`Skipping ${path} for seed usage: ${stat.size} bytes exceeds ${MAX_FILE_BYTES}`);
-          return '';
+        if (stat.size > LARGE_FILE_WARN_BYTES) {
+          const skipped = stat.size > MAX_FILE_BYTES;
+          largeFiles.push(`${path} (${stat.size} bytes, ${skipped ? 'skipped' : 'read'})`);
+          if (skipped) return '';
         }
         return await projectFiles.readFile!(target);
       } catch {
@@ -340,28 +350,34 @@ function pathsFor(c: SourceComponent, needs: Need | Need[]): string[] {
 const CONTENT_META = /\.(cls|trigger|page|component)-meta\.xml$/;
 const RESOURCE_META = /\.resource-meta\.xml$/;
 
+// Host paths are host-native (`/` or `\\`), so core reads them as strings and never through node:path.
+// Set and map keys use `/` only; paths handed back to the host are never rewritten.
+const SEPARATORS = /[\\/]+/;
+const slashed = (p: string): string => p.split(SEPARATORS).join('/');
+
 /**
  * Drop `-meta.xml` files of the common content types whose content file was filtered out (e.g. an
  * escaping symlink). SDR throws on those. This is only a cheap pre-filter: any other orphan is
  * handled by the per-directory retry in `enumerate`, so this list does not need to grow.
  */
-function dropOrphanMeta(files: string[], logger?: ILogger): string[] {
-  const set = new Set(files);
+export function dropOrphanMeta(files: string[], logger?: ILogger): string[] {
+  const set = new Set(files.map(slashed));
   // Static resource content has any extension or is a folder: collect each file's stem
   // (`dir/X` for `dir/X.ext`) and every ancestor directory once, instead of scanning all files per resource.
   const stems = new Set<string>();
   for (const f of files) {
     if (RESOURCE_META.test(f)) continue;
-    const dir = nodePath.dirname(f);
-    const base = nodePath.basename(f);
+    const key = slashed(f);
+    const slash = key.lastIndexOf('/');
+    const base = key.slice(slash + 1);
     const dot = base.indexOf('.');
-    stems.add(nodePath.join(dir, dot > 0 ? base.slice(0, dot) : base));
-    for (let d = dir; nodePath.dirname(d) !== d; d = nodePath.dirname(d)) stems.add(d);
+    stems.add(key.slice(0, slash + 1) + (dot > 0 ? base.slice(0, dot) : base));
+    for (let i = slash; i > 0; i = key.lastIndexOf('/', i - 1)) stems.add(key.slice(0, i));
   }
   const kept = files.filter(f => {
-    const base = f.slice(0, -'-meta.xml'.length);
+    const base = slashed(f).slice(0, -'-meta.xml'.length);
     if (CONTENT_META.test(f)) return set.has(base);
-    if (RESOURCE_META.test(f)) return stems.has(nodePath.normalize(base.replace(/\.resource$/, '')));
+    if (RESOURCE_META.test(f)) return stems.has(base.replace(/\.resource$/, ''));
     return true;
   });
   if (kept.length !== files.length)
@@ -381,7 +397,7 @@ const fromTree = (fsPaths: string[], files: string[]): SourceComponent[] =>
  * (a warning names it). Files sitting directly in this directory are retried as a group.
  * `knownError` skips the first attempt when the caller already saw it fail.
  */
-function resolveDir(dir: string, files: string[], logger?: ILogger, knownError?: unknown): SourceComponent[] {
+export function resolveDir(dir: string, files: string[], logger?: ILogger, knownError?: unknown): SourceComponent[] {
   let error = knownError;
   if (error === undefined) {
     try {
@@ -390,32 +406,38 @@ function resolveDir(dir: string, files: string[], logger?: ILogger, knownError?:
       error = e;
     }
   }
+  // Every file here is inside `dir` (the host's containment rule), so what follows the `dir` prefix is relative.
+  // A sub-directory is named by slicing the file's own path, so it keeps the host's spelling and separator.
   const children = new Map<string, string[]>();
   const direct: string[] = [];
   for (const f of files) {
-    const [first, ...rest] = nodePath.relative(dir, f).split(/[\\/]/);
+    const rel = f.slice(dir.length);
+    const lead = /^[\\/]*/.exec(rel)![0];
+    const [first, ...rest] = rel.slice(lead.length).split(SEPARATORS);
     if (rest.length === 0) direct.push(f);
-    else children.set(first, [...(children.get(first) ?? []), f]);
+    else {
+      const child = f.slice(0, dir.length + lead.length + first.length);
+      children.set(child, [...(children.get(child) ?? []), f]);
+    }
   }
   if (children.size === 0) {
-    logger?.warn(`Skipping ${dir} for seed usage: could not resolve its source (${String(error)})`);
+    logger?.warn(`Skipping ${dir} for seed usage: could not resolve its source (${scrubSecrets(String(error))})`);
     return [];
   }
-  const found = [...children].flatMap(([name, group]) => resolveDir(nodePath.join(dir, name), group, logger));
+  const found = [...children].flatMap(([child, group]) => resolveDir(child, group, logger));
   if (direct.length > 0) {
     try {
       found.push(...fromTree(direct, direct));
     } catch (e) {
-      logger?.warn(`Skipping ${direct.length} file(s) directly in ${dir} for seed usage: ${String(e)}`);
+      logger?.warn(`Skipping ${direct.length} file(s) directly in ${dir} for seed usage: ${scrubSecrets(String(e))}`);
     }
   }
   return found;
 }
 
 /**
- * Enumerate source components. With a host `listFiles`, SDR reads the tree we
- * give it (so virtual or non-Node file systems work); otherwise SDR uses node
- * fs. Either way SDR still reads `.forceignore` through node fs.
+ * Enumerate source components. SDR reads the tree built from the host's `listFiles`
+ * (so virtual or non-Node file systems work). SDR still reads `.forceignore` through node fs.
  *
  * The virtual tree (`VirtualTreeContainer.fromFilePaths`) reads every file's contents as
  * empty, so SDR cannot resolve the children of non-decomposed types (Workflow,
@@ -424,48 +446,35 @@ function resolveDir(dir: string, files: string[], logger?: ILogger, knownError?:
  */
 function enumerate(
   fsPaths: string[],
-  allFiles: string[] | undefined,
+  allFiles: string[],
   isPathInside: (root: string, file: string) => boolean,
   logger?: ILogger
 ): SourceComponent[] {
-  if (allFiles) {
-    const files = dropOrphanMeta(allFiles, logger);
-    // VirtualTreeContainer only creates directories that contain a listed file, and
-    // fromSource throws on a root it does not know. An empty root (or one emptied by
-    // MAX_SCAN_FILES) must not lose the whole scan, so pass only roots with files.
-    const withFiles = fsPaths.filter(root => files.some(f => isPathInside(root, f)));
-    const dropped = fsPaths.filter(root => !withFiles.includes(root));
-    if (dropped.length > 0) logger?.debug(`Skipping source roots with no listed files: ${dropped.join(', ')}`);
-    if (withFiles.length === 0) return [];
-    try {
-      return fromTree(withFiles, files);
-    } catch (error) {
-      logger?.debug(`Source resolution failed (${String(error)}); retrying per source root and directory`);
-      return withFiles.flatMap(root =>
-        resolveDir(
-          root,
-          files.filter(f => isPathInside(root, f)),
-          logger,
-          withFiles.length === 1 ? error : undefined
-        )
-      );
-    }
-  }
+  const files = dropOrphanMeta(allFiles, logger);
+  // VirtualTreeContainer only creates directories that contain a listed file, and
+  // fromSource throws on a root it does not know. An empty root (or one emptied by
+  // MAX_SCAN_FILES) must not lose the whole scan, so pass only roots with files.
+  const withFiles = fsPaths.filter(root => files.some(f => isPathInside(root, f)));
+  const dropped = fsPaths.filter(root => !withFiles.includes(root));
+  if (dropped.length > 0) logger?.debug(`Skipping source roots with no listed files: ${dropped.join(', ')}`);
+  if (withFiles.length === 0) return [];
   try {
-    return ComponentSet.fromSource(fsPaths).getSourceComponents().toArray().flatMap(walk);
+    return fromTree(withFiles, files);
   } catch (error) {
-    // Without a host file list there is no tree to split; retry per source root so one bad root costs only itself.
-    if (fsPaths.length < 2) throw error;
-    return fsPaths.flatMap(root => {
-      try {
-        return ComponentSet.fromSource([root]).getSourceComponents().toArray().flatMap(walk);
-      } catch (e) {
-        logger?.warn(`Skipping ${root} for seed usage: could not resolve its source (${String(e)})`);
-        return [];
-      }
-    });
+    logger?.debug(`Source resolution failed (${scrubSecrets(String(error))}); retrying per source root and directory`);
+    return withFiles.flatMap(root =>
+      resolveDir(
+        root,
+        files.filter(f => isPathInside(root, f)),
+        logger,
+        withFiles.length === 1 ? error : undefined
+      )
+    );
   }
 }
+
+/** Object definition files; when a tree is over the cap these are scanned first. By file name only, so a `.cls` under an `objects/` folder is not one. */
+export const isObjectFile = (f: string): boolean => /\.(?:object-meta\.xml|field-meta\.xml|object)$/.test(f);
 
 const emptyUsage = (): ProjectUsage => ({
   customObjects: [],
@@ -473,6 +482,7 @@ const emptyUsage = (): ProjectUsage => ({
   definedObjects: [],
   fieldsInUse: new Map(),
   objectUseCounts: new Map(),
+  truncated: false,
   validationRules: new Map(),
   flowLabels: new Map(),
   components: new Map()
@@ -496,8 +506,8 @@ const emptyUsage = (): ProjectUsage => ({
  * several components stay cached until their last user is done). What an
  * extractor finds is recorded per component and applied in component order, so
  * the result does not depend on read timing. At most {@link MAX_SCAN_FILES}
- * files and components are looked at. When `signal` aborts, the scan stops and
- * returns what it has.
+ * files and components are looked at. When `signal` aborts, or the scan runs
+ * past {@link SCAN_TIME_BUDGET_MS}, the scan stops and returns what it has.
  */
 export async function scanProjectUsage(
   fsPaths: string[],
@@ -505,6 +515,12 @@ export async function scanProjectUsage(
   logger?: ILogger,
   signal?: AbortSignal
 ): Promise<ProjectUsage> {
+  // The time budget starts after file enumeration (listFiles and the SDR scan), so a slow host listing
+  // cannot eat into the reading budget and make the result vary from run to run.
+  let deadline = Infinity;
+  let timedOut = false;
+  let capped = false;
+  const overBudget = (): boolean => (timedOut ||= Date.now() > deadline);
   const names = new Set<string>();
   const defined = new Set<string>();
   const fields = new Map<string, Set<string>>();
@@ -557,38 +573,45 @@ export async function scanProjectUsage(
   let components: SourceComponent[] = [];
   if (signal?.aborted) return emptyUsage();
   try {
-    let files: string[] | undefined;
-    // Grouping listed files by root needs the host's containment rule; without it use SDR's node-fs scan.
-    if (projectFiles.listFiles && projectFiles.isPathInside) {
-      try {
-        // One past the cap, so a tree that exceeds it is still detected (and warned about) below.
-        files = await projectFiles.listFiles(fsPaths, MAX_SCAN_FILES + 1);
-      } catch (error) {
-        logger?.warn(`Could not list project files; falling back to the default scan: ${String(error)}`);
-      }
+    // The host decides which files exist and how paths nest: no host listing, no scan (best-effort).
+    if (!projectFiles.listFiles || !projectFiles.isPathInside) {
+      logger?.warn('Skipping seed usage: the host has no listFiles/isPathInside to list project files');
+      return emptyUsage();
     }
-    if (files && files.length > MAX_SCAN_FILES) {
+    let files: string[];
+    try {
+      // One past the cap, so a tree that exceeds it is still detected (and warned about) below.
+      files = await projectFiles.listFiles(fsPaths, MAX_SCAN_FILES + 1);
+    } catch (error) {
+      logger?.warn(`Could not list project files; skipping seed usage: ${scrubSecrets(String(error))}`);
+      return emptyUsage();
+    }
+    if (signal?.aborted) return emptyUsage();
+    if (files.length > MAX_SCAN_FILES) {
       logger?.warn(
         `Project has more than ${MAX_SCAN_FILES} files; scanning only ${MAX_SCAN_FILES} for seed usage (object folders first, then by path)`
       );
       // Objects and their fields matter most, so they go first; the rest is cut in path order.
-      const isObjectFile = (f: string): boolean => nodePath.normalize(f).split(nodePath.sep).includes('objects');
+      capped = true;
+      // Sorted on the `/` form so the order (and so the cut) is the same on every OS.
       files = files
-        .map(f => ({ f, rank: isObjectFile(f) ? 0 : 1 }))
-        .sort((a, b) => a.rank - b.rank || (a.f < b.f ? -1 : a.f > b.f ? 1 : 0))
+        .map(f => ({ f, s: slashed(f), rank: isObjectFile(f) ? 0 : 1 }))
+        .sort((a, b) => a.rank - b.rank || (a.s < b.s ? -1 : a.s > b.s ? 1 : 0))
         .slice(0, MAX_SCAN_FILES)
         .map(x => x.f);
     }
-    components = enumerate(fsPaths, files, projectFiles.isPathInside?.bind(projectFiles) ?? (() => false), logger);
+    components = enumerate(fsPaths, files, projectFiles.isPathInside.bind(projectFiles), logger);
     if (components.length > MAX_SCAN_FILES) {
       logger?.warn(
         `Project has ${components.length} components; scanning only the first ${MAX_SCAN_FILES} for seed usage`
       );
       components = components.slice(0, MAX_SCAN_FILES);
+      capped = true;
     }
   } catch (error) {
-    logger?.warn(`Could not scan project source for seed usage: ${String(error)}`);
+    logger?.warn(`Could not scan project source for seed usage: ${scrubSecrets(String(error))}`);
   }
+  deadline = Date.now() + SCAN_TIME_BUDGET_MS;
 
   // Which paths more than one component needs: only those stay cached (a CustomObject file shared with its fields).
   const wanted = components.map(c => {
@@ -598,11 +621,21 @@ export async function scanProjectUsage(
   const refs = new Map<string, number>();
   for (const paths of wanted) for (const p of paths) refs.set(p, (refs.get(p) ?? 0) + 1);
   const shared = new Set([...refs].filter(([, n]) => n > 1).map(([p]) => p));
-  const { read: readPath, release } = createReader(projectFiles, fsPaths, shared, logger, signal);
+  const largeFiles: string[] = [];
+  const { read: readPath, release } = createReader(
+    projectFiles,
+    fsPaths,
+    shared,
+    largeFiles,
+    logger,
+    signal,
+    overBudget
+  );
   const xmlCache = new SharedCache<XmlNode | undefined>(shared);
 
   // Per component: read, extract into a list of recorded changes, drop the text. Applied in component order below.
   const recorded: Array<Array<() => void>> = components.map(() => []);
+  let scanned = 0;
   // Waves, not one closure per component: an abort stops the next wave from being queued.
   const scanComponent = async (component: SourceComponent, i: number): Promise<void> => {
     const extractor = EXTRACTORS[component.type.name];
@@ -610,10 +643,11 @@ export async function scanProjectUsage(
     let texts = new Map<string, string>();
     // Abort checks sit inside the try so the finally always runs and shared refcounts are released.
     try {
-      if (signal?.aborted) return;
+      if (signal?.aborted || overBudget()) return;
       if (!extractor || extractor.needs === 'none') return;
       await Promise.all(paths.map(async p => texts.set(p, await readPath(p))));
-      if (signal?.aborted) return;
+      if (signal?.aborted || overBudget()) return;
+      scanned++;
       const events = recorded[i];
       const record = (target: Use): Use => ({
         object: n => void events.push(() => target.object(n)),
@@ -679,9 +713,15 @@ export async function scanProjectUsage(
       }
     }
   };
-  for (let start = 0; start < components.length && !signal?.aborted; start += SCAN_WAVE) {
+  for (let start = 0; start < components.length && !signal?.aborted && !overBudget(); start += SCAN_WAVE) {
     await Promise.all(components.slice(start, start + SCAN_WAVE).map((c, k) => scanComponent(c, start + k)));
   }
+  if (largeFiles.length)
+    logger?.warn(`Large files in seed usage scan (${largeFiles.length}): ${largeFiles.join(', ')}`);
+  if (timedOut)
+    logger?.warn(
+      `Seed usage scan ran past its ${SCAN_TIME_BUDGET_MS} ms time budget; scanned ${scanned} of ${components.length} components, the rest are skipped`
+    );
   components.forEach((component, i) => {
     if (component.type.name === 'CustomObject') {
       const key = addObject(component.fullName);
@@ -711,6 +751,7 @@ export async function scanProjectUsage(
     definedObjects: sorted.filter(n => defined.has(n)),
     fieldsInUse: fields,
     objectUseCounts: useCounts,
+    truncated: timedOut || capped,
     unseedable: sorted.flatMap(name => {
       const reason = UNSEEDABLE_STANDARD_OBJECTS.get(name);
       return reason ? [{ name, reason }] : [];

@@ -24,7 +24,7 @@ import {
   type HandOffOutcome
 } from './agentforceVibes/vibesFixClient';
 import { toWorkspacePath } from './agentforceVibes/workspacePath';
-import { CONFIG_SECTION, FIX_WITH_VIBES_SETTING } from './constants/constants';
+import { CONFIG_SECTION, FIX_WITH_VIBES_SETTING, SEED_DATA_SETTING } from './constants/constants';
 import { CoreExtensionService } from './services/coreExtensionService';
 import { VSCodeTelemetryProvider } from './telemetry/vscodeTelemetryProvider';
 import { TelemetryEvent } from './telemetry/sanitize';
@@ -53,6 +53,13 @@ let telemetry: ITelemetry | undefined;
  */
 const isFixWithVibesEnabled = (): boolean =>
   vscode.workspace.getConfiguration(CONFIG_SECTION).get<boolean>(FIX_WITH_VIBES_SETTING, false);
+
+/**
+ * Whether sample-data seeding is on, from the `salesforce.metadataPreview.seedDataEnabled`
+ * setting (default `true`). Read per preview so a toggle applies to the next run.
+ */
+const isSeedDataEnabled = (): boolean =>
+  vscode.workspace.getConfiguration(CONFIG_SECTION).get<boolean>(SEED_DATA_SETTING, true);
 
 /**
  * A stable, non-identifying project key: the SHA-256 of the open workspace
@@ -553,7 +560,7 @@ export function activate(context: vscode.ExtensionContext): void {
               const startedAt = Date.now();
               const run = ++runsStarted;
               try {
-                const retryResult = await engine.preview({ filePath });
+                const retryResult = await engine.preview({ filePath, seedData: { enabled: isSeedDataEnabled() } });
                 // Record completion AFTER the handoff (see the command path): a
                 // rejecting ok-branch handoff must not leave a successful
                 // completion for a preview the user never reached.
@@ -583,7 +590,7 @@ export function activate(context: vscode.ExtensionContext): void {
 
           const startedAt = Date.now();
           const run = ++runsStarted;
-          const result = await engine.preview({ filePath });
+          const result = await engine.preview({ filePath, seedData: { enabled: isSeedDataEnabled() } });
           // Record the terminal outcome AFTER the browser handoff, not before:
           // the ok-branch's `simpleBrowser.show` can reject, and emitting first
           // would leave a `status:'ok'` completion for a preview the user never

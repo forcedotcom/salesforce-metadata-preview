@@ -1,3 +1,5 @@
+import { SeedDataOptions } from '../../../sdk/seedDataOptions';
+
 /**
  * Default timeout for setup steps (5 minutes)
  */
@@ -56,25 +58,8 @@ export interface AssignPermissionsConfig extends BaseStepConfig {
   excludedPermsets?: string[];
 }
 
-/** Configuration for the seed-data step. */
-export interface SeedDataConfig extends BaseStepConfig {
-  /**
-   * Set to `false` to turn seeding off for this run. Default true. Checked in
-   * the step's `shouldExecute`, so the step is skipped and the preview carries on.
-   */
-  enabled?: boolean;
-
-  /**
-   * Cap on objects described and seeded. Default 200. Required parents of a
-   * seeded object are pulled in. They are exempt from this cap and count toward
-   * the describe budget (3 x this value). That pull is the only
-   * org fetch for objects the project does not reference, and it is minimal:
-   * describe only, required lookups only (never optional ones), never setup
-   * objects (User, Group, ...), and parents of parents only while they stay
-   * required.
-   */
-  maxObjects?: number;
-}
+/** Configuration for the seed-data step. The host-settable part is {@link SeedDataOptions}. */
+export interface SeedDataConfig extends BaseStepConfig, SeedDataOptions {}
 
 /** Configuration for the get-or-create-org step. */
 export interface GetOrCreateOrgConfig extends BaseStepConfig {}
