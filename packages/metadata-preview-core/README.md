@@ -29,60 +29,25 @@ it to seed preview-org UI as "openable" cheaply; it sits alongside `markDirty()`
 
 The runtime classes (`OrgManager`, `PreviewOrchestrator`, the steps, `OrgUtilsImpl`, `createOrg`, `PluginManager`) are intentionally not part of the public surface — hosts only need the `PreviewEngine` constructor and the interfaces above. `OrgManager` now exposes `hasValidPreviewOrg()` as a network-free query backing the engine method above.
 
-## Seed data: object and field name casing
+## Seed data: scan and describe
 
-Salesforce object and field API names are case-insensitive. The seed-data step lowercases all names internally, so `FROM account` in Apex and `referenceTo: ['Account']` in a describe resolve to the same object.
+- After a deploy, the seed step finds the objects and fields the project uses (from source only), then describes them in the preview org.
+- Object and field API names are case-insensitive; the step treats them that way.
+- `fieldsInUse` narrows the fields of standard objects and of custom objects the project does not define. Required and identity fields are always kept. Objects the project defines keep every described field.
+- A required lookup pulls its target object in, even past `maxObjects`. If the target cannot be seeded, the object is dropped and reported as skipped.
+- A host turns seeding off with `preview({ seedData: { enabled: false } })`. `maxObjects` must be a whole number (default 200); 0 or less seeds nothing. The most-used objects are kept first.
+- Setup and system objects, custom settings, and objects with a `__` suffix other than `__c` are never seeded.
+- Apex test classes add no objects or fields. Dynamic SOQL/SOSL is read like static queries.
+- Big projects: the scan reads at most 50,000 files and stops at a time budget. `ProjectUsage.truncated` is true when it was cut short.
+- Security metadata (Profile, PermissionSet, MutingPermissionSet) never adds a seed target. It only adds field permissions for objects found elsewhere.
 
-There is no local fallback: seeding runs after a successful deploy, so describe is the source of truth. `fieldsInUse` narrows the fields of standard objects and of custom objects the project does not define (required and identity fields are always kept). Objects the project defines keep every described field.
+### Host contract
 
-Lowercased structures:
+Optional `IProjectFiles` members the seed scan uses. Without them the scan finds nothing and seeding does nothing (it is best-effort).
 
-- `ProjectUsage`: `customObjects`, `standardObjects`, `definedObjects`, and the keys of `fieldsInUse` (field names too).
-- `BLOCKED_STANDARD_OBJECTS`; `seedObjectKind` compares case-insensitively.
-- `buildSeedObjects`: describe queue, `tried`, `seedSet`, required-parent targets.
-- `SeedObject.name`, `SeedReference.target` and planner node keys (`planSeedOrder`).
-
-Describe, insert and SOQL accept any case. Field names of described objects keep describe casing.
-
-## Seed data: required lookups and describe budget
-
-- A required lookup pulls its target into the seed set (describe + include), even past `maxObjects`, transitively and cycle-safe. If it cannot (target not createable, describe failed, setup object such as User/Group, cycle), the object is dropped, dependents cascade, and all are listed in `plan.dropped`. Dropped objects must be reported as failed by the writer.
-- Polymorphic lookups use one rule (`lookupTarget`): first target already in the set, else first seedable target, else `referenceTo[0]`.
-- Seeding can be turned off by a host with `preview({ seedData: { enabled: false } })`. `maxObjects` must be a whole number; anything else (NaN, 2.5, Infinity, undefined) uses the default of 200, and 0 or less seeds nothing.
-- The object cap keeps the most-used objects (use counts from the scan, name breaks ties). Required parents are exempt from the cap, up to a ceiling of 50.
-- Step telemetry carries an `outcome` plus `succeeded` and `failed` counters.
-- Describes are budgeted at `DESCRIBE_BUDGET_FACTOR` (3) x `maxObjects`. Every attempted describe counts, including failed and non-createable ones. At the limit describing stops with one warning. Pulled required parents count toward the budget, not the `maxObjects` cap (they are exempt from it).
-- After the describe loop, a required polymorphic lookup whose chosen target was never described is retried once against its other `referenceTo` candidates, so the child is not dropped needlessly.
-- `buildSeedObjects` and `scanProjectUsage` take an optional `AbortSignal`. The scan stops before reading, and describing stops between waves; what is done so far is returned. A scan looks at most `MAX_SCAN_FILES` (50,000) files and components, with a logged warning.
-- Scan memory: each component is read, extracted and dropped. Only paths used by several components (a CustomObject file and its fields) stay cached. Results are applied in component order, so they do not depend on read timing.
-- `maxObjects <= 0` seeds nothing and logs no cap warning, and an abort logs no cap warning.
-- Apex test classes (`@IsTest` at class or method level, any case, or `testMethod`) add no objects or fields to usage.
-- Apex scan masks first: `//` and block comments are blanked, and so is the content of string literals, except dynamic SOQL/SOSL (arguments of `Database.query` and friends, or text starting with `SELECT`/`FIND`), which is read like static queries. `@IsTest` detection runs on the masked text.
-- Apex scan: the closing `]` of a static SOQL query skips quoted strings and balances inner brackets (`:ids[0]`). SOSL `[FIND ... RETURNING Obj(Field), Obj2]` adds the objects and fields. Bracket matching is capped for adversarial input.
-
-### Seed safety rules
-
-- `BLOCKED_STANDARD_OBJECTS` covers setup and system objects: email senders (OrgWideEmailAddress, EmailTemplate, CollaborationGroup, ...), code and metadata (ApexClass, ...), access (Profile, PermissionSet\*, UserRole, ...), territories and sites, folders and content libraries, and platform-owned jobs and logs. Names with `__` that do not end in `__c` (`__mdt`, `__e`, `__b`, `__x`, `__Share`, `__History`, `__Feed`, `__ChangeEvent`, `__Tag`) are always excluded.
-- Custom settings are never seeded. Describe sets `customSetting: true`; `buildSeedObjects` skips them (info log). A custom setting that is a required parent counts as absent, so the planner drops its dependents.
-
-### Extractor loading
-
-- Each extractor declares `needs: 'xml' | 'content' | 'bundle' | 'none'`. The scan loads only those paths.
-- The extractor is looked up first. Types without one (StaticResource, CustomLabels, docs, images) are never read and never walked.
-- One scan-wide read cache keyed by path (shared promises) and one parsed-XML cache. Only paths used by several components stay cached; a parent file shared by many children (Workflow, SharingRules) is read and parsed once, and a malformed file logs once. Other files are dropped after use.
-- Reads run with a concurrency of 16.
-- If `statPath` exists, files over 2 MiB are listed in one summary warning per scan (path, size, `read` or `skipped`); files over 5 MiB are skipped. `statPath` is lstat-style, so a symlink is resolved with `realPath` and its target is sized. Without `realPath` (or if it fails) the linked file is skipped.
-- Not done: skipping children of Workflow-like parents. Children still get walked.
-- A host without `statPath` and `realPath` gets no file reads (fails closed). The VS Code host provides both.
-- An SDR failure skips only the failing directory, not the whole scan.
-
-### Host contract: `listFiles`
-
-`IProjectFiles.listFiles?(roots: string[], limit?: number): Promise<string[]>` is optional. It returns all file paths (recursive, files only) under the roots. When present, the seed scan builds an SDR `VirtualTreeContainer` from it, so virtual workspaces and hosts with their own file system work. When absent (or it rejects), the scan logs a warning and finds nothing: seeding is best-effort. SDR still reads `.forceignore` through node fs. `IProjectFiles.isPathInside?(root, file): boolean` is the host's containment rule (separators, drive letters, case). The seed scan needs it to group listed files by root and to keep reads inside the source roots. When absent, the scan logs a warning and finds nothing. Core reads host paths as strings (either `/` or `\`) and never rewrites the ones it hands back. Hosts should skip `node_modules`, `.git`, `.sfdx`, `.sf`, `staticresources` and `*.min.js`, stay inside the roots and guard against symlink loops. The seed scan passes `limit = MAX_SCAN_FILES + 1`: stop walking once `limit` files are collected, in a deterministic order. The VS Code host walks breadth first (roots in the order given, then each level's directories in discovery order, entries of one directory sorted by name), so shallower files win under a cap, except that `objects` folders (with their object folders and `fields`) are walked first so object files survive the cap. Over the cap, the scan ranks files named `*.object-meta.xml`, `*.field-meta.xml` or `*.object` first; the VS Code walk lists only those names early from `objects` folders. Symlinked files are read only when their real target is inside a scanned source root.
-
-The scan passes SDR only the roots that have at least one listed file, and returns an empty usage when none do. `VirtualTreeContainer.fromFilePaths` creates only directories that contain a listed file, and `ComponentSet.fromSource` throws on a root it does not know. An empty root (or one emptied by the 50,000-file cap) would otherwise lose the whole scan.
-
-Security metadata (Profile, PermissionSet, MutingPermissionSet) is deferred: it never adds a seed target. The scan collects its object and field permissions separately and, at the end, merges only the fields for objects other extractors already found. The rest are dropped (logged at debug).
+- `listFiles?(roots, limit?)`: all file paths (recursive, files only) under the roots. Skip `node_modules`, `.git`, `.sfdx`, `.sf`, `staticresources` and `*.min.js`, stay inside the roots, and guard against symlink loops. Stop at `limit` in a stable order.
+- `isPathInside?(root, file)`: the host's path rule (separators, drive letters, case).
+- `readFile?`, `statPath?`, `realPath?`: read files inside the scanned roots. Large files are skipped.
 
 ## License
 
