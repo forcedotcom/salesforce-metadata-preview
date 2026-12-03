@@ -13,7 +13,9 @@ import { StepName } from './steps/stepNameEnum';
 import { GetOrCreateOrgStep } from './steps/getOrCreateOrg';
 import { DeployMetadataStep } from './steps/deployMetadata';
 import { AssignPermissionsStep } from './steps/assignPermissions';
+import { SeedDataStep } from './steps/seedData';
 import { StagePlanner } from './stagePlanner';
+import { messageOf } from '../utils/utils';
 
 /**
  * Handle returned by `setupPreviewOrg`: the connection to the prepared
@@ -133,6 +135,7 @@ export class PreviewOrchestrator {
     this.stepRegistry.register(new GetOrCreateOrgStep(this.orgManager));
     this.stepRegistry.register(new DeployMetadataStep());
     this.stepRegistry.register(new AssignPermissionsStep());
+    this.stepRegistry.register(new SeedDataStep());
   }
 
   getStepRegistry(): SetupStepRegistry {
@@ -227,6 +230,12 @@ export class PreviewOrchestrator {
         status: result.success ? 'success' : 'failed',
         ...orgIds
       };
+      // Step outcome counts (e.g. the seed step). Numbers and a short outcome string only.
+      if (typeof result.data?.outcome === 'string') {
+        stepProperties.outcome = result.data.outcome;
+        if (typeof result.data.succeeded === 'number') stepProperties.succeeded = String(result.data.succeeded);
+        if (typeof result.data.failed === 'number') stepProperties.failed = String(result.data.failed);
+      }
       // Create-vs-reuse: the org step reports whether an existing warm org was
       // reused (near-instant) or a fresh one was created (the slow provisioning
       // path). A boolean string only — never an org id, url, or username.
@@ -262,11 +271,7 @@ export class PreviewOrchestrator {
           }
         }
       } catch (telemetryError) {
-        this.logger.debug(
-          `Telemetry emission failed (ignored, best-effort): ${
-            telemetryError instanceof Error ? telemetryError.message : String(telemetryError)
-          }`
-        );
+        this.logger.debug(`Telemetry emission failed (ignored, best-effort): ${messageOf(telemetryError)}`);
       }
 
       if (!result.success) {

@@ -1,3 +1,5 @@
+import { SeedDataOptions } from '../../../sdk/seedDataOptions';
+
 /**
  * Default timeout for setup steps (5 minutes)
  */
@@ -56,6 +58,9 @@ export interface AssignPermissionsConfig extends BaseStepConfig {
   excludedPermsets?: string[];
 }
 
+/** Configuration for the seed-data step. The host-settable part is {@link SeedDataOptions}. */
+export interface SeedDataConfig extends BaseStepConfig, SeedDataOptions {}
+
 /** Configuration for the get-or-create-org step. */
 export interface GetOrCreateOrgConfig extends BaseStepConfig {}
 
@@ -66,5 +71,6 @@ export interface StepConfigMap {
   deployMetadata?: DeployMetadataConfig;
   assignPermissions?: AssignPermissionsConfig;
   getOrCreateOrg?: GetOrCreateOrgConfig;
+  seedData?: SeedDataConfig;
   [stepName: string]: BaseStepConfig | undefined;
 }

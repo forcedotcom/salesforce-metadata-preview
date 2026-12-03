@@ -2,7 +2,10 @@ import { ILogger } from '../../../sdk/logger';
 import { SetupStepStrategy } from '../contracts/setupStep';
 import { SetupContext, SetupStepResult } from '../contracts/setupContext';
 import { BaseStepConfig, DEFAULT_STEP_TIMEOUT } from '../contracts/setupStepConfig';
-import { formatTimeout } from '../../utils/utils';
+import { formatTimeout, messageOf } from '../../utils/utils';
+
+/** How a best-effort step went. It never changes `success`. */
+export type BestEffortOutcome = 'succeeded' | 'partial' | 'failed' | 'skipped';
 
 /**
  * Base class for setup steps that provides common functionality
@@ -168,7 +171,7 @@ export abstract class BaseSetupStep implements SetupStepStrategy {
    * and hosts that render failures in-panel can opt out.
    */
   protected handleError(error: unknown, context: SetupContext, duration: number): SetupStepResult {
-    const errorMessage = error instanceof Error ? error.message : String(error);
+    const errorMessage = messageOf(error);
     const fullMessage = `Step '${this.name}' failed: ${errorMessage}`;
 
     this.log(context).error(fullMessage, { error, duration });
@@ -185,6 +188,20 @@ export abstract class BaseSetupStep implements SetupStepStrategy {
       message,
       data
     };
+  }
+
+  /**
+   * Helper for best-effort steps: the step never fails the pipeline
+   * (`success: true`) but reports how it went in `data.outcome`. `data` should
+   * carry counters (e.g. `{ succeeded, failed }`); `caveats` become `detail`.
+   */
+  protected createBestEffortResult(
+    outcome: BestEffortOutcome,
+    message: string,
+    data: Record<string, unknown> = {},
+    caveats?: string[]
+  ): SetupStepResult {
+    return { success: true, message, data: { ...data, outcome }, detail: caveats };
   }
 
   /**

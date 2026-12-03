@@ -18,6 +18,7 @@ export type PreviewOrgFields = {
   projectId?: string;
   isDeploymentDone?: boolean;
   isPermsetAssignmentDone?: boolean;
+  isSeedDone?: boolean;
 };
 
 /**

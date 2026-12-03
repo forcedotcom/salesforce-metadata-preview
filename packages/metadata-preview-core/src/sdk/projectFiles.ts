@@ -1,9 +1,21 @@
+/** Result of {@link IProjectFiles.statPath}. Describes the entry itself (symlinks are not followed). */
+export interface ProjectFileStat {
+  isFile: boolean;
+  isDirectory: boolean;
+  isSymbolicLink: boolean;
+  /** Size in bytes. */
+  size: number;
+}
+
 /**
- * Project-shape abstraction. Hosts tell the engine what to deploy and which
- * permission sets to assign. Deliberately narrow — captures only the two
- * project questions the runtime actually asks, so non-Node hosts (e.g. server
- * hosts streaming metadata from a blob store) can implement it without faking
- * a full filesystem.
+ * Host-implemented access to the project's files. Hosts tell the engine what to
+ * deploy and which permission sets to assign, and optionally how to read, write,
+ * stat and list files. Non-Node hosts (e.g. a server streaming from a blob store)
+ * implement it without faking a full filesystem.
+ *
+ * Required: `getSourcePaths`, `listPermissionSets`.
+ * Optional: `readFile`, `writeFile`, `statPath`, `realPath`, `listFiles`, `isPathInside`. The SDK
+ * degrades when one is absent (skips the step or falls back) and never fails on it.
  */
 export interface IProjectFiles {
   /**
@@ -29,4 +41,48 @@ export interface IProjectFiles {
    * missing/unreadable file (consistent with `getSourcePaths`).
    */
   readFile?(path: string): Promise<string>;
+  /**
+   * Write one project text file (UTF-8), creating missing parent folders. Hosts
+   * should make the write atomic (temp file + rename). Used for the seed-plan
+   * files. Optional: when absent, the SDK skips the write. Rejects on failure.
+   */
+  writeFile?(path: string, content: string): Promise<void>;
+  /**
+   * Stat one path WITHOUT following a final symlink (lstat semantics). Resolves
+   * `undefined` when the path does not exist; rejects on any other failure.
+   * Optional: used by the seed-plan guards. When absent, the SDK skips writing
+   * seed-plan files.
+   */
+  statPath?(path: string): Promise<ProjectFileStat | undefined>;
+  /**
+   * Resolve a path to its canonical real path (symlinks resolved). Rejects when
+   * it cannot be resolved. Optional, same use and fallback as `statPath`.
+   */
+  realPath?(path: string): Promise<string>;
+  /**
+   * List every file (recursive, files only, absolute or host-native paths) under
+   * the given roots. Lets the seed scan enumerate source through the host's own
+   * file system (virtual workspaces, blob stores) instead of SDR's sync node fs.
+   * Implementations should skip `node_modules` and `.git`, stay inside the roots,
+   * and guard against symlink loops.
+   *
+   * `limit` (optional) caps how many files are collected: an implementation should stop
+   * walking once it has `limit` files, so a huge tree is not fully enumerated. The order
+   * must be deterministic (same tree, same list), so the files kept under a cap do not
+   * vary between runs. The seed scan passes `MAX_SCAN_FILES + 1`, so exceeding the cap is
+   * still detectable.
+   *
+   * Optional: when absent, the seed scan finds nothing (best-effort). A rejection is
+   * logged and also finds nothing. Note SDR still reads `.forceignore` through node fs.
+   */
+  listFiles?(roots: string[], limit?: number): Promise<string[]>;
+  /**
+   * True when `file` is `root` or lies under it. The host decides, because containment
+   * rules are file-system specific (separators, drive letters, case folding). Both
+   * arguments are host-native paths. Used by the seed scan to keep reads inside the
+   * source roots and to group listed files by root.
+   *
+   * Optional: when absent, the seed scan finds nothing.
+   */
+  isPathInside?(root: string, file: string): boolean;
 }

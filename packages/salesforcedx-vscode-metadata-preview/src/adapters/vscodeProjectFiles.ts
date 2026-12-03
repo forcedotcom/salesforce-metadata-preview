@@ -1,8 +1,19 @@
 import * as path from 'path';
 import * as fs from 'fs';
 import * as vscode from 'vscode';
-import { IProjectFiles, type ILogger } from '@salesforce/metadata-preview-core';
+import type { IProjectFiles, ILogger, ProjectFileStat } from '@salesforce/metadata-preview-core';
 import { DEFAULT_PROJECT_SOURCE } from '../constants/constants';
+
+/**
+ * True when `file` is `root` or lies under it. Uses `path.relative`, so it is correct for
+ * trailing or mixed separators, a filesystem root, and prefix-sharing siblings
+ * (`/proj` vs `/proj-other`). Case is folded by `path.win32` itself, never on POSIX.
+ * `pathApi` defaults to the host's `path`; tests pass `path.win32` or `path.posix`.
+ */
+export const isPathInside = (root: string, file: string, pathApi: path.PlatformPath = path): boolean => {
+  const rel = pathApi.relative(root, file);
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${pathApi.sep}`) && !pathApi.isAbsolute(rel));
+};
 
 /**
  * Read the project's source roots from `sfdx-project.json` `packageDirectories`.
@@ -57,21 +68,9 @@ export function getPackageDirectories(
     return [DEFAULT_PROJECT_SOURCE];
   }
 
-  // Whole-prefix containment that is correct at a filesystem root. `path.resolve`
-  // keeps the trailing separator for a root (`/`, `C:\`), so a naive
-  // `child.startsWith(root + path.sep)` would build `//` / `C:\\` and reject every
-  // child; strip a trailing separator before appending one.
-  const isInside = (child: string, root: string): boolean => {
-    // Fold case on Windows only: `C:\` and `c:\` name the same (case-insensitive) volume,
-    // so a case-sensitive compare would wrongly reject an inside dir whose casing differs
-    // from the root. POSIX is genuinely case-sensitive, so folding there could over-accept.
-    const fold = (p: string): string => (process.platform === 'win32' ? p.toLowerCase() : p);
-    const c = fold(child);
-    const r = fold(root);
-    if (c === r) return true;
-    const base = r.endsWith(path.sep) ? r : r + path.sep;
-    return c.startsWith(base);
-  };
+  // Path-aware containment (`path.relative`, case-insensitive on Windows, correct at a
+  // filesystem root and for trailing or mixed separators); see `isPathInside`.
+  const isInside = (child: string, root: string): boolean => isPathInside(root, child);
 
   // Root-relative path with POSIX (`/`) separators. `path.relative` yields the
   // native separator (`\` on Windows), but both consumers need forward slashes:
@@ -92,9 +91,8 @@ export function getPackageDirectories(
       warn?.(`Ignoring absolute packageDirectories path (must be relative to the project root): ${dir}`);
       return null;
     }
-    // Lexical containment: a whole-prefix compare on the resolved path catches
-    // `..` escapes and (on Windows) mixed-separator escapes without depending on
-    // path.sep semantics for the raw input.
+    // Lexical containment: a path-aware check on the resolved path catches
+    // `..` escapes and (on Windows) mixed-separator escapes.
     const resolved = path.resolve(lexicalRoot, dir);
     if (!isInside(resolved, lexicalRoot)) {
       warn?.(`Ignoring packageDirectories path that escapes the project root: ${dir}`);
@@ -194,6 +192,15 @@ export function getPackageDirectories(
   return unique.length > 0 ? unique : fallback();
 }
 
+/** Directories read in parallel per batch by {@link VSCodeProjectFiles.listFiles}. */
+const LIST_FILES_CONCURRENCY = 8;
+
+/** Entries `listFiles` never lists: dependencies, tool caches, VCS data and static resources (vendored bundles, never usage signals). */
+const LIST_FILES_SKIPPED = new Set(['node_modules', '.git', '.sfdx', '.sf', 'staticresources']);
+
+/** Object definition files; the seed scan ranks the same names first when a tree is over its file cap. */
+const OBJECT_FILE_RE = /\.(?:object-meta\.xml|field-meta\.xml|object)$/;
+
 /**
  * VS Code host implementation of {@link IProjectFiles}.
  * - `getSourcePaths()` returns one `fsPaths` entry per package directory declared
@@ -244,8 +251,143 @@ export class VSCodeProjectFiles implements IProjectFiles {
     return [...names];
   }
 
+  /** Reads a file whose real path (symlinks resolved) is inside the workspace; throws otherwise. */
   async readFile(filePath: string): Promise<string> {
+    const folder = vscode.workspace.workspaceFolders?.[0];
+    if (!folder) {
+      throw new Error('No workspace folder open');
+    }
+    const [realRoot, realFile] = await Promise.all([
+      fs.promises.realpath(folder.uri.fsPath),
+      fs.promises.realpath(filePath)
+    ]);
+    if (!isPathInside(realRoot, realFile)) {
+      throw new Error(`Refusing to read a file outside the workspace: ${filePath}`);
+    }
     return fs.promises.readFile(filePath, 'utf-8');
+  }
+
+  /** lstat (does not follow a final symlink); undefined when the path does not exist. */
+  async statPath(filePath: string): Promise<ProjectFileStat | undefined> {
+    try {
+      const s = await fs.promises.lstat(filePath);
+      return { isFile: s.isFile(), isDirectory: s.isDirectory(), isSymbolicLink: s.isSymbolicLink(), size: s.size };
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+      throw error;
+    }
+  }
+
+  async realPath(filePath: string): Promise<string> {
+    return fs.promises.realpath(filePath);
+  }
+
+  isPathInside(root: string, file: string): boolean {
+    return isPathInside(root, file);
+  }
+
+  /**
+   * Every file under the package roots (recursive, files only). `node_modules`, `.git`,
+   * `.sfdx`, `.sf`, `staticresources` and `*.min.js` are skipped. Symlinks are followed only when their real path stays inside
+   * the workspace root, and a visited-realpath set stops loops. Unreadable
+   * directories are skipped (a failure other than ENOENT is logged). The walk goes level by
+   * level: the directories of a level are read in batches of {@link LIST_FILES_CONCURRENCY}
+   * in parallel, and each batch is applied in order, so the output and the loop guard do not
+   * depend on I/O timing. No further batch is read once `limit` is reached. A directory
+   * whose real path was already visited is not read again.
+   *
+   * Traversal order: breadth first, but object folders go first. Roots in the order given, then each
+   * level's directories in discovery order; entries of a directory are sorted by name. Directories
+   * named `objects`, their child folders and those folders' `fields` subfolders are walked to the
+   * end before any other pending directory, so object and field files survive a cap. Only object files
+   * (`.object-meta.xml`, `.field-meta.xml`, `.object`) are listed from those folders right away; any other
+   * file there is listed after everything else, the same rule the seed scan ranks by. When `limit`
+   * is given, the walk stops once `limit` files are collected, and the result is the first `limit`
+   * files in that order.
+   */
+  async listFiles(roots: string[], limit = Infinity): Promise<string[]> {
+    const folder = vscode.workspace.workspaceFolders?.[0];
+    let realRoot: string | undefined;
+    try {
+      realRoot = folder ? await fs.promises.realpath(folder.uri.fsPath) : undefined;
+    } catch (error) {
+      this.logger?.warn(`listFiles: could not resolve the workspace root, listing nothing. ${String(error)}`);
+      realRoot = undefined;
+    }
+    const out: string[] = [];
+    const visited = new Set<string>();
+    const inside = (p: string): boolean => !!realRoot && isPathInside(realRoot, p);
+    type Listing = { real: string; entries: Array<{ full: string; isDir: boolean }> };
+    // Real path plus the usable entries of one directory (symlinks resolved and confined); undefined when unreadable.
+    const read = async (dir: string): Promise<Listing | undefined> => {
+      let real: string;
+      let dirents: fs.Dirent[];
+      try {
+        real = await fs.promises.realpath(dir);
+        if (!inside(real) || visited.has(real)) return undefined;
+        dirents = await fs.promises.readdir(dir, { withFileTypes: true });
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+          this.logger?.warn(`listFiles: skipping unreadable directory ${dir}. ${String(error)}`);
+        }
+        return undefined;
+      }
+      const entries: Listing['entries'] = [];
+      // Sorted by name: readdir order is OS- and FS-dependent, and the order decides which files survive a cap.
+      for (const entry of [...dirents].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) {
+        if (LIST_FILES_SKIPPED.has(entry.name) || entry.name.endsWith('.min.js')) continue;
+        const full = path.join(dir, entry.name);
+        let isDir = entry.isDirectory();
+        let isFile = entry.isFile();
+        if (entry.isSymbolicLink()) {
+          try {
+            const st = await fs.promises.stat(full);
+            const target = await fs.promises.realpath(full);
+            if (!inside(target)) continue;
+            isDir = st.isDirectory();
+            isFile = st.isFile();
+          } catch {
+            continue;
+          }
+        }
+        if (isDir || isFile) entries.push({ full, isDir });
+      }
+      return { real, entries };
+    };
+    // Depth below an `objects` folder: 0 = objects, 1 = an object folder, 2 = its `fields`. Undefined elsewhere.
+    type Pending = { dir: string; objDepth?: number };
+    const childDepth = (name: string, parent?: number): number | undefined =>
+      name === 'objects' ? 0 : parent === 0 ? 1 : parent === 1 && name === 'fields' ? 2 : undefined;
+    const deferred: string[] = [];
+    let objectLevel: Pending[] = [];
+    let otherLevel: Pending[] = roots.map(dir => ({ dir }));
+    while ((objectLevel.length > 0 || otherLevel.length > 0) && out.length < limit) {
+      const fromObjects = objectLevel.length > 0;
+      const level = fromObjects ? objectLevel : otherLevel;
+      const nextObjects: Pending[] = [];
+      const nextOthers: Pending[] = [];
+      for (let i = 0; i < level.length && out.length < limit; i += LIST_FILES_CONCURRENCY) {
+        const batch = level.slice(i, i + LIST_FILES_CONCURRENCY);
+        const listings = await Promise.all(batch.map(p => read(p.dir)));
+        listings.forEach((listing, j) => {
+          if (!listing || visited.has(listing.real)) return;
+          visited.add(listing.real);
+          for (const { full, isDir } of listing.entries) {
+            if (isDir) {
+              const objDepth = childDepth(path.basename(full), batch[j].objDepth);
+              (objDepth === undefined ? nextOthers : nextObjects).push({ dir: full, objDepth });
+            } else if (out.length < limit) {
+              if (batch[j].objDepth !== undefined && !OBJECT_FILE_RE.test(full)) deferred.push(full);
+              else out.push(full);
+            }
+          }
+        });
+      }
+      objectLevel = nextObjects;
+      otherLevel = fromObjects ? [...otherLevel, ...nextOthers] : nextOthers;
+    }
+    for (const f of deferred) if (out.length < limit) out.push(f);
+    return out;
   }
 
   /**

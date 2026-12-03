@@ -419,7 +419,8 @@ export class OrgManager {
         await this.storage.save({
           ...record,
           isDeploymentDone: false,
-          isPermsetAssignmentDone: false
+          isPermsetAssignmentDone: false,
+          isSeedDone: false
         });
         this.logger.info('Marked preview org as dirty', { username: record.username });
       } catch (err) {
