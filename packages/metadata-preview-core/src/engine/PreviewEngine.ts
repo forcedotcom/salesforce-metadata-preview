@@ -269,9 +269,10 @@ export class PreviewEngine {
       const relativeUrl = await this.ui.withProgress('Grabbing the metadata URL...', () =>
         plugin.getMetadataUIURL(orgUtils, filePath, this.projectFiles)
       );
-      const frontdoorUrl = await this.ui.withProgress('Opening org in browser...', () =>
-        orgUtils.getFrontdoorUrl(relativeUrl)
-      );
+      const frontdoorUrl =
+        plugin.metadata.useFrontdoor === false
+          ? relativeUrl
+          : await this.ui.withProgress('Opening org in browser...', () => orgUtils.getFrontdoorUrl(relativeUrl));
       // Surface the run's org IDs (source/sandbox + minted preview org) so a
       // host can stamp them on outcome telemetry for support triage.
       return {
@@ -407,6 +408,9 @@ export class PreviewEngine {
       // Best-effort auto-auth: a preview org the user has no credentials for is
       // unusable without it, but a host can still open `appUrl` and authenticate
       // normally, so a mint failure must NOT fail the whole resolve.
+      if (plugin.metadata.useFrontdoor === false) {
+        return { status: 'ok', appUrl };
+      }
       let frontdoorUrl: string | undefined;
       try {
         frontdoorUrl = await this.ui.withProgress('Minting an auto-auth link...', () =>
