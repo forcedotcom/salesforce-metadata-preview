@@ -343,6 +343,42 @@ describe('CustomAppMetadata', () => {
       expect(mockOrgUtils.querySingleRecord).toHaveBeenCalledTimes(2);
     });
 
+    it('returns StartUrl for a UIBundle app resolved via the AppDefinition Label fallback', async () => {
+      mockProjectFiles.readFile.mockResolvedValue(UIBUNDLE_XML);
+      const startUrl = 'https://my-org--c.sandbox.my.salesforce-setup.app/app/c__MyApp';
+      mockOrgUtils.querySingleRecord = jest
+        .fn()
+        // DeveloperName: no row
+        .mockResolvedValueOnce(undefined)
+        // Label: resolves
+        .mockResolvedValueOnce({ DurableId: '06m000000000012AAA' })
+        .mockResolvedValueOnce({ StartUrl: startUrl });
+
+      const url = await plugin.getMetadataUIURL(
+        mockOrgUtils,
+        '/force-app/main/default/applications/MyApp.app-meta.xml',
+        mockProjectFiles
+      );
+
+      expect(url).toBe(startUrl);
+      expect(mockOrgUtils.querySingleRecord).toHaveBeenNthCalledWith(
+        1,
+        "SELECT DurableId FROM AppDefinition WHERE DeveloperName = 'MyApp'",
+        { tooling: false }
+      );
+      expect(mockOrgUtils.querySingleRecord).toHaveBeenNthCalledWith(
+        2,
+        "SELECT DurableId FROM AppDefinition WHERE Label = 'MyApp'",
+        { tooling: false }
+      );
+      expect(mockOrgUtils.querySingleRecord).toHaveBeenNthCalledWith(
+        3,
+        "SELECT StartUrl FROM AppMenuItem WHERE Name = 'MyApp' LIMIT 1",
+        { tooling: false }
+      );
+      expect(mockOrgUtils.querySingleRecord).toHaveBeenCalledTimes(3);
+    });
+
     it('does NOT read StartUrl for a plain (non-UIBundle) Lightning app — keeps the DurableId path', async () => {
       // GUARD against a dropped `await` on isUiBundleApp: an un-awaited Promise is
       // truthy, which would wrongly enter the UIBundle branch and query AppMenuItem.
@@ -372,12 +408,10 @@ describe('CustomAppMetadata', () => {
       mockProjectFiles.readFile.mockResolvedValue(UIBUNDLE_XML);
       mockOrgUtils.querySingleRecord = jest
         .fn()
-        // AppDefinition (existence check): resolves
+        // AppDefinition: resolves
         .mockResolvedValueOnce({ DurableId: '06m00000000000AAAA' })
         // AppMenuItem: no row
-        .mockResolvedValueOnce(undefined)
-        // AppDefinition (DurableId fallback): resolves
-        .mockResolvedValueOnce({ DurableId: '06m00000000000AAAA' });
+        .mockResolvedValueOnce(undefined);
 
       const url = await plugin.getMetadataUIURL(
         mockOrgUtils,
@@ -393,8 +427,7 @@ describe('CustomAppMetadata', () => {
       mockOrgUtils.querySingleRecord = jest
         .fn()
         .mockResolvedValueOnce({ DurableId: '06m00000000000BAAA' })
-        .mockRejectedValueOnce(new Error('AppMenuItem not queryable yet'))
-        .mockResolvedValueOnce({ DurableId: '06m00000000000BAAA' });
+        .mockRejectedValueOnce(new Error('AppMenuItem not queryable yet'));
 
       const url = await plugin.getMetadataUIURL(
         mockOrgUtils,
@@ -482,7 +515,7 @@ describe('CustomAppMetadata', () => {
 
     it('throws "not found in org" without querying AppMenuItem when a UIBundle app has no AppDefinition', async () => {
       mockProjectFiles.readFile.mockResolvedValue(UIBUNDLE_XML);
-      mockOrgUtils.querySingleRecord = jest.fn().mockResolvedValueOnce(undefined);
+      mockOrgUtils.querySingleRecord = jest.fn().mockResolvedValueOnce(undefined).mockResolvedValueOnce(undefined);
 
       await expect(
         plugin.getMetadataUIURL(
@@ -494,14 +527,13 @@ describe('CustomAppMetadata', () => {
         "App 'MyApp' not found in org. The app may not be deployed or your project does not have the necessary permission sets to view the app."
       );
 
-      expect(mockOrgUtils.querySingleRecord).toHaveBeenCalledTimes(1);
+      // DeveloperName query, then Label query; AppMenuItem never reached.
+      expect(mockOrgUtils.querySingleRecord).toHaveBeenCalledTimes(2);
       expect(mockOrgUtils.querySingleRecord).not.toHaveBeenCalledWith(
         expect.stringContaining('AppMenuItem'),
         expect.anything()
       );
-      expect(mockOrgUtils.logger.warn).toHaveBeenCalledWith("AppDefinition not found for app 'MyApp'", {
-        appName: 'MyApp'
-      });
+      expect(mockOrgUtils.logger.error).toHaveBeenCalledWith('App not found in org', { appName: 'MyApp' });
       expect(mockOrgUtils.logger.warn).not.toHaveBeenCalledWith(
         expect.stringContaining('falling back'),
         expect.anything()
@@ -510,7 +542,10 @@ describe('CustomAppMetadata', () => {
 
     it('throws "not found in org" when a UIBundle app AppDefinition has no DurableId', async () => {
       mockProjectFiles.readFile.mockResolvedValue(UIBUNDLE_XML);
-      mockOrgUtils.querySingleRecord = jest.fn().mockResolvedValueOnce({ DurableId: null });
+      mockOrgUtils.querySingleRecord = jest
+        .fn()
+        .mockResolvedValueOnce({ DurableId: null })
+        .mockResolvedValueOnce({ DurableId: null });
 
       await expect(
         plugin.getMetadataUIURL(
@@ -520,7 +555,26 @@ describe('CustomAppMetadata', () => {
         )
       ).rejects.toThrow("App 'MyApp' not found in org. The app may not be deployed");
 
+      expect(mockOrgUtils.querySingleRecord).toHaveBeenCalledTimes(2);
+    });
+
+    it('propagates a real AppDefinition query failure for a UIBundle app instead of misreporting it as "not found"', async () => {
+      mockProjectFiles.readFile.mockResolvedValue(UIBUNDLE_XML);
+      mockOrgUtils.querySingleRecord = jest.fn().mockRejectedValueOnce(new Error('INVALID_SESSION_ID'));
+
+      const result = plugin.getMetadataUIURL(
+        mockOrgUtils,
+        '/force-app/main/default/applications/MyApp.app-meta.xml',
+        mockProjectFiles
+      );
+
+      await expect(result).rejects.toThrow('INVALID_SESSION_ID');
+      await expect(result).rejects.not.toThrow('not found in org');
       expect(mockOrgUtils.querySingleRecord).toHaveBeenCalledTimes(1);
+      expect(mockOrgUtils.querySingleRecord).not.toHaveBeenCalledWith(
+        expect.stringContaining('AppMenuItem'),
+        expect.anything()
+      );
     });
   });
 });
